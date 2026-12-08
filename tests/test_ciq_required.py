@@ -32,7 +32,11 @@ import heavy
 from unittest.mock import patch
 probe = {"tools": [], "ncpu": 2, "load": [0, 0, 0], "mem_free_pct": 80, "mem_used_pct": 20, "cpu_busy": 0,
          "platform": "linux", "running": []}
+healthy = ("synthetic 419430400 209715200 209715200 50%% /\\nSWAP total = 0.00M  used = 0.00M  free = 0.00M\\n"
+           "PRESSURE 1\\nSwapins: 0.\\nSwapouts: 0.\\n")
 def here(self, command, timeout=20, **kw):
+    if command.startswith("/bin/df -Pk ~"):  # the disk and memory probe: 200 GB free, no swap or pressure
+        return subprocess.CompletedProcess(command, 0, healthy, "")
     return subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, timeout=timeout)
 with patch.object(heavy.SSHBackend, "probe", return_value=probe), patch.object(heavy.SSHBackend, "_ssh", here):
     raise SystemExit(heavy.main())

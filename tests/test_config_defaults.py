@@ -3,8 +3,7 @@
 MinimalFleet copies the code to a folder with an empty home and runs fleet_config check, heavy's routing config and
 placement, heavy's first run, and the PR gate's settings there, each in its own process. The system file is in the
 checkout's config/ or in ~/.config/compute/. SystemDefaults checks the built-in keys on synthetic files: a partial
-routing.json keeps the never-sync lists, a host offer makes its class, and a set key keeps its value.
-tests/test_config_parity.py (private) pins the live files."""
+routing.json keeps the never-sync lists, a host offer makes its class, and a set key keeps its value."""
 import json
 import os
 import shutil
