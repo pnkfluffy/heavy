@@ -72,7 +72,7 @@ gate green: 1 check passed in 0.0 s
 
 - **`heavy <cmd>`** needs no host, SSH, GitHub or config file, and exits with the command's code. The `[heavy]` line goes to stderr, and `-q` leaves it out. Once you add a host, the same line runs on your least busy machine.
 - **`heavy project add -- <cmd>`** needs a Git repository. It writes `.ci/factory.json`, a gate with that command as its one check, and keeps a file that exists.
-- **`heavy gate`** runs every check of `gate.checks` in the work tree as it is. It exits 0 for `gate green` and 1 for `gate red`. The output above leaves out a header line and 2 next-step lines.
+- **`heavy gate`** runs every check of `gate.checks` in the work tree as it is. It exits 0 for `gate green`, 1 for `gate red`, and 2 if no check ran. The output above leaves out a header line and 2 next-step lines.
 
 ### Wire your own repo
 
@@ -152,7 +152,7 @@ gh auth setup-git
 
 `heavy project add` reads the repository from `origin` (or takes `OWNER/REPO`), gets its ID and default branch from `gh`, and writes them to `projects` in `~/.config/compute/system.json`, with your `gh` login as `pushers` and `gate_publisher` if none is set. With `-- CMD`, it writes a starter `.ci/factory.json` if none exists, plus the lock-file install step and a `.node-version` for a Node command. Commit them: the gate reads `.ci/factory.json` from the PR's base branch.
 
-Then start the gate in the Heavy checkout with `python3 gh-tools/pr_gate.py run`. It checks open PRs every 60 seconds and posts the `ci-cd/gate` status. `pr_gate.py tick --pr N` makes one pass, and `pr_gate.py status N` shows the recorded status. `gh auth setup-git` lets Git fetch private repositories. `systemd/cr-pr-gate.service` is an example unit for the loop. The gate runs a PR only under the rules of [PR gate trust](SECURITY.md#pr-gate-trust). In v0, you start a post-merge batch by hand there, with `python3 pipeline/cli.py batch --repo ~/code/myapp`. `PR_GATE_HEAVY`, `PR_GATE_GH` and `PR_GATE_REPO` override the `heavy` and `gh` paths and the repository of a manual tick.
+Then start the gate in the Heavy checkout with `python3 gh-tools/pr_gate.py run`. It checks open PRs every 60 seconds and posts the `ci-cd/gate` status. `pr_gate.py tick --pr N` makes one pass, and `pr_gate.py status N` shows the recorded status. `gh auth setup-git` lets Git fetch private repositories. `systemd/cr-pr-gate.service` is an example unit for the loop. The gate runs a PR only under the rules of [PR gate trust](SECURITY.md#pr-gate-trust). In v0, you start a post-merge batch by hand there, with `python3 pipeline/cli.py batch --repo ~/code/myapp`. `PR_GATE_HEAVY` (default `~/.local/bin/heavy`), `PR_GATE_GH` and `PR_GATE_REPO` override the `heavy` and `gh` paths and the repository of a manual tick.
 
 ### Two devices: code on one, run CI on the other
 
