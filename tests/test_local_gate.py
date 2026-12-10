@@ -7,6 +7,7 @@ entry (heavy.cli) with an empty folder as the passwd home, in each of the three 
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -133,6 +134,25 @@ class Gate(Tree):
         self.assertRegex(lines[-1], r"^gate red: 1 of 2 checks failed .*: slow$")
         time.sleep(3.5)
         self.assertFalse(self.made("survived"))
+
+    def test_a_second_interrupt_in_the_grace_kills_a_check_that_ignores_term_before_the_gate_exits(self):
+        self.project(check("stubborn", "trap '' TERM; echo $$ > pid; sleep 30"))
+        gate = subprocess.Popen([sys.executable, "-c", GATE, ROUTER], cwd=self.work, env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(gate.communicate)
+        self.addCleanup(gate.kill)
+        pid_file = os.path.join(self.work, "pid")
+        deadline = time.monotonic() + 30
+        while not (os.path.exists(pid_file) and open(pid_file).read().strip()):
+            self.assertLess(time.monotonic(), deadline, "the check never started")
+            time.sleep(0.05)
+        check_pid = open(pid_file).read().strip()
+        gate.send_signal(signal.SIGINT)
+        time.sleep(0.5)
+        gate.send_signal(signal.SIGINT)
+        self.assertEqual(gate.wait(3), 130)
+        state = subprocess.run(["ps", "-o", "stat=", "-p", check_pid], capture_output=True, text=True).stdout
+        self.assertIn(state.strip()[:1], ("", "Z"), "the check is still alive: %s" % state)
 
     def test_a_check_that_passes_over_its_planned_seconds_is_not_stopped_and_says_so(self):
         self.project(check("slow", "sleep 1.2; echo finished", seconds=1))

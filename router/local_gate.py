@@ -75,16 +75,21 @@ def top(folder):
 
 
 def stop(child):
-    """End a step and all that it started: SIGTERM to its process group, then SIGKILL after the grace."""
+    """End a step and all that it started: SIGTERM to its process group, then SIGKILL after the grace, or at once
+    when an interrupt in the grace ends this command."""
     try:
         os.killpg(child.pid, signal.SIGTERM)
-        try:
-            child.wait(TERM_GRACE_S)
-        except subprocess.TimeoutExpired:
-            pass
-        os.killpg(child.pid, signal.SIGKILL)
     except ProcessLookupError:
+        return child.wait()
+    try:
+        child.wait(TERM_GRACE_S)
+    except subprocess.TimeoutExpired:
         pass
+    finally:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
     return child.wait()
 
 
