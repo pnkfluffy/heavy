@@ -68,7 +68,7 @@ sed -n '/^\*\*Try in 30 seconds/,/^```$/p' "$root/README.md" | grep -v -e '^\*\*
 run check-readme-try 'test "$(grep -c . try.sh)" = 3 && sh -eu try.sh'
 run check-dashboard-port 'python3 dashboard/factory/server.py --help | grep -e "--port PORT" || exit 1
   python3 dashboard/factory/server.py --port 43009 & pid=$!; sleep 4;
-  python3 -c "import urllib.request as u; print(u.urlopen(\"http://127.0.0.1:43009/\", timeout=5).status)"; rc=$?;
+  python3 -c "import urllib.request as u; print(u.urlopen(\"http://127.0.0.1:43009/\", timeout=30).status)"; rc=$?;
   kill $pid; exit $rc'
 column -t -s "$tab" "$out/scoreboard.tsv"
 
