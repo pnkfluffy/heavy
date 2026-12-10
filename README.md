@@ -26,10 +26,10 @@ sh examples/demo/batch.sh
 
 ### Your own repo (2 minutes)
 
-Run line 1 in the Heavy checkout, where the demos ran. It installs `heavy` as a link. Keep its `export` in your shell profile.
+Run line 1 in the Heavy checkout, where the demos ran. It links `heavy` into `~/.local/bin` and puts that folder on PATH for this shell. Heavy writes no shell start file; to keep `heavy` in new shells, add the `export` to your shell profile yourself. The default `~/.profile` of Ubuntu and Debian already puts `~/.local/bin` on PATH at the next login.
 
 ```sh
-mkdir -p ~/.local/bin && ln -sf "$PWD/router/heavy.py" ~/.local/bin/heavy && export PATH="$HOME/.local/bin:$PATH"
+mkdir -p ~/.local/bin && ln -sf "$PWD/bin/heavy" ~/.local/bin/heavy && export PATH="$HOME/.local/bin:$PATH"
 cd ~/code/myapp && heavy make test                                # runs here, now
 cd ~/code/myapp && heavy project add -- make test && heavy gate   # writes .ci/factory.json, runs it
 ```
