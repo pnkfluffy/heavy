@@ -40,10 +40,10 @@ heavy git status
 ## What Heavy does
 
 - **Runs each job on your least busy machine.** `heavy npm test` picks a host from live CPU, memory and disk, syncs the work tree over SSH and rsync, and streams the output back.
-- **Runs jobs in parallel.** Jobs run at the same time across hosts, the PR gate checks every open PR at once, and an optional queue (`ciq`) orders waiting jobs. Heavy does not cache build outputs between jobs.
+- **Runs jobs in parallel.** Jobs run at the same time across hosts, and a host takes jobs until its memory or disk limit, with no fixed count. The PR gate checks every open PR at once, and the optional queue (`ciq`) adds CPU-based admission. Heavy does not cache build outputs between jobs.
 - **Gates PRs fast, runs full suites after merge.** A short gate lands the PR; the post-merge batch runs the long suites.
-- **Finds and reverts a bad merge.** When the batch is red, Heavy bisects the merges to find the culprit and reverts it.
-- **Works with any Git host.** `heavy <cmd>`, both demos and `pipeline/cli.py batch` need no GitHub. Only the PR gate uses GitHub and `gh`.
+- **Finds and reverts a bad merge.** When the batch is red, Heavy bisects it and reverts the culprit.
+- **Works with any Git host.** `heavy <cmd>`, both demos and `pipeline/cli.py batch` need no GitHub.
 - **Keeps you in control.** A job runs as the SSH user of its host, with your own SSH keys, and `heavy host add` never accepts a host key for you. See [Security and terms](#security).
 
 **Next steps.** [Live dashboard replay](#2-live-dashboard-replay-2-minutes) (2 minutes). [Add your own machine](#3-add-your-own-machine-5-minutes) (5 minutes) with `heavy host add`.
@@ -52,10 +52,11 @@ heavy git status
 
 ### 1. Offline demo (1 minute)
 
-Run both demos as in the [Quick start](#quick-start) above.
+Run both demos from the checkout:
 
-- `sh examples/demo/run.sh` validates the sample project, plans the gate, and runs its checks. Look for `gate passed`. Add `--json` to see the raw plans.
-- `sh examples/demo/batch.sh` plants a red merge, bisects it, and reverts it. Look for `hook: event=reverted` and `batch passed`. Add `--proof DIR` to keep its proof report.
+- `sh examples/demo/run.sh` validates the sample project, plans the gate, and runs its checks. Look for `gate passed`. `--json` prints the raw plans.
+- `sh examples/demo/batch.sh` plants a red merge, bisects it, and reverts it. Look for `hook: event=reverted` and `batch passed`. `--proof DIR` keeps its proof report.
+- `heavy demo` runs the first demo from any folder.
 
 #### Wire your own repo
 
@@ -107,7 +108,7 @@ Plain LAN SSH works directly with `user@<host>.local` or `user@<LAN IP>`. Tailsc
 
 `heavy host add` probes the host with one `ssh -o BatchMode=yes` call and never auto-accepts host keys. If any check fails (promptless SSH, `uname`, `/usr/bin/python3`, Git, or rsync 3.1), it prints one `fix:` line and writes nothing. When all checks pass, it saves the host to `~/.config/compute/system.json`. With no argument, it adds this machine as `local` at `localhost`. Running the command again re-checks the host and prints `already added`. Changing the address for an existing name requires `--replace`. Pass `--offers browser` to mark a host for browser jobs (`pw`).
 
-Heavy needs no other config file or environment variable. It picks a host from live CPU, memory, and disk readings, syncs the work tree into `~/compute-router.noindex`, streams command output back, and copies back the results you request. Run `heavy where <cmd>` to see which host Heavy would pick without running anything. `heavy demo` runs the first demo from any folder. Heavy installs Node and npm dependencies on the host only when a project declares its Node version (`.node-version`, `.nvmrc`, or `package.json` `engines.node`). Running `heavy project add -- npm test` below writes `.node-version` if the project does not name one.
+Heavy needs no other config file or environment variable. It picks a host from live CPU, memory, and disk readings, syncs the work tree into `~/compute-router.noindex`, streams command output back, and copies back the results you request. Run `heavy where <cmd>` to see which host Heavy would pick without running anything. Heavy installs Node and npm dependencies on the host only when a project declares its Node version (`.node-version`, `.nvmrc`, or `package.json` `engines.node`). Running `heavy project add -- npm test` below writes `.node-version` if the project does not name one.
 
 #### Gate a GitHub PR
 
