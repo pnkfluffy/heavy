@@ -116,7 +116,8 @@ class EmptyFleet(Home):
         self.assertIsNotNone(found, "no empty state")
         self.assertEqual(re.findall(r"<(h2|p|code|button)\b[^>]*>([^<]*)<", found.group(1)), [
             ("h2", "No machines yet"),
-            ("p", "This is normal on a new machine: hosts and jobs show here once Heavy runs a job on a host over SSH."),
+            ("p", "This is normal on a new machine: hosts and jobs show here once Heavy runs a job on a host over SSH. "
+                  "The demos and local-only runs are not logged."),
             ("p", "See a recorded sample fleet"), ("code", SAMPLE), ("button", "Copy"),
             ("p", "Add a machine"), ("code", "heavy host add")])
         self.assertEqual(dash.api()["fleet"], "empty")

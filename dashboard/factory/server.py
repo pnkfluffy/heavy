@@ -94,7 +94,8 @@ SAMPLE_MACHINES = (
 EMPTY_NOTE = ("Empty fleet: Heavy has logged no job on this machine yet (the demos and local-only runs are not "
               "logged).")
 EMPTY_PAGE = ('<section id="empty" aria-labelledby="emptyTitle"><h2 id="emptyTitle">No machines yet</h2>'
-              '<p>This is normal on a new machine: hosts and jobs show here once Heavy runs a job on a host over SSH.</p>'
+              '<p>This is normal on a new machine: hosts and jobs show here once Heavy runs a job on a host over SSH. '
+              'The demos and local-only runs are not logged.</p>'
               '<p class="lab">See a recorded sample fleet</p><div class="cmd"><code id="sampleCmd">%s</code>'
               '<button type="button" id="copySample">Copy</button></div>'
               '<p class="lab">Add a machine</p><div class="cmd"><code>heavy host add</code></div></section>')
