@@ -8,6 +8,7 @@
 08-heavy-version	heavy --version
 09-heavy-status	heavy status
 10-heavy-where	heavy where npm test
+check-echo-before-add	heavy echo hello; [ $? = 1 ]
 11-host-add	heavy host add
 12-heavy-echo	heavy echo hello
 13-heavy-local-echo	heavy --local echo hello

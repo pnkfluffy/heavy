@@ -30,9 +30,9 @@ pwd.getpwuid = lambda uid: P
 sys.path.insert(0, os.path.join(tree, "router"))
 args = sys.argv[1:]
 if args[:2] in (["host", "add"], ["project", "add"]):
-    import onboard
+    import no_hosts, onboard
     onboard.SSH, onboard.RSYNC = os.path.join(bin_dir, "fake-ssh"), os.path.join(bin_dir, "rsync")
-    sys.exit(onboard.main(args))
+    sys.exit(onboard.main(args, no_hosts.state(os.path.dirname(onboard.SYSTEM), os.path.isfile(onboard.SYSTEM))))
 sys.argv = ["heavy", "where", *args]
 import heavy
 probe = {"tools": [], "ncpu": 2, "load": [0, 0, 0], "mem_free_pct": 80, "mem_used_pct": 20, "cpu_busy": 0,
