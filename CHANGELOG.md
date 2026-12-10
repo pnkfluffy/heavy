@@ -26,6 +26,12 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 
 ### Changed
 
+- `sh examples/demo/run.sh` and `heavy demo` show 2 more lines after `gate passed`: the `ci-cd/gate` status that the
+  PR gate would post on a GitHub PR, and which of 2 simulated hosts would run the check. `--json` prints the same as
+  before.
+- The no-host notice of `heavy <cmd>` comes after the output of the command and names it, as in
+  ``[heavy] `make test` ran here directly as your user, with no SSH (no host added: `heavy host add`)`` (was: one
+  line before the output, after an empty line when stderr is not a terminal).
 - The README Quick start clones Heavy on a line that ends in `&&`, then runs each demo on its own short line, so
   the demo commands fit a 390 px phone screen. The clone line scrolls there.
 - The README says that a run with no host, or on a local-only host, runs here directly as your user, the same as
@@ -56,11 +62,9 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 - The dashboard replay port changed: `sh examples/demo/dashboard.sh` now runs `server.py --sample` and listens on
   43002 (was 43003). `--port` or the `PORT` variable changes it.
 - On a machine with no Heavy config and no host added, `heavy <cmd>` now runs the command on this machine as the
-  current user and exits with its code (was: 2 hint lines and exit 1). It first prints one notice line on stderr:
-  no host is added, the command runs here directly as your user with no SSH, and `heavy host add` sets up hosts and ends
-  the notice. On a terminal the notice is the first line; when stderr is not a terminal, an empty line comes
-  first, so a caller that shows stdout and then stderr shows the notice on a line of its own. `-q` and `--local`
-  print no notice. `heavy status`, `heavy where <cmd>` and the short help say the
+  current user and exits with its code (was: 2 hint lines and exit 1). After the command ends, it prints one notice
+  line on stderr: the command ran here directly as your user with no SSH, no host is added, and `heavy host add`
+  adds one. `-q` and `--local` print no notice. `heavy status`, `heavy where <cmd>` and the short help say the
   same. A command that Heavy cannot start exits 127, and its error line now names `heavy help`. A word of Heavy
   that needs a fleet (`heavy log`) and an option of the fleet router (`--host`) still stop with exit 1 and name
   `heavy host add`. A machine with a Heavy config sees no change.
