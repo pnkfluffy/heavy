@@ -28,6 +28,8 @@ def note(event, args):
         os.write(trail, b"open " + os.fsencode(args[0]) + b"\\n")
     elif event == "socket.connect":
         os.write(trail, ("connect %r\\n" % (args[1],)).encode())
+    elif event in ("subprocess.Popen", "os.exec", "os.posix_spawn", "os.spawn", "os.system"):
+        os.write(trail, ("run %r\\n" % (args,)).encode())
 sys.addaudithook(note)
 sys.argv = sys.argv[3:]
 runpy.run_path(sys.argv[0], run_name="__main__")
@@ -185,7 +187,7 @@ class SampleIsolation(Home):
         trail = dash.trail.read_text().splitlines()
         self.assertIn("open " + str(ROOT / "examples/demo/dashboard-replay.json"), trail)
         own = re.compile(r"/config/(site|routing|system)\.json$")
-        self.assertEqual([line for line in trail if line.startswith("connect ") or str(self.home) in line
+        self.assertEqual([line for line in trail if line.startswith(("connect ", "run ")) or str(self.home) in line
                           or own.search(line) or os.environ.get("COMPUTE_SITE_CONFIG", "\0") in line], [])
 
 

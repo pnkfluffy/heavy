@@ -74,7 +74,10 @@ ACTIONS = {T("{app}"): {"batch": "batch-kit.yml", "link_runs": True, "release_en
 
 
 def project_file(row):
-    """The project's version 2 .ci/factory.json at origin/<branch> of its controller checkout, {} when unreadable."""
+    """The project's version 2 .ci/factory.json at origin/<branch> of its controller checkout, {} when unreadable or
+    for the sample fleet, whose template projects have no checkout of their own."""
+    if SAMPLE:
+        return {}
     try:
         text = subprocess.run(["git", "-C", row["checkout"], "show", "origin/%s:.ci/factory.json" % row["branch"]],
                               capture_output=True, text=True, timeout=10).stdout
