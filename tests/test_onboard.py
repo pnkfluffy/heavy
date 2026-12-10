@@ -254,15 +254,21 @@ class LocalOnlyHost(Onboard):
         with open(os.path.join(ROOT, "router", "heavy.py"), encoding="utf-8") as stream:
             own = set(re.findall(r'args\[:[12]\] (?:==|in) \(?\["([a-z][a-z-]*)"', stream.read()))
         self.assertGreaterEqual(own, {"log", "config", "status", "where", "long-report"})
-        def command(args, added):
-            job = onboard.no_hosts.local_job(args, added)
-            return job and job[0]
+        local_only, nothing = onboard.no_hosts.LOCAL_ONLY, onboard.no_hosts.NOTHING
+
+        def started(args, state):
+            with mock.patch.object(onboard.no_hosts.os, "execvpe") as run, contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                onboard.no_hosts.main(args, state)
+            return [call.args[1] for call in run.call_args_list]
         for word in sorted(own | {"help", "__grant-hold"}):
             with self.subTest(word=word):
-                self.assertIsNone(command([word, "20"], True))
-        self.assertEqual(command(["-q", "-e", "A=b", "npm", "test"], True), ["npm", "test"])
-        self.assertIsNone(command(["npm", "test"], False))
-        self.assertIsNone(command(["--host", "mini", "npm", "test"], True))
+                self.assertEqual(started([word, "20"], local_only), [])
+        self.assertEqual(started(["-q", "-e", "A=b", "npm", "test"], local_only), [["npm", "test"]])
+        self.assertEqual(started(["npm test && echo ok"], local_only), [["/bin/sh", "-c", "npm test && echo ok"]])
+        self.assertEqual(started(["--host", "mini", "npm", "test"], local_only), [])
+        self.assertEqual(started(["npm", "test"], nothing), [])
+        self.assertEqual(started(["--local", "npm", "test"], nothing), [["npm", "test"]])
 
 
 class ProjectAdd(Onboard):
