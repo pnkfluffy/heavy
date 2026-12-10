@@ -185,6 +185,6 @@ def main(argv):
         say("gate red: %d of %s failed in %.1f s: %s" % (len(failed), count(len(results)), took, ", ".join(failed)))
         return 1
     say("gate green: %s passed in %.1f s" % (count(len(results)), took))
-    say("next: to gate pull requests with %s, commit it; the PR gate needs GitHub and an SSH host: `heavy host add`, "
-        "then `heavy project add`" % CONFIG)
+    say("next: to gate pull requests, commit %s; the PR gate needs GitHub and an SSH host" % CONFIG)
+    say("add it: `heavy host add` (this machine) or `heavy host add NAME USER@ADDR`, then `heavy project add`")
     return 0

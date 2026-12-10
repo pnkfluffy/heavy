@@ -65,17 +65,16 @@ class Gate(Tree):
 
     def test_the_demo_project_is_green_with_a_header_its_step_one_verdict_and_the_next_step(self):
         lines = self.gate("--tree", DEMO)
-        for words in ("project demo", "1 check", os.path.join(DEMO, ".ci", "factory.json"), "on this machine directly as your user",
-                      "with no SSH or GitHub"):
+        for words in ("project demo", "1 check", os.path.join(DEMO, ".ci", "factory.json"),
+                      "on this machine directly as your user", "with no SSH or GitHub"):
             self.assertIn(words, lines[0])
         self.assertEqual(lines[1:3], ["[1/1] smoke: sh check.sh gate", "gate passed"])
         self.assertRegex(lines[3], r"^\[1/1\] smoke: passed in \d+\.\d s$")
         self.assertRegex(lines[4], r"^gate green: 1 check passed in \d+\.\d s$")
-        self.assertTrue(lines[5].startswith("next: "), lines[5])
-        for words in ("commit", ".ci/factory.json", "GitHub and an SSH host", "`heavy host add`",
-                      "`heavy project add`"):
-            self.assertIn(words, lines[5])
-        self.assertEqual(len(lines), 6)
+        self.assertEqual(lines[5:], [
+            "next: to gate pull requests, commit .ci/factory.json; the PR gate needs GitHub and an SSH host",
+            "add it: `heavy host add` (this machine) or `heavy host add NAME USER@ADDR`, then `heavy project add`"])
+        self.assertLessEqual(max(map(len, lines[5:])), 100)
 
     def test_a_failed_check_makes_the_gate_red_and_is_named_and_the_checks_after_it_still_run(self):
         self.project(check("lint", "echo lint output; exit 3"), check("unit", "echo unit output"),
@@ -174,7 +173,7 @@ class Gate(Tree):
             json.dump({"version": 2, "type": "direct", "gate": {"checks": [check("unit", "true")]}}, stream)
         lines = self.gate()
         self.assertIn("project %s, " % os.path.basename(self.work), lines[0])
-        self.assertRegex(lines[-2], r"^gate green: ")
+        self.assertRegex(lines[-3], r"^gate green: ")
 
     def test_help_is_a_short_usage_with_the_exit_codes(self):
         lines = self.gate("--help")
@@ -258,7 +257,7 @@ class ThroughHeavy(Tree):
         self.assertIn("next: `heavy gate` runs the gate of this checkout", added)
         lines = self.heavy("gate").splitlines()
         self.assertIn("toy tests ok", lines)
-        self.assertRegex(lines[-2], r"^gate green: 1 check passed")
+        self.assertRegex(lines[-3], r"^gate green: 1 check passed")
 
     def test_with_no_config_the_short_help_names_heavy_gate(self):
         self.assertRegex(self.heavy(), r"(?m)^  heavy gate  +run the gate checks of this checkout here")

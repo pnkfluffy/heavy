@@ -383,11 +383,14 @@ class ProjectAdd(Onboard):
         code, out = self.heavy("project", "add", "--", "sh", "-c", "true", cwd=self.repo)
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(self.file(".ci/factory.json"))["gate"]["checks"][0]["run"], ["sh", "-c", "true"])
-        self.assertIn("next: `heavy gate` runs the gate of this checkout on this machine", out)
-        self.assertIn("heavy host add", out)
+        self.assertEqual(out.splitlines()[-2:], [
+            "next: `heavy gate` runs the gate of this checkout on this machine, now",
+            "to gate PRs: GitHub, an SSH host (`heavy host add NAME USER@ADDR`), then `heavy project add` here"])
         self.assertFalse(os.path.exists(self.system))
         code, out = self.heavy("project", "add", "--", "sh", "-c", "true", cwd=self.repo, other_config=True)
-        self.assertIn("next: `heavy --local sh -c true` runs the check on this machine", out)
+        self.assertEqual(out.splitlines()[-2:], [
+            "next: `heavy --local sh -c true` runs the check on this machine",
+            "to gate pull requests: `heavy host add`, then `heavy project add` again in this checkout"])
 
     def test_the_starter_of_a_checkout_with_no_fleet_names_its_project_and_passes_validate_and_plan(self):
         os.remove(self.system)

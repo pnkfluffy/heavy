@@ -141,7 +141,7 @@ class ReadmeQuickStartTest(unittest.TestCase):
         self.assertEqual(result.stderr.splitlines(), ["", NOTICE])
         out = result.stdout.splitlines()
         self.assertEqual(out[0], "toy tests ok")
-        self.assertRegex(out[-2], r"^gate green: 1 check passed in ")
+        self.assertRegex(out[-3], r"^gate green: 1 check passed in ")
         app = os.path.join(self.home, "code", "myapp")
         with open(os.path.join(app, ".ci", "factory.json"), encoding="utf-8") as stream:
             self.assertEqual(json.load(stream)["gate"]["checks"][0]["run"], ["make", "test"])
