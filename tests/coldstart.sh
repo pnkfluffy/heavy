@@ -8,7 +8,7 @@ cmds="$root/tests/coldstart-cmds.tsv"
 out=${1:-${TMPDIR:-/tmp}/heavy-coldstart}
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
-min_ok=18
+min_ok=20
 
 if command -v bwrap >/dev/null 2>&1; then
   mode=bwrap
@@ -94,12 +94,6 @@ run_lines=$(wc -l < "$out/01-demo-run.out" | tr -d ' ')
 json_lines=$(grep -cE '^[[:space:]]*([][{}]|"[^"]*":)' "$out/01-demo-run.out" || true)
 dash_errors=$(grep -ciE 'error|errno|traceback|no such file|gh_token|denied' "$out/15-factory.out" || true)
 dash_logs=$(grep -E '^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] ' "$out/15-factory.out" | grep -vc 'listening on' || true)
-guided() {
-  for label in "$@"; do
-    [ "$(wc -l < "$out/$label.out" | tr -d ' ')" -eq 2 ] && grep -q 'examples/demo/run.sh' "$out/$label.out" &&
-      grep -q 'heavy host add' "$out/$label.out" || return 1
-  done
-}
 hostless() {
   for label in "$@"; do
     [ "$(code "$label")" = 0 ] && grep -q 'heavy host add' "$out/$label.out" || return 1
@@ -123,9 +117,12 @@ check 'heavy with no command prints the short help and exits 0' sh -c '[ "$1" = 
   "$(code 06-heavy-noargs)" "$out/06-heavy-noargs.out"
 check 'heavy demo runs the offline demo' sh -c '[ "$1" = 0 ] && grep -q "gate passed" "$2"' sh \
   "$(code 19-heavy-demo)" "$out/19-heavy-demo.out"
-check 'with no machine, heavy echo stops in 2 lines that name the next command' guided 12-heavy-echo
-check 'with no machine, status, where, --local and project add exit 0 and name heavy host add' \
-  hostless 09-heavy-status 10-heavy-where 13-heavy-local-echo 14-project-add
+check 'with no machine, heavy echo hello prints one notice line, then hello' sh -c \
+  '[ "$(wc -l < "$1" | tr -d " ")" -eq 2 ] && [ "$(sed -n 2p "$1")" = hello ]' sh "$out/12-heavy-echo.out"
+check 'with no machine, status, where, a command, --local and project add exit 0 and name heavy host add' \
+  hostless 09-heavy-status 10-heavy-where 12-heavy-echo 13-heavy-local-echo 14-project-add
+check 'with no machine, a command runs in a new Git checkout and its starter project file passes validate' \
+  [ "$(code 21-own-repo)" = 0 ]
 check 'with no queue, ciq status says so, names the next step and exits 0' sh -c \
   '[ "$1" = 0 ] && grep -q "no ciq queue on this machine yet" "$2" && grep -q "^next: " "$2"' sh \
   "$(code 17-ciq-status)" "$out/17-ciq-status.out"

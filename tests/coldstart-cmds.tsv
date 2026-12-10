@@ -18,3 +18,4 @@
 18-hooks-usage	sh examples/demo/hooks.sh
 19-heavy-demo	heavy demo
 20-factory-help	python3 dashboard/factory/server.py --help
+21-own-repo	mkdir -p /tmp/toyapp && cd /tmp/toyapp && git init -q && heavy sh -c "echo tests ok" && heavy project add -- sh -c "echo tests ok" && python3 "$OLDPWD/pipeline/cli.py" validate --tree .

@@ -84,7 +84,8 @@ class MinimalFleet(unittest.TestCase):
     def run_here(self, what, *args, code=0):
         result = subprocess.run([sys.executable, self.script, self.tree, self.home, what, *args], env=self.env,
                                 capture_output=True, text=True, timeout=120)
-        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        if code is not None:
+            self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result
 
     def placement(self, cls, *up):
@@ -166,28 +167,87 @@ class MinimalFleet(unittest.TestCase):
         self.assertFalse(got["queue_optional"])
         self.assertEqual(got["host"], "box")
 
-    def test_without_any_config_heavy_says_why_it_stopped_and_what_to_run_next(self):
-        result = self.run_here("cli", "sh", "-c", "true", code=1)
-        self.assertEqual(result.stdout, "")
-        stopped, next_step = result.stderr.splitlines()
-        self.assertRegex(stopped, r"^\[heavy\] stopped: no machine added yet \(.*system\.json is missing\)$")
-        self.assertIn("`heavy host add`", next_step)
-        self.assertIn("try the offline demo: sh ", next_step)
-        self.assertTrue(next_step.endswith("examples/demo/run.sh"), next_step)
+    def fake_commands(self, *names):
+        """A PATH folder where each name is a program that leaves a mark; returns the folder of the marks."""
+        bin_dir, marks = os.path.join(self.home, "bin"), os.path.join(self.home, "marks")
+        os.makedirs(bin_dir)
+        os.makedirs(marks)
+        for name in names:
+            path = os.path.join(bin_dir, name)
+            with open(path, "w", encoding="utf-8") as stream:
+                stream.write('#!/bin/sh\ntouch "%s/%s"\n' % (marks, name))
+            os.chmod(path, 0o755)
+        self.env["PATH"] = bin_dir + os.pathsep + self.env["PATH"]
+        return marks
+
+    def test_without_any_config_a_command_runs_on_this_machine_after_one_notice(self):
+        ran = self.run_here("cli", "-e", "GREETING=hello", "sh", "-c", 'echo "$GREETING"; exit 3', code=3)
+        self.assertEqual(ran.stdout, "hello\n")
+        notice = ran.stderr.splitlines()
+        self.assertEqual(len(notice), 1, notice)
+        self.assertIn("no hosts yet: running here", notice[0])
+        self.assertIn("`heavy host add`", notice[0])
+        self.assertEqual(self.run_here("cli", "--local", "sh", "-c", "exit 3", code=3).stderr, ran.stderr)
+        self.assertEqual(self.run_here("cli", "echo", "a  b").stdout, "a  b\n")
+        self.assertFalse(os.path.exists(os.path.join(self.live, "system.json")))
+
+    def test_without_any_config_only_q_silences_the_notice(self):
+        for words in (["-q", "true"], ["--quiet", "true"], ["--local", "-q", "true"]):
+            with self.subTest(words=words):
+                self.assertEqual(self.run_here("cli", *words).stderr, "")
+        self.assertIn("running here", self.run_here("cli", "true").stderr)
+
+    def test_without_any_config_a_command_that_is_not_there_exits_127_and_names_heavy_help(self):
+        missing = self.run_here("cli", "no-such-program-here", code=127)
+        self.assertIn("cannot run no-such-program-here", missing.stderr)
+        self.assertIn("heavy help", missing.stderr)
+
+    def test_without_any_config_heavys_own_commands_are_not_run_as_programs(self):
+        own = (["help"], ["help", "all"], ["status"], ["where", "npm", "test"], ["log"], ["log", "5"],
+               ["config", "show"], ["config", "sources"], ["config-check"], ["long-report"], ["seed-marker"],
+               ["mirrors"], ["gate-capacity"], ["host", "add", "--help"], ["project", "add"], ["demo"],
+               ["runner-spec"], ["--version"], ["--help"], [])
+        marks = self.fake_commands(*sorted({words[0] for words in own if words}), "npm")
+        for words in own:
+            with self.subTest(words=words):
+                result = self.run_here("cli", *words, code=None)
+                self.assertNotIn("running here", result.stderr)
+                self.assertEqual(os.listdir(marks), [])
+        self.run_here("cli", "npm", "test")
+        self.assertEqual(os.listdir(marks), ["npm"])
+
+    def test_without_any_config_an_option_that_needs_a_host_stops_and_runs_nothing(self):
+        marks = self.fake_commands("job")
+        for option in (["--host", "box"], ["--lane", "gate"], ["--class", "browser"], ["--strict-host"],
+                       ["--os", "darwin"], ["--local", "--host", "box"]):
+            with self.subTest(option=option):
+                result = self.run_here("cli", *option, "job", code=1)
+                self.assertEqual(result.stdout, "")
+                stopped, next_step = result.stderr.splitlines()
+                self.assertRegex(stopped, r"^\[heavy\] stopped: no machine added yet \(.*system\.json is missing\)$")
+                self.assertIn("`heavy host add`", next_step)
+                self.assertIn("try the offline demo: sh ", next_step)
+                self.assertTrue(next_step.endswith("examples/demo/run.sh"), next_step)
+        self.assertEqual(os.listdir(marks), [])
         self.assertIn("heavy demo", self.run_here("cli").stdout)
         self.assertIn("--single-attempt", self.run_here("cli", "help", "all").stdout)
 
-    def test_without_any_config_local_status_and_where_work(self):
-        ran = self.run_here("cli", "--local", "-e", "GREETING=hello", "sh", "-c", 'echo "$GREETING"; exit 3', code=3)
-        self.assertEqual(ran.stdout, "hello\n")
-        self.assertIn("heavy host add", ran.stderr)
-        self.assertEqual(self.run_here("cli", "--local", "-q", "true").stderr, "")
+    def test_without_any_config_status_and_where_say_that_commands_run_here(self):
         for words in (["status"], ["where", "npm", "test"]):
             lines = self.run_here("cli", *words).stdout.splitlines()
             self.assertEqual(len(lines), 2, lines)
+            self.assertIn("this machine", lines[0])
             self.assertIn("heavy host add", lines[1])
-        self.assertIn("heavy --local npm test", lines[1])
+        self.assertIn("run it on this machine: heavy npm test ", lines[1])
         self.assertFalse(os.path.exists(os.path.join(self.live, "system.json")))
+
+    def test_with_a_system_file_a_command_is_not_run_by_the_no_host_path(self):
+        self.write(minimal("box"))
+        marks = self.fake_commands("job")
+        result = self.run_here("cli", "--host", "ghost", "job", code=None)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("no hosts yet", result.stdout + result.stderr)
+        self.assertEqual(os.listdir(marks), [])
 
     def test_the_gate_reads_the_system_publisher_and_no_example_project(self):
         self.write(minimal("box", pushers=["octo", "cat"], gate_publisher="cat",

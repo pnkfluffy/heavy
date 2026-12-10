@@ -158,6 +158,18 @@ class HostAdd(Onboard):
         self.assertIn("ssh-copy-id me@mini.local", out)
         self.assertFalse(os.path.exists(self.system))
 
+    def test_a_failed_add_on_a_machine_with_no_config_says_that_commands_already_run_here(self):
+        self.answer("", 255)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), folder(self.work):
+            code = onboard.main(["host", "add"], runs_here=True)
+        self.assertEqual(code, 1)
+        last = out.getvalue().splitlines()[-1]
+        self.assertIn("`heavy <cmd>` already runs commands on this machine", last)
+        self.assertTrue(last.endswith("examples/demo/run.sh"), last)
+        self.assertNotIn("already runs", self.heavy("host", "add")[1])
+        self.assertFalse(os.path.exists(self.system))
+
     def test_a_system_file_in_a_deployed_release_is_refused(self):
         release = os.path.join(self.work, "releases", "d" * 40)
         os.makedirs(os.path.join(release, "config"))

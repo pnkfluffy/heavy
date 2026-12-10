@@ -10990,6 +10990,11 @@ def config_command(args):
     return None
 
 
+def own_command(args):
+    """True when args names a command of heavy's own (`where` too); False when heavy would run args as a job."""
+    return args[:1] == ["where"] or config_free_command(args) is not None or config_command(args) is not None
+
+
 def _main():
     global QUIET
     gate = gate_admission.GateOptions(time.time())
@@ -12795,7 +12800,7 @@ def cli():
         return 0
     if sys.argv[1:3] in (["host", "add"], ["project", "add"]):   # the system file of a new fleet: no config read
         import onboard
-        return onboard.main(sys.argv[1:])
+        return onboard.main(sys.argv[1:], runs_here=not configured())
     if sys.argv[1:2] == ["demo"]:
         import onboard
         os.execv("/bin/sh", ["sh", onboard.DEMO, *sys.argv[2:]])
@@ -12806,7 +12811,7 @@ def cli():
         sys.exit(0)
     if not configured():
         import no_hosts
-        code = no_hosts.main(sys.argv[1:])
+        code = no_hosts.main(sys.argv[1:], own_command)
         if code is not None:
             return code
     watchdog_fd = where_watchdog() if sys.argv[1:2] == ["where"] else None

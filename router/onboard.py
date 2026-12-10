@@ -149,9 +149,11 @@ def host_add(args):
     fixes += filter(None, [local_rsync_fix()])
     if fixes:
         print("\n".join(fixes))
+        hint = ("`heavy <cmd>` already runs commands on this machine without one; offline demo" if args.runs_here
+                else "try the offline demo")
         raise Refused("%s not added: fix the lines above, then run this command again\n"
-                      "no SSH server yet? try the offline demo: sh %s"
-                      % (name, shown(DEMO)))
+                      "no SSH server yet? %s: sh %s"
+                      % (name, hint, shown(DEMO)))
     row = {"ssh": target, "os": kind}
     if args.offers:
         row["offers"] = [offer.strip() for offer in args.offers.split(",") if offer.strip()]
@@ -366,10 +368,10 @@ def parser():
     return top
 
 
-def main(argv):
+def main(argv, runs_here=False):
     argv, command = (argv[:argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     args = parser().parse_args(argv)
-    args.command = command
+    args.command, args.runs_here = command, runs_here
     try:
         if command and args.noun != "project":
             raise Refused("only heavy project add takes -- CMD")

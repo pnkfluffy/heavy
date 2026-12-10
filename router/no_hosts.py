@@ -2,27 +2,25 @@ import os
 import shlex
 import sys
 
-NEXT = "run it on this machine: heavy --local %s    add a host: heavy host add"
+NEXT = "run it on this machine: heavy %s    add a host: heavy host add"
 
 
 def say(*lines):
     sys.stderr.write("".join("[heavy] %s\n" % line for line in lines))
 
 
-def local_job(args):
-    env, quiet, local = dict(os.environ), False, False
+def job(args):
+    env, quiet = dict(os.environ), False
     while args and args[0].startswith("-"):
         option = args.pop(0)
-        if option == "--local":
-            local = True
-        elif option in ("-q", "--quiet"):
+        if option in ("-q", "--quiet"):
             quiet = True
         elif option == "-e" and args and "=" in args[0]:
             key, value = args.pop(0).split("=", 1)
             env[key] = value
-        else:
+        elif option != "--local":
             return None
-    return (args, env, quiet) if local and args else None
+    return (args, env, quiet) if args else None
 
 
 def run_here(args, env, quiet):
@@ -33,19 +31,19 @@ def run_here(args, env, quiet):
     try:
         os.execvpe(argv[0], argv, env)
     except OSError as error:
-        say("cannot run %s: %s" % (argv[0], error.strerror))
+        say("cannot run %s: %s (`heavy help` lists heavy's own commands)" % (argv[0], error.strerror))
         return 127
 
 
-def main(args):
+def main(args, own_command):
     if args[:1] == ["status"]:
-        print("no hosts yet: heavy runs nothing until you add one")
+        print("no hosts yet: heavy runs each command on this machine until you add one")
         print(NEXT % "<cmd>")
         return 0
     if args[:1] == ["where"]:
         command = shlex.join(args[1:]) or "<cmd>"
-        print("nowhere: no hosts yet")
+        print("this machine: no hosts yet")
         print(NEXT % command)
         return 0
-    job = local_job(list(args))
-    return None if job is None else run_here(*job)
+    found = None if own_command(args) else job(list(args))
+    return None if found is None else run_here(*found)
