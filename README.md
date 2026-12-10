@@ -1,43 +1,54 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo/anvil-lockup-dark-512.png">
   <source media="(prefers-color-scheme: light)" srcset="assets/logo/anvil-lockup-light-512.png">
-  <img src="assets/logo/anvil-lockup-light-512.png" alt="Heavy" width="192" height="60">
+  <img src="assets/logo/anvil-lockup-light-512.png" alt="Heavy" width="256" height="80">
 </picture>
 
-# Heavy
+### CI for machines you already own.
 
-Heavy is CI for machines you already own. I built it for repositories where coding agents open dozens of PRs a day.
-
-```sh
-git clone https://github.com/pnkfluffy/heavy.git && cd heavy
-```
-
-| What Heavy replaces | 60-second demo, then your own machine |
-|---|---|
-| **Rented CI runners.** Jobs run on the least busy machine you own, over SSH and rsync. | **1 min** · offline demo: gate, bisect, revert<br>`sh examples/demo/run.sh` |
-| **Full suites before every merge.** A fast gate lands the PR; full suites run after merge. | **2 min** · live dashboard replay<br>`sh examples/demo/dashboard.sh` and open http://127.0.0.1:43003/ |
-| **Hunting a bad merge by hand.** Heavy bisects the batch and reverts the culprit. | **5 min** · add your own machine<br>`heavy host add` ([setup](#3-add-your-own-machine-5-minutes)) |
-
-The demos need only Git, Python 3.10 or later and a POSIX shell. Adding your own machine also needs an SSH server on it and rsync 3.1 or later. The PR gate also needs `gh`.
-
-<img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" width="640" alt="Heavy dashboard catching a broken merge in the post-merge batch, bisecting the culprit, and reverting it while new PRs keep landing">
-
-*A broken merge caught in the post-merge batch, bisected automatically, and reverted while new PRs keep landing.*
-
-**Status: v0.** I built Heavy for my own machines and maintain it for that setup. Config and interfaces can still change, and there is no support promise. Bug reports and general fixes are welcome; an agent reviews and merges them. Heavy is Apache-2.0, so change any part of it to fit your fleet.
+Heavy runs your tests, builds and agent jobs on your homelab or small fleet, over plain SSH. No cloud runners needed.
 
 ## Quick start
 
-### 1. Offline demo (1 minute)
-
-The demos run on this machine without SSH, a GitHub account, or a queue. Run them from the checkout:
+**You need only Git, Python 3.10 or later and a POSIX shell.** The demos need no SSH server, no GitHub account and no cloud.
 
 ```sh
+git clone https://github.com/pnkfluffy/heavy.git && cd heavy
 sh examples/demo/run.sh
 sh examples/demo/batch.sh
 ```
 
+Look for `gate passed`, then `batch passed`.
+
+<img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" height="360" alt="Heavy dashboard catching a broken merge in the post-merge batch, bisecting the culprit, and reverting it while new PRs keep landing">
+
+*A broken merge caught in the post-merge batch, bisected automatically, and reverted while new PRs keep landing.*
+
+**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can still change. Apache-2.0, so change any part of it to fit your fleet.
+
+**Platforms.** Linux and macOS, tested in CI on every PR. Windows through WSL2 and Linux on ARM64 are not in CI; Heavy is Python standard library plus POSIX `sh`, with nothing to compile.
+
+**Cost.** GitHub lists its hosted runners at $0.006 per minute for Linux 2-core and $0.062 for macOS ([pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing), December 2026). Heavy adds no per-minute charge: a job on your own machine costs its power.
+
+## What Heavy does
+
+- **Runs each job on your least busy machine.** `heavy npm test` picks a host from live CPU, memory and disk, syncs the work tree over SSH and rsync, and streams the output back.
+- **Gates PRs fast, runs full suites after merge.** A short gate lands the PR; the post-merge batch runs the long suites.
+- **Finds and reverts a bad merge.** When the batch is red, Heavy bisects it and reverts the culprit.
+- **Fits any repository.** Coding agents that open dozens of PRs a day are one use. The PR gate uses GitHub and `gh`; `heavy <cmd>` and the demos do not.
+- **Keeps you in control.** Jobs use your own SSH keys, and `heavy host add` never accepts a host key for you. See [SECURITY.md](SECURITY.md).
+
+**Next steps.** [Live dashboard replay](#2-live-dashboard-replay-2-minutes) (2 minutes). [Add your own machine](#3-add-your-own-machine-5-minutes) (5 minutes) with `heavy host add`.
+
+## Quick start in detail
+
+### 1. Offline demo (1 minute)
+
+The demos run on this machine without SSH, a GitHub account, or a queue. Run them from the checkout, as in the [Quick start](#quick-start) above.
+
 The first demo validates the sample project, plans the gate, and runs its checks. Each step prints one line. Look for `gate passed` and `batch passed`. Add `--json` to see the raw plans. The second demo plants a red merge, bisects it, reverts it, and runs a handback hook. Look for `hook: event=reverted` and `batch passed`. Add `--proof DIR` to keep its proof report in `DIR`. After you link `heavy` (step 3.3), `heavy demo` runs the first demo from any folder.
+
+Bug reports and general fixes are welcome; an agent reviews and merges them.
 
 #### Wire your own repo
 
