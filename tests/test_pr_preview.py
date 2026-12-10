@@ -153,6 +153,37 @@ class OneBranch(Preview):
         self.assertIn("toy tests ok", lines)
         self.assertRegex(lines[-3], r"^gate green: 1 check passed")
 
+    def test_a_timeout_then_a_pass_posts_pass_as_the_pr_gate_does(self):
+        mark = os.path.join(self.work, "timed-out")
+        self.project(check("slow", "test -f %s || { touch %s; sleep 30; }" % (mark, mark)))
+        self.commit()
+        lines = self.preview("--limit", "1")
+        self.assertIn("[1/1] slow: once more, as the PR gate runs a check again after its first timeout", lines)
+        self.assertTrue(lines[-2].endswith('"main: slow pass"'), lines[-2])
+
+    def test_a_failure_then_a_timeout_gets_a_third_run_as_in_the_pr_gate(self):
+        runs = os.path.join(self.work, "runs")
+        self.project(check("odd", 'echo x >> %s; case $(wc -l < %s) in *1) exit 1;; *2) sleep 30;; esac'
+                     % (runs, runs)))
+        self.commit()
+        lines = self.preview("--limit", "1")
+        self.assertEqual([line for line in lines if "once more" in line],
+                         ["[1/1] odd: once more, as the PR gate runs a failed check",
+                          "[1/1] odd: once more, as the PR gate runs a check again after its first timeout"])
+        with open(runs, encoding="utf-8") as stream:
+            self.assertEqual(len(stream.readlines()), 3)
+        self.assertTrue(lines[-2].endswith('"main: odd pass on retry"'), lines[-2])
+
+    def test_a_check_that_needs_another_os_is_named_and_left_out_not_failed(self):
+        other = "linux" if sys.platform == "darwin" else "darwin"
+        self.project(check("unit", "true"), check("mac", self.mark("mac-ran"), needs=[other]))
+        head = self.commit()
+        lines = self.preview()
+        self.assertIn("not run here: mac needs %s, and this machine runs %s; the PR gate runs it on a %s host, so the "
+                      "status below leaves it out" % (other, sys.platform, other), lines)
+        self.assertFalse(self.made("mac-ran"))
+        self.assertEqual(lines[-2], 'would post: ci-cd/gate success on %s: "main: unit pass"' % head[:12])
+
     def test_a_folder_that_a_check_leaves_read_only_is_removed_with_the_clean_copy(self):
         self.project(check("unit", "mkdir -p ro/sub && touch ro/sub/f && chmod 0 ro/sub && chmod 555 ro"))
         self.commit()
@@ -262,7 +293,19 @@ class OneBranch(Preview):
         self.assertRegex(out, r"(?m)^  heavy gate --pr-preview  +preview the PR gate")
         self.assertRegex(out, r"(?m)^  heavy install  +link heavy into ~/.local/bin")
 
-
+    def test_a_base_that_no_branch_names_is_said_in_the_first_line_and_a_detached_head_takes_its_branch(self):
+        self.project(check("unit", "true"))
+        first = self.commit()
+        self.write("b.txt", "b\n")
+        self.commit()
+        lines = self.preview("--base", first)
+        self.assertTrue(lines[0].endswith("no branch is at %s, so %s stands in for the base branch's name"
+                                          % (first[:12], first)), lines[0])
+        self.git("branch", "-m", "main", "trunk")
+        self.git("checkout", "-q", "--detach")
+        lines = self.preview()
+        self.assertTrue(lines[0].startswith("PR gate preview: a pull request of HEAD into trunk, "), lines[0])
+        self.assertTrue(lines[-2].endswith('"trunk: unit pass"'), lines[-2])
 
 
 class TwoBranches(Preview):

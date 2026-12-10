@@ -10,10 +10,14 @@ usage: heavy gate --pr-preview [--base REF] [--tree DIR] [--limit SECONDS]
 The pull request is the commit HEAD. As the PR gate does, this merges HEAD into the base in a clean copy (the files
 of the merge only: no uncommitted change, no ignored file such as node_modules), reads gate.checks of
 .ci/factory.json at the base (else in HEAD, for the pull request that adds it, else in your work tree), selects the
-checks whose `when` matches the diff of the merge with the PR gate's own code (every check when HEAD is the base),
-runs a failed check once more, and prints the ci-cd/gate status it would post. The checks run here, directly as your
+checks whose `when` matches the diff of the merge with the PR gate's own code (every check when HEAD is the base), runs a check again after its first failure and after its first timeout (3 runs at
+most, as in the PR gate), and prints the ci-cd/gate status it would post. The checks run here, directly as your
 user, one after the other. Nothing is posted: no GitHub, no token, no SSH host, and no network call of its own. The
 clean copy is removed at the end, also after Ctrl-C, or one line names it if it cannot be.
+
+A check whose `needs` names another operating system does not run here: one line names it, and the PR gate runs it on a
+host of that system. The status names the base by its branch, also for --base COMMIT or a detached HEAD at a
+branch's tip; at a commit with no branch, the first line says which name stands in for it.
 
 The PR gate does more, and this preview does none of it: it runs the tests step (gate.tests), places each check on a
 host with Heavy, gives each check the tips of the other served branches, and reuses verdicts.
@@ -74,10 +78,17 @@ def default_base(root):
     return git(root, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or "HEAD"
 
 
-def branch_of(root, ref):
-    """The branch name of a ref, as the PR gate names a base branch in a status: origin/main and main are main."""
-    name = git(root, "rev-parse", "--abbrev-ref", ref).stdout.strip() or ref
-    return name.split("/", 1)[1] if name.startswith("origin/") else name
+def branch_of(root, ref, base):
+    """The branch name of the base, as the PR gate names it in a status (origin/main and main are main): the branch
+    that ref names, else a branch at the base commit; None when no branch is there."""
+    full = git(root, "rev-parse", "--symbolic-full-name", ref).stdout.strip()
+    names = [full] if full.startswith(("refs/heads/", "refs/remotes/")) else git(
+        root, "for-each-ref", "--points-at", base, "--format=%(refname)", "refs/heads", "refs/remotes").stdout.split()
+    for name in names:
+        short = name.split("/", 2)[2] if name.startswith("refs/heads/") else name.split("/", 3)[-1]
+        if short != "HEAD":
+            return short
+    return None
 
 
 def load(tree, folder, branch):
@@ -215,35 +226,50 @@ def preview(root, work, head, base, branch, limit):
     checks = side.cfg["gate"]["checks"]
     say("gate: %s of %s %s%s" % (count(len(checks)), CONFIG, *where))
     chosen, label = (None, branch) if head == base else (select(repo, side, base, tree), "PR N" + suffix)
-    steps = [Step(check["id"], side.suites[check["id"]].argv, check["seconds"], side.suites[check["id"]].env)
-             for check in checks if chosen is None or check["id"] in chosen]
+    steps, away = [], []
+    for check in checks:
+        suite = side.suites[check["id"]]
+        if chosen is not None and check["id"] not in chosen:
+            continue
+        if suite.os and suite.os != sys.platform:
+            away.append(suite)
+            say("not run here: %s needs %s, and this machine runs %s; the PR gate runs it on a %s host, so the "
+                "status below leaves it out" % (suite.id, suite.os, sys.platform, suite.os))
+            continue
+        steps.append(Step(check["id"], suite.argv, check["seconds"], suite.env))
+    if not steps:
+        say("heavy gate --pr-preview: no check ran: each check to run needs another operating system")
+        return 2
     for step in steps:
         if "\0" in "".join((*step.argv, *step.env, *step.env.values())):
             say("heavy gate --pr-preview: no check ran: check %s of %s %s holds a NUL byte, which no command can take"
                 % (step.id, CONFIG, where[0]))
             return 2
-    results, took = {}, 0.0
+    results, took = {}, []
     for index, step in enumerate(steps, 1):
         line = "[%d/%d] %s:" % (index, len(steps), step.id)
         say("%s %s" % (line, shlex.join(step.argv)))
-        result = local_gate.run(step, copy, limit)
-        took += result.seconds
-        say("%s %s" % (line, result.line()))
-        row = verdict(result, limit)
-        if row["verdict"] != "pass":
-            say("%s once more, as the PR gate runs a failed check" % line)
+
+        def attempt(number, step=step, line=line):
             result = local_gate.run(step, copy, limit)
-            took += result.seconds
+            took.append(result.seconds)
             say("%s %s" % (line, result.line()))
-            row = dict(verdict(result, limit), failed_first=[LOG])
-        results[step.id] = row
+            return verdict(result, limit)
+
+        def again(number, row, line=line):
+            say("%s once more, as the PR gate runs %s" % (
+                line, "a failed check" if row["verdict"] == "fail" else "a check again after its first timeout"))
+
+        results[step.id] = gate_state.attempts(attempt, again)
     state = gate_state.commit_state(gate_state.worst_verdict(results.values()))
-    detail = gate_state.status_detail(label, results, side.suites.keys())[:gate_state.STATUS_LIMIT]
+    every = side.suites.keys() - {suite.id for suite in away}
+    detail = gate_state.status_detail(label, results, every)[:gate_state.STATUS_LIMIT]
     failed = [name for name, row in results.items() if row["verdict"] != "pass"]
     if failed:
-        say("gate red: %d of %s failed in %.1f s: %s" % (len(failed), count(len(results)), took, ", ".join(failed)))
+        say("gate red: %d of %s failed in %.1f s: %s" % (len(failed), count(len(results)), sum(took),
+                                                         ", ".join(failed)))
     else:
-        say("gate green: %s passed in %.1f s" % (count(len(results)), took))
+        say("gate green: %s passed in %.1f s" % (count(len(results)), sum(took)))
     say('would post: %s %s on %s: "%s"' % (CONTEXT, state, head[:12], detail))
     if failed:
         return 1
@@ -269,9 +295,15 @@ def main(args):
             say("heavy gate --pr-preview: no commit %s in %s (--base names the branch the pull request goes into)"
                 % (name, root))
             return 2
-        branch = branch_of(root, name)
-        say("PR gate preview: a pull request of HEAD into %s, checked on this machine with no GitHub and no SSH "
-            "host; nothing is posted" % branch)
+        branch = branch_of(root, name, base)
+        if branch is None:
+            branch = name
+            say("PR gate preview: a pull request of HEAD into %s, checked on this machine with no GitHub and no SSH "
+                "host; nothing is posted; no branch is at %s, so %s stands in for the base branch's name"
+                % (name, base[:12], name))
+        else:
+            say("PR gate preview: a pull request of HEAD into %s, checked on this machine with no GitHub and no SSH "
+                "host; nothing is posted" % branch)
         if git(root, "--no-optional-locks", "status", "--porcelain").stdout.strip():
             say("uncommitted changes are left out: a pull request has only commits (`git status` lists them)")
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
