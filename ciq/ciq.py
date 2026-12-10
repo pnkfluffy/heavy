@@ -3346,6 +3346,10 @@ def main(argv):
         try:
             status = ask({"op": "status"})
         except (OSError, ValueError) as error:
+            if isinstance(error, FileNotFoundError) and not os.path.isdir(BASE) and "--json" not in argv:
+                print("no ciq queue on this machine yet: nothing is waiting or running")
+                print('next: ciq is optional; to start one, see "Share the fleet between many agents" in README.md')
+                return 0
             print("ciq is not running (%s)" % type(error).__name__, file=sys.stderr)
             return 1
         if "--json" in argv:

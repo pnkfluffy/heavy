@@ -12756,6 +12756,11 @@ def version_line():
     return " ".join(["heavy"] + [word[:12] for word in words])
 
 
+def configured():
+    path = site_routing_path()
+    return os.path.isfile(path) or site_config.system().sibling(path) is not None
+
+
 def cli():
     if sys.argv[1:] == ["--version"]:
         print(version_line())
@@ -12771,6 +12776,11 @@ def cli():
             sys.exit("usage: heavy runner-spec HOST")
         print(json.dumps(runner_spec(sys.argv[2])))
         sys.exit(0)
+    if not configured():
+        import no_hosts
+        code = no_hosts.main(sys.argv[1:])
+        if code is not None:
+            return code
     watchdog_fd = where_watchdog() if sys.argv[1:2] == ["where"] else None
     try:
         return main()

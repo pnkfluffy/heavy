@@ -8,7 +8,7 @@ cmds="$root/tests/coldstart-cmds.tsv"
 out=${1:-${TMPDIR:-/tmp}/heavy-coldstart}
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
-min_ok=9
+min_ok=18
 
 if command -v bwrap >/dev/null 2>&1; then
   mode=bwrap
@@ -31,7 +31,7 @@ sandbox() {
     bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
       --ro-bind "$box/passwd" /etc/passwd --proc /proc --dev /dev --tmpfs /tmp \
       --bind "$box/home/stranger" /home/stranger --bind "$box/src/heavy" /home/stranger/heavy \
-      --setenv HOME /home/stranger --setenv PATH /home/stranger/.local/bin:/usr/bin:/bin --setenv TERM dumb \
+      --setenv HOME /home/stranger --setenv PATH /home/stranger/.local/bin:/usr/local/bin:/usr/bin:/bin --setenv TERM dumb \
       --unsetenv TMPDIR --unshare-net --unshare-pid --die-with-parent --chdir /home/stranger/heavy \
       timeout 60 sh -c "$1"
   else
@@ -63,6 +63,15 @@ run check-batch-paths 'sh examples/demo/batch.sh > "$HOME/batch.out" 2>&1 &&
   sh examples/demo/batch.sh --proof "$HOME/proof" >> "$HOME/batch.out" 2>&1 && cat "$HOME/batch.out" &&
   grep -oE "(^| )/[^ ]+" "$HOME/batch.out" | sed "s/^ //" > "$HOME/paths" && test -s "$HOME/paths" &&
   while read -r p; do test -e "$p" || { echo "missing after exit: $p"; exit 1; }; done < "$HOME/paths"'
+awk '/^```sh$/ { inside = 1; next } /^```/ { if (inside && found) exit; inside = 0; next }
+  inside && !/^git clone / && !/^cd heavy$/ { print; if ($0 == "sh examples/demo/run.sh") found = 1 }' \
+  "$root/README.md" > "$box/src/heavy/try.sh"
+run check-readme-try 'cat try.sh && grep -qx "sh examples/demo/run.sh" try.sh && sh -eu try.sh'
+run check-hooks-unknown 'code=0; sh examples/demo/hooks.sh nope || code=$?; echo "exit $code"; [ "$code" = 2 ]'
+run check-dashboard-port 'python3 dashboard/factory/server.py --help | grep -e "--port PORT" || exit 1
+  python3 dashboard/factory/server.py --port 43009 > "$HOME/port.log" 2>&1 & pid=$!; sleep 4;
+  python3 -c "import urllib.request as u; print(u.urlopen(\"http://127.0.0.1:43009/\", timeout=30).status)"; rc=$?;
+  kill $pid; cat "$HOME/port.log"; exit $rc'
 column -t -s "$tab" "$out/scoreboard.tsv"
 
 code() {
@@ -91,6 +100,11 @@ guided() {
       grep -q 'heavy host add' "$out/$label.out" || return 1
   done
 }
+hostless() {
+  for label in "$@"; do
+    [ "$(code "$label")" = 0 ] && grep -q 'heavy host add' "$out/$label.out" || return 1
+  done
+}
 passed=$(awk -F'\t' 'NR > 1 && $1 ~ /^[0-9]/ && $2 == 0' "$out/scoreboard.tsv" | wc -l | tr -d ' ')
 total=$(grep -c . "$cmds")
 
@@ -109,13 +123,23 @@ check 'heavy with no command prints the short help and exits 0' sh -c '[ "$1" = 
   "$(code 06-heavy-noargs)" "$out/06-heavy-noargs.out"
 check 'heavy demo runs the offline demo' sh -c '[ "$1" = 0 ] && grep -q "gate passed" "$2"' sh \
   "$(code 19-heavy-demo)" "$out/19-heavy-demo.out"
-check 'with no machine, status, where, echo, --local and project add stop in 2 lines that name the next command' \
-  guided 09-heavy-status 10-heavy-where 12-heavy-echo 13-heavy-local-echo 14-project-add
+check 'with no machine, heavy echo stops in 2 lines that name the next command' guided 12-heavy-echo
+check 'with no machine, status, where, --local and project add exit 0 and name heavy host add' \
+  hostless 09-heavy-status 10-heavy-where 13-heavy-local-echo 14-project-add
+check 'with no queue, ciq status says so, names the next step and exits 0' sh -c \
+  '[ "$1" = 0 ] && grep -q "no ciq queue on this machine yet" "$2" && grep -q "^next: " "$2"' sh \
+  "$(code 17-ciq-status)" "$out/17-ciq-status.out"
+check 'hooks.sh with no tool prints what it is and how to call it, and exits 0' sh -c \
+  '[ "$1" = 0 ] && grep -q "post-merge batch" "$2" && grep -q "^usage: " "$2"' sh \
+  "$(code 18-hooks-usage)" "$out/18-hooks-usage.out"
+check 'hooks.sh with an unknown tool exits 2' [ "$(code check-hooks-unknown)" = 0 ]
+check 'the README quick start commands exit 0' [ "$(code check-readme-try)" = 0 ]
+check 'dashboard/factory/server.py --port PORT is in --help and serves there' [ "$(code check-dashboard-port)" = 0 ]
 check 'a failed heavy host add names the offline demo' grep -q 'examples/demo/run.sh' "$out/11-host-add.out"
 check "first-contact commands that exit 0: $passed of $total (at least $min_ok)" [ "$passed" -ge "$min_ok" ]
 if [ "$fail" != 0 ]; then
   for label in 01-demo-run 02-demo-batch 06-heavy-noargs 08-heavy-version 09-heavy-status 11-host-add 14-project-add \
-    15-factory 16-ciq-help 19-heavy-demo check-batch-paths; do
+    15-factory 16-ciq-help 17-ciq-status 18-hooks-usage 19-heavy-demo check-batch-paths check-readme-try check-dashboard-port; do
     printf '\n== %s (exit %s)\n' "$label" "$(code "$label")"
     tail -n 20 "$out/$label.out"
   done

@@ -177,6 +177,18 @@ class MinimalFleet(unittest.TestCase):
         self.assertIn("heavy demo", self.run_here("cli").stdout)
         self.assertIn("--single-attempt", self.run_here("cli", "help", "all").stdout)
 
+    def test_without_any_config_local_status_and_where_work(self):
+        ran = self.run_here("cli", "--local", "-e", "GREETING=hello", "sh", "-c", 'echo "$GREETING"; exit 3', code=3)
+        self.assertEqual(ran.stdout, "hello\n")
+        self.assertIn("heavy host add", ran.stderr)
+        self.assertEqual(self.run_here("cli", "--local", "-q", "true").stderr, "")
+        for words in (["status"], ["where", "npm", "test"]):
+            lines = self.run_here("cli", *words).stdout.splitlines()
+            self.assertEqual(len(lines), 2, lines)
+            self.assertIn("heavy host add", lines[1])
+        self.assertIn("heavy --local npm test", lines[1])
+        self.assertFalse(os.path.exists(os.path.join(self.live, "system.json")))
+
     def test_the_gate_reads_the_system_publisher_and_no_example_project(self):
         self.write(minimal("box", pushers=["octo", "cat"], gate_publisher="cat",
                            projects={"demo": {"repo": "octo/demo", "repo_id": 7, "branch": "main"}}))

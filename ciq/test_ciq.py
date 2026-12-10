@@ -2444,6 +2444,27 @@ class StatusStdout(unittest.TestCase):
         self.assertNotIn("last 60 min", out.getvalue())
         self.assertIn("wait with room 2s", err.getvalue())
 
+    def test_status_without_a_queue_says_so_and_a_stopped_queue_still_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "ciq")
+            env = dict(os.environ, CIQ_DIR=folder)
+            env.pop("CIQ_SOCK", None)
+
+            def status(*words):
+                return subprocess.run([sys.executable, os.path.join(HERE, "ciq.py"), "status", *words],
+                                      env=env, capture_output=True, text=True, timeout=60)
+
+            fresh = status()
+            self.assertEqual(fresh.returncode, 0, fresh.stderr)
+            self.assertIn("no ciq queue on this machine yet", fresh.stdout)
+            self.assertIn("Share the fleet between many agents", fresh.stdout)
+            self.assertNotIn("Traceback", fresh.stderr)
+            self.assertEqual(status("--json").returncode, 1)
+            os.makedirs(folder)
+            stopped = status()
+            self.assertEqual(stopped.returncode, 1)
+            self.assertIn("ciq is not running", stopped.stderr)
+
 
 class OverflowTrace(unittest.TestCase):
     """The CI admin M0: the queue records each overflow decision and its inputs; it changes no reply."""
