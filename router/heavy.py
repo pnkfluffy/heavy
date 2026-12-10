@@ -12746,6 +12746,12 @@ More: heavy help all (every command and option), heavy --version
 Dashboard: python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)"""
 HOST_ADD_HELP = ("add this machine (needs an SSH server here, Git and rsync)",
                  "add this machine (local-only when no SSH server answers here)")
+DASHBOARD_HELP = ("python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)",
+                  "python3 dashboard/factory/server.py --sample in the Heavy checkout (a recorded sample fleet on "
+                  "http://127.0.0.1:43002/)")
+RUN_HELP = ("run any command on the best host: heavy <cmd...>",
+            "run any command, on this machine until you add an SSH host: heavy <cmd...>")
+GATE_HELP = "  heavy gate                      run the gate checks of this checkout here, now: no SSH, no GitHub\n"
 
 
 def version_line():
@@ -12764,7 +12770,10 @@ def configured():
 
 
 def quick_help():
-    return QUICK_HELP if configured() else QUICK_HELP.replace(*HOST_ADD_HELP)
+    if configured():
+        return QUICK_HELP
+    return (QUICK_HELP.replace(*HOST_ADD_HELP).replace(*RUN_HELP).replace(*DASHBOARD_HELP)
+            .replace("\n\nMore:", "\n" + GATE_HELP + "\nMore:"))
 
 
 def cli():
@@ -12779,6 +12788,9 @@ def cli():
     if sys.argv[1:2] == ["demo"]:
         import onboard
         os.execv("/bin/sh", ["sh", onboard.DEMO, *sys.argv[2:]])
+    if sys.argv[1:2] == ["gate"]:
+        import local_gate
+        return local_gate.main(sys.argv[2:])
     if sys.argv[1:2] == ["runner-spec"]:
         if len(sys.argv) != 3:
             sys.exit("usage: heavy runner-spec HOST")

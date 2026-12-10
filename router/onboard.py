@@ -14,7 +14,8 @@ prints `already added`; another row for the same name needs --replace.
 
 One case writes no system file: `heavy host add` with no argument on an account with no fleet, when a check of this
 machine fails. It adds this machine as a local-only host (no_hosts.LOCAL_ONLY): heavy then runs each command here
-directly, with no SSH. The next host that passes its checks ends that mode.
+directly, with no SSH. That first run prints no fix line; `heavy host add` again prints them. The next host that
+passes its checks ends that mode.
 
 project add enrolls the repository of the checkout it runs in with `pipeline/cli.py enroll` (the repository ID and
 default branch come from gh). When the system file has no pushers, it writes the gh login to pushers and, when the
@@ -182,14 +183,16 @@ def host_add(args):
 
 def local_only(fixes, state):
     if state == no_hosts.LOCAL_ONLY:
-        print("already added (local-only): heavy runs commands on this machine directly, with no SSH")
-    else:
-        no_hosts.remember(os.path.dirname(SYSTEM))
-        print("added this machine in local-only mode: its SSH check did not pass, so heavy runs jobs here directly")
-        print("next: `heavy <cmd>` runs the command on this machine, as you, with no SSH and no sandbox")
-    print("SSH is needed only for other machines and the PR gate. To switch to it, fix this, then run "
-          "`heavy host add` again:")
-    print("\n".join("  " + fix for fix in fixes))
+        print("already added (local-only): `heavy <cmd>` %s" % no_hosts.ISOLATION)
+        print("SSH is needed only for other machines and the PR gate. To switch to it, fix this, then run "
+              "`heavy host add` again:")
+        print("\n".join("  " + fix for fix in fixes))
+        return 0
+    no_hosts.remember(os.path.dirname(SYSTEM))
+    print("added this machine as a local-only host: `heavy <cmd>` %s" % no_hosts.ISOLATION)
+    print("next: cd to your project, then run `heavy <your test command>`, for example `heavy npm test`")
+    print("other machines and the PR gate need SSH: run `heavy host add` again and it lists what this machine "
+          "still needs")
     return 0
 
 
@@ -332,7 +335,10 @@ def starter_only(args, root):
     except Refused:
         repo = "local/" + os.path.basename(root)
     write_starter(load_cli(), root, project_name(root, repo), args, named=True)
-    print("next: `heavy --local %s` runs the check on this machine" % shlex.join(args.command))
+    if args.state == no_hosts.FLEET:
+        print("next: `heavy --local %s` runs the check on this machine" % shlex.join(args.command))
+    else:
+        print("next: `heavy gate` runs the gate of this checkout on this machine, now")
     print("to gate pull requests: `heavy host add`, then `heavy project add` again in this checkout")
     return 0
 

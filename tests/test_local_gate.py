@@ -1,0 +1,211 @@
+"""heavy gate (router/local_gate.py): the gate of a work tree, run on this machine.
+
+Each test runs the command in its own process, with stdout and stderr captured apart, and reads what a user sees:
+the lines, their order, the exit code and the files of the work tree. ThroughHeavy runs it through heavy's own
+entry (heavy.cli) with an empty folder as the passwd home, in each of the three account states.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROUTER = os.path.join(ROOT, "router")
+DEMO = os.path.join(ROOT, "examples", "demo")
+GATE = "import sys; sys.path.insert(0, sys.argv[1]); import local_gate; sys.exit(local_gate.main(sys.argv[2:]))"
+HEAVY = """import os, sys
+home = sys.argv[1]
+sys.path.insert(0, sys.argv[2])
+import site_config
+site_config.REAL_HOME = home
+import heavy
+heavy.INSTALLED_CONFIG = heavy.CONFIG = os.path.join(home, ".config", "compute", "routing.json")
+heavy.CHECKOUT_CONFIG = os.path.join(home, "no-checkout", "routing.json")
+sys.argv = ["heavy", *sys.argv[3:]]
+sys.exit(heavy.cli())
+"""
+
+
+def check(name, shell, **keys):
+    return {"id": name, "run": ["sh", "-c", shell], **keys}
+
+
+class Tree(unittest.TestCase):
+    def setUp(self):
+        self.work = os.path.realpath(tempfile.mkdtemp(prefix="local-gate-"))
+        self.addCleanup(shutil.rmtree, self.work)
+        self.config = os.path.join(self.work, ".ci", "factory.json")
+        self.env = {**os.environ, "GIT_CEILING_DIRECTORIES": os.path.dirname(self.work)}
+
+    def project(self, *checks, **top):
+        os.makedirs(os.path.dirname(self.config), exist_ok=True)
+        with open(self.config, "w", encoding="utf-8") as stream:
+            json.dump({"version": 2, "project": "toy", "type": "direct", **top, "gate": {"checks": list(checks)}},
+                      stream)
+
+    def ran(self, command, code, cwd):
+        run = subprocess.run(command, cwd=cwd or self.work, env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+        return run
+
+    def made(self, name):
+        return os.path.exists(os.path.join(self.work, name))
+
+
+class Gate(Tree):
+    def gate(self, *argv, code=0, cwd=None):
+        run = self.ran([sys.executable, "-c", GATE, ROUTER, *argv], code, cwd)
+        self.assertEqual(run.stderr, "")
+        return run.stdout.splitlines()
+
+    def test_the_demo_project_is_green_with_a_header_its_step_one_verdict_and_the_next_step(self):
+        lines = self.gate("--tree", DEMO)
+        for words in ("project demo", "1 check", os.path.join(DEMO, ".ci", "factory.json"), "on this machine as you",
+                      "no SSH, GitHub or sandbox"):
+            self.assertIn(words, lines[0])
+        self.assertEqual(lines[1:3], ["[1/1] smoke: sh check.sh gate", "gate passed"])
+        self.assertRegex(lines[3], r"^\[1/1\] smoke: passed in \d+\.\d s$")
+        self.assertRegex(lines[4], r"^gate green: 1 check passed in \d+\.\d s$")
+        self.assertTrue(lines[5].startswith("next: "), lines[5])
+        for words in ("commit", ".ci/factory.json", "GitHub and an SSH host", "`heavy host add`",
+                      "`heavy project add`"):
+            self.assertIn(words, lines[5])
+        self.assertEqual(len(lines), 6)
+
+    def test_a_failed_check_makes_the_gate_red_and_is_named_and_the_checks_after_it_still_run(self):
+        self.project(check("lint", "echo lint output; exit 3"), check("unit", "echo unit output"),
+                     check("docs", "exit 1"))
+        lines = self.gate(code=1)
+        self.assertEqual(lines[1:3], ["[1/3] lint: sh -c 'echo lint output; exit 3'", "lint output"])
+        self.assertRegex(lines[3], r"^\[1/3\] lint: FAILED \(exit 3\) in \d+\.\d s$")
+        self.assertEqual(lines[5], "unit output")
+        self.assertRegex(lines[6], r"^\[2/3\] unit: passed in ")
+        self.assertRegex(lines[-1], r"^gate red: 2 of 3 checks failed in \d+\.\d s: lint, docs$")
+        self.assertEqual([line for line in lines if line.startswith(("gate green", "next:"))], [])
+
+    def test_a_check_runs_at_the_top_of_the_tree_with_its_env_and_its_stderr_in_order_on_stdout(self):
+        self.project(check("streams", 'echo one; echo "$GREETING" >&2; echo three; pwd', env={"GREETING": "two"}))
+        self.assertEqual(self.gate("--tree", self.work, cwd=ROOT)[2:6], ["one", "two", "three", self.work])
+
+    def test_from_a_subfolder_the_uncommitted_file_at_the_git_top_level_is_the_gate(self):
+        subprocess.run(["git", "init", "-q", self.work], check=True)
+        self.project(check("where", "pwd"))
+        deep = os.path.join(self.work, "src", "deep")
+        os.makedirs(deep)
+        lines = self.gate(cwd=deep)
+        self.assertIn(" of %s, " % self.config, lines[0])
+        self.assertEqual(lines[2], self.work)
+
+    def test_with_no_project_file_two_lines_say_so_and_name_the_command_that_writes_one(self):
+        said, hint = self.gate(code=2)
+        self.assertIn("no .ci/factory.json in %s" % self.work, said)
+        self.assertTrue(hint.startswith("next: "), hint)
+        self.assertIn("`heavy project add -- <your test command>`", hint)
+
+    def test_a_file_that_the_engine_or_the_pr_gate_refuses_runs_no_check_and_prints_the_problem(self):
+        self.project(check("unit", "touch ran"), version=3)
+        self.assertRegex(self.gate(code=2)[1], r"^E-VERSION /version: ")
+        with open(self.config, "w", encoding="utf-8") as stream:
+            stream.write("{")
+        self.assertRegex(self.gate(code=2)[1], r"^E-JSON /: not valid JSON")
+        self.project(check("unit", "touch ran"))
+        with open(self.config, encoding="utf-8") as stream:
+            data = json.load(stream)
+        data["gate"]["smoke"] = check("smoke", "touch ran")
+        with open(self.config, "w", encoding="utf-8") as stream:
+            json.dump(data, stream)
+        lines = self.gate(code=2)
+        self.assertIn(self.config, lines[0])
+        self.assertRegex(lines[1], r"^E-GATE /gate/smoke: ")
+        self.assertFalse(self.made("ran"))
+
+    def test_a_check_past_the_limit_is_stopped_with_all_that_it_started_and_fails(self):
+        self.project(check("slow", "echo started; (trap '' TERM; sleep 3; touch survived) & wait"),
+                     check("after", "echo after"))
+        lines = self.gate("--limit", "1", code=1)
+        self.assertEqual(lines[2], "started")
+        self.assertRegex(lines[3], r"^\[1/2\] slow: FAILED: stopped at the limit after 1 s \(`heavy gate --limit ")
+        self.assertIn("after", lines)
+        self.assertRegex(lines[-1], r"^gate red: 1 of 2 checks failed .*: slow$")
+        time.sleep(3.5)
+        self.assertFalse(self.made("survived"))
+
+    def test_a_check_that_passes_over_its_planned_seconds_is_not_stopped_and_says_so(self):
+        self.project(check("slow", "sleep 1.2; echo finished", seconds=1))
+        lines = self.gate(code=0)
+        self.assertIn("finished", lines)
+        self.assertRegex(lines[3], r"^\[1/1\] slow: passed in 1\.\d s, over its planned 1 s \(gate\.checks\.seconds ")
+        self.assertIn(".ci/factory.json", lines[3])
+        self.assertRegex(lines[4], r"^gate green: 1 check passed ")
+
+    def test_a_command_that_is_not_installed_fails_its_check_with_exit_127(self):
+        self.project({"id": "tool", "run": ["no-such-tool-of-the-gate-test"]})
+        lines = self.gate(code=1)
+        self.assertIn("cannot run no-such-tool-of-the-gate-test", lines[2])
+        self.assertRegex(lines[3], r"^\[1/1\] tool: FAILED \(exit 127\)")
+
+    def test_a_file_that_leaves_its_project_id_to_the_enrollment_runs_under_the_folder_name(self):
+        os.makedirs(os.path.dirname(self.config))
+        with open(self.config, "w", encoding="utf-8") as stream:
+            json.dump({"version": 2, "type": "direct", "gate": {"checks": [check("unit", "true")]}}, stream)
+        lines = self.gate()
+        self.assertIn("project %s, " % os.path.basename(self.work), lines[0])
+        self.assertRegex(lines[-2], r"^gate green: ")
+
+    def test_help_is_a_short_usage_with_the_exit_codes(self):
+        lines = self.gate("--help")
+        self.assertIn("usage: heavy gate [--tree DIR] [--limit SECONDS]", lines)
+        self.assertRegex(lines[-2], r"^exit codes: 0 gate green, 1 gate red, 2 no check ran")
+        self.assertLessEqual(len(lines), 20)
+
+
+class ThroughHeavy(Tree):
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.join(self.work, "home")
+        self.compute = os.path.join(self.home, ".config", "compute")
+        os.makedirs(self.compute)
+        self.env.pop("COMPUTE_ROUTING_CONFIG", None)
+
+    def heavy(self, *argv, code=0, cwd=None):
+        return self.ran([sys.executable, "-c", HEAVY, self.home, ROUTER, *argv], code, cwd).stdout
+
+    def test_gate_runs_here_in_each_account_state_and_never_as_a_command_named_gate(self):
+        tool = os.path.join(self.work, "bin", "gate")
+        os.makedirs(os.path.dirname(tool))
+        with open(tool, "w", encoding="utf-8") as stream:
+            stream.write("#!/bin/sh\necho a command named gate ran\n")
+        os.chmod(tool, 0o755)
+        self.env["PATH"] = os.path.dirname(tool) + os.pathsep + self.env["PATH"]
+
+        def green(state):
+            with self.subTest(state=state):
+                out = self.heavy("gate", "--tree", DEMO)
+                self.assertRegex(out, r"(?m)^gate green: 1 check passed")
+                self.assertNotIn("a command named gate ran", out)
+        green("nothing added")
+        self.assertIn("local-only host", self.heavy("host", "add"))
+        self.assertIn("a command named gate ran", self.heavy("sh", "-c", "gate"))
+        green("local-only host")
+        with open(os.path.join(self.compute, "system.json"), "w", encoding="utf-8") as stream:
+            json.dump({"version": 1, "hosts": {"box": {"ssh": "box.invalid"}}}, stream)
+        green("fleet")
+
+    def test_after_project_add_writes_the_starter_heavy_gate_runs_it(self):
+        subprocess.run(["git", "init", "-q", self.work], check=True)
+        added = self.heavy("project", "add", "--", "sh", "-c", "echo toy tests ok")
+        self.assertIn("next: `heavy gate` runs the gate of this checkout", added)
+        lines = self.heavy("gate").splitlines()
+        self.assertIn("toy tests ok", lines)
+        self.assertRegex(lines[-2], r"^gate green: 1 check passed")
+
+    def test_with_no_config_the_short_help_names_heavy_gate(self):
+        self.assertRegex(self.heavy(), r"(?m)^  heavy gate  +run the gate checks of this checkout here")
+
+
+if __name__ == "__main__":
+    unittest.main()

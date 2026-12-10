@@ -189,26 +189,31 @@ class LocalOnlyHost(Onboard):
         self.assertTrue(self.local_only())
         self.assertFalse(os.path.exists(self.system))
         lines = out.splitlines()
-        self.assertIn("local-only mode", lines[0])
-        self.assertIn("`heavy <cmd>` runs the command on this machine", lines[1])
-        self.assertIn("no SSH and no sandbox", lines[1])
-        self.assertIn("SSH is needed only for other machines and the PR gate", lines[2])
-        self.assertEqual([line.strip()[:5] for line in lines[3:]], ["fix: "])
-        self.assertIn("start the SSH server", lines[3])
+        self.assertEqual(len(lines), 3, out)
+        self.assertIn("local-only host: `heavy <cmd>` runs here as you, with no SSH and no sandbox", lines[0])
+        self.assertRegex(lines[1], r"^next: cd to your project, then run `heavy <your test command>`")
+        self.assertIn("other machines and the PR gate need SSH: run `heavy host add` again", lines[2])
+        self.assertNotIn("fix:", out)
+        self.assertNotIn(".ssh", out)
 
-    def test_a_reachable_machine_that_fails_a_tool_check_is_local_only_with_each_fix_line(self):
+    def test_a_reachable_machine_that_fails_a_tool_check_is_local_only_and_the_next_run_lists_each_fix(self):
         self.answer("Linux\nrsync  version 3.0.9  protocol version 30\n")
         code, out = self.heavy("host", "add")
         self.assertEqual(code, 0, out)
         self.assertTrue(self.local_only())
+        self.assertNotIn("fix:", out)
+        code, out = self.heavy("host", "add")
+        self.assertEqual(code, 0, out)
         self.assertEqual(len([line for line in out.splitlines() if line.startswith("  fix: ")]), 3, out)
 
     def test_again_without_ssh_is_already_added_and_with_ssh_becomes_a_normal_host(self):
         self.answer("", 255)
         self.heavy("host", "add")
         code, out = self.heavy("host", "add")
-        self.assertEqual((code, out.splitlines()[0][:28]), (0, "already added (local-only): "))
-        self.assertIn("  fix: ", out)
+        self.assertEqual((code, out.splitlines()[0]),
+                         (0, "already added (local-only): `heavy <cmd>` runs here as you, with no SSH and no sandbox"))
+        self.assertEqual([line[:7] for line in out.splitlines()[2:]], ["  fix: "])
+        self.assertIn("start the SSH server", out)
         self.assertTrue(self.local_only())
         self.answer(GOOD)
         code, out = self.heavy("host", "add")
@@ -250,7 +255,7 @@ class LocalOnlyHost(Onboard):
         self.assertIn("fix: `ssh localhost true` must work with no prompt", out.splitlines()[0])
         self.assertFalse(self.local_only())
 
-    def test_a_local_only_host_runs_a_command_here_but_never_one_of_heavys_own_words(self):
+    def test_with_no_fleet_heavy_runs_a_command_here_but_never_one_of_its_own_words(self):
         with open(os.path.join(ROOT, "router", "heavy.py"), encoding="utf-8") as stream:
             own = set(re.findall(r'args\[:[12]\] (?:==|in) \(?\["([a-z][a-z-]*)"', stream.read()))
         self.assertGreaterEqual(own, {"log", "config", "status", "where", "long-report"})
@@ -261,14 +266,15 @@ class LocalOnlyHost(Onboard):
                     contextlib.redirect_stderr(io.StringIO()):
                 onboard.no_hosts.main(args, state)
             return [call.args[1] for call in run.call_args_list]
-        for word in sorted(own | {"help", "__grant-hold"}):
-            with self.subTest(word=word):
-                self.assertEqual(started([word, "20"], local_only), [])
-        self.assertEqual(started(["-q", "-e", "A=b", "npm", "test"], local_only), [["npm", "test"]])
-        self.assertEqual(started(["npm test && echo ok"], local_only), [["/bin/sh", "-c", "npm test && echo ok"]])
-        self.assertEqual(started(["--host", "mini", "npm", "test"], local_only), [])
-        self.assertEqual(started(["npm", "test"], nothing), [])
-        self.assertEqual(started(["--local", "npm", "test"], nothing), [["npm", "test"]])
+        for state in (local_only, nothing):
+            for word in sorted(own | {"help", "__grant-hold"}):
+                with self.subTest(state=state, word=word):
+                    self.assertEqual(started([word, "20"], state), [])
+            with self.subTest(state=state):
+                self.assertEqual(started(["-q", "-e", "A=b", "npm", "test"], state), [["npm", "test"]])
+                self.assertEqual(started(["npm test && echo ok"], state), [["/bin/sh", "-c", "npm test && echo ok"]])
+                self.assertEqual(started(["--host", "mini", "npm", "test"], state), [])
+                self.assertEqual(started(["--local", "npm", "test"], state), [["npm", "test"]])
 
 
 class ProjectAdd(Onboard):
@@ -377,9 +383,11 @@ class ProjectAdd(Onboard):
         code, out = self.heavy("project", "add", "--", "sh", "-c", "true", cwd=self.repo)
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(self.file(".ci/factory.json"))["gate"]["checks"][0]["run"], ["sh", "-c", "true"])
-        self.assertIn("next: `heavy --local sh -c true` runs the check on this machine", out)
+        self.assertIn("next: `heavy gate` runs the gate of this checkout on this machine", out)
         self.assertIn("heavy host add", out)
         self.assertFalse(os.path.exists(self.system))
+        code, out = self.heavy("project", "add", "--", "sh", "-c", "true", cwd=self.repo, other_config=True)
+        self.assertIn("next: `heavy --local sh -c true` runs the check on this machine", out)
 
     def test_the_starter_of_a_checkout_with_no_fleet_names_its_project_and_passes_validate_and_plan(self):
         os.remove(self.system)
