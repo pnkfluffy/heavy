@@ -97,7 +97,7 @@ heavy npm test                       # any command of yours
 - `heavy status` and `heavy where <cmd>` say that this machine is the only host, in local-only mode.
 - SSH is needed only for other machines and the PR gate. Run `heavy host add` again and it prints each failed check as a `fix:` line. Fix those and run it once more to switch this machine to SSH. Adding any host over SSH ends local-only mode.
 
-Before you add a machine, `heavy <cmd>` runs nothing and prints the next step. `heavy --local <cmd>` runs one command here without adding anything.
+Before you add a machine, `heavy <cmd>` runs the command here in the same way, after one `[heavy]` notice line on stderr. `heavy -q <cmd>` and `heavy --local <cmd>` print no notice.
 
 ### 4. Add another machine and gate PRs (5 minutes)
 

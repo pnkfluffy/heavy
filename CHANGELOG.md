@@ -17,12 +17,12 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 - `python3 dashboard/factory/server.py --sample` serves the recorded sample fleet on the default port 43002. With
   no Heavy job logged on this machine, the dashboard page says so in one line and names that command, and so do
   the server's start text and, on a machine with no Heavy config, the `Dashboard:` line of `heavy`.
-- `heavy gate [--tree DIR] [--limit SECONDS]` runs the gate checks of a repository's `.ci/factory.json` on this machine, in the work
-  tree as it is, with no SSH, GitHub or sandbox, and prints `gate green` (exit 0) or `gate red` (exit 1). It stops a
-  check at `--limit` seconds (default 3600, the shortest limit of the PR gate), not at its planned `seconds`. It works
-  before any machine is added. The word `gate` is now Heavy's own: `heavy --local gate` runs a command of that
-  name. After `heavy project add -- <cmd>` writes a starter file on a machine with no Heavy config, its `next:`
-  line names `heavy gate` (was `heavy --local <cmd>`).
+- `heavy gate [--tree DIR] [--limit SECONDS]` runs the gate checks of a repository's `.ci/factory.json` on this
+  machine, in the work tree as it is, with no SSH, GitHub or sandbox, and prints `gate green` (exit 0) or
+  `gate red` (exit 1). It stops a check at `--limit` seconds (default 3600, the shortest limit of the PR gate), not
+  at its planned `seconds`. It works before any machine is added. The word `gate` is now Heavy's own:
+  `heavy --local gate` runs a command of that name. After `heavy project add -- <cmd>` writes a starter file on a
+  machine with no Heavy config, its `next:` line names `heavy gate` (was `heavy --local <cmd>`).
 
 ### Changed
 
@@ -32,8 +32,13 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   `heavy status` and `heavy where` say that a command runs here as you, with no SSH and no sandbox.
 - The dashboard replay port changed: `sh examples/demo/dashboard.sh` now runs `server.py --sample` and listens on
   43002 (was 43003). `--port` or the `PORT` variable changes it.
-- Before any machine is added, `heavy <cmd>` still exits 1, and its hint now names `heavy --local <cmd>` and
-  `heavy host add`.
+- On a machine with no Heavy config and no host added, `heavy <cmd>` now runs the command on this machine as the
+  current user and exits with its code (was: 2 hint lines and exit 1). It first prints one notice line on stderr:
+  no host is added, the command runs here with no SSH and no sandbox, and `heavy host add` sets up hosts and ends
+  the notice. `-q` and `--local` print no notice. `heavy status`, `heavy where <cmd>` and the short help say the
+  same. A command that Heavy cannot start exits 127, and its error line now names `heavy help`. A word of Heavy
+  that needs a fleet (`heavy log`) and an option of the fleet router (`--host`) still stop with exit 1 and name
+  `heavy host add`. A machine with a Heavy config sees no change.
 - The README shows the path after the demo on the first screen, and states the GitHub scope, the test count per
   platform, how jobs run in parallel, how to install, and what runs where.
 - The logo files were renamed to `assets/logo/heavy-*`, so the file names match the project name.

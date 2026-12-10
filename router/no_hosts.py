@@ -1,14 +1,16 @@
 """heavy on an account with no fleet. The account is in one of three states, and state() is the one place that
 tells them apart:
 
-  NOTHING     no routing or system file and no record: heavy runs a command only with --local.
+  NOTHING     no routing or system file and no record: heavy runs each command here directly, as the current user,
+              with no SSH, no rsync, no queue and no sandbox, after one notice line on stderr.
   LOCAL_ONLY  `heavy host add` found no working SSH here and wrote the record (local-only.json beside where the
-              system file would be). This machine is the only host: heavy runs each command here directly, as the
-              current user, with no SSH, no rsync, no queue and no sandbox.
+              system file would be). This machine is the only host: heavy runs each command here in the same way,
+              with no notice.
   FLEET       heavy has a routing or system file. The record is ignored, and nothing in this module runs.
 
-A command that runs here prints only what it prints: heavy adds no line of its own. `heavy host add`, `heavy status`
-and `heavy where` say what such a run is, in the words of ISOLATION.
+heavy never writes into the stdout of a command that runs here. The notice of NOTHING goes to stderr before the
+command starts, and -q, --local and `heavy host add` each end it. The notice, `heavy host add`, `heavy status` and
+`heavy where` say what such a run is, in the words of ISOLATION.
 """
 import json
 import os
@@ -21,9 +23,11 @@ OWN_WORDS = ("status", "where", "help", "log", "mirrors", "gate-capacity", "long
              "seed-marker")
 ISOLATION = "runs here as you, with no SSH and no sandbox"
 TEXT = {
-    NOTHING: {"status": "no hosts yet: heavy runs nothing until you add one",
-              "where": "nowhere: no hosts yet",
-              "next": "run it on this machine: heavy --local %s    add a host: heavy host add"},
+    NOTHING: {"status": "no host added: `heavy <cmd>` " + ISOLATION,
+              "where": "here (no host added): the command " + ISOLATION,
+              "next": "run it: heavy %s    add hosts: heavy host add",
+              "notice": "no host added: `heavy <cmd>` %s; `heavy host add` sets up hosts and ends this notice"
+                        % ISOLATION},
     LOCAL_ONLY: {"status": "local-only: this machine is the only host; `heavy <cmd>` " + ISOLATION,
                  "where": "here (local-only): this machine is the only host; the command " + ISOLATION,
                  "next": "run it: heavy %s    switch to SSH or add machines: heavy host add"},
@@ -58,21 +62,24 @@ def say(*lines):
     sys.stderr.write("".join("[heavy] %s\n" % line for line in lines))
 
 
-def local_job(args, added):
-    env, local = dict(os.environ), False
+def local_job(args):
+    """(argv, env, silent) of a command that runs here, or None: an option of the fleet router, no command, or one
+    of heavy's own words without --local."""
+    env, local, quiet = dict(os.environ), False, False
     while args and args[0].startswith("-"):
         option = args.pop(0)
         if option == "--local":
             local = True
+        elif option in ("-q", "--quiet"):
+            quiet = True
         elif option == "-e" and args and "=" in args[0]:
             key, value = args.pop(0).split("=", 1)
             env[key] = value
-        elif option not in ("-q", "--quiet"):
+        else:
             return None
-    if not args:
+    if not args or not local and (args[0] in OWN_WORDS or args[0].startswith("__")):
         return None
-    own = args[0] in OWN_WORDS or args[0].startswith("__")
-    return (args, env) if local or added and not own else None
+    return args, env, local or quiet
 
 
 def run_here(args, env):
@@ -81,7 +88,7 @@ def run_here(args, env):
     try:
         os.execvpe(argv[0], argv, env)
     except OSError as error:
-        say("cannot run %s: %s" % (argv[0], error.strerror))
+        say("cannot run %s: %s (`heavy help` lists heavy's own commands)" % (argv[0], error.strerror))
         return 127
 
 
@@ -95,5 +102,10 @@ def main(args, now):
         print(text["where"])
         print(text["next"] % (shlex.join(args[1:]) or "<cmd>"))
         return 0
-    job = local_job(list(args), now == LOCAL_ONLY)
-    return None if job is None else run_here(*job)
+    job = local_job(list(args))
+    if job is None:
+        return None
+    argv, env, silent = job
+    if not silent and "notice" in text:
+        say(text["notice"])
+    return run_here(argv, env)

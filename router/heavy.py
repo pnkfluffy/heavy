@@ -12749,6 +12749,8 @@ HOST_ADD_HELP = ("add this machine (needs an SSH server here, Git and rsync)",
 DASHBOARD_HELP = ("python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)",
                   "python3 dashboard/factory/server.py --sample in the Heavy checkout (a recorded sample fleet on "
                   "http://127.0.0.1:43002/)")
+RUN_HELP = ("run any command on the best host: heavy <cmd...>",
+            "run any command, on this machine until you add an SSH host: heavy <cmd...>")
 GATE_HELP = "  heavy gate                      run the gate checks of this checkout here, now: no SSH, no GitHub\n"
 
 
@@ -12770,7 +12772,7 @@ def configured():
 def quick_help():
     if configured():
         return QUICK_HELP
-    return (QUICK_HELP.replace(*HOST_ADD_HELP).replace(*DASHBOARD_HELP)
+    return (QUICK_HELP.replace(*HOST_ADD_HELP).replace(*RUN_HELP).replace(*DASHBOARD_HELP)
             .replace("\n\nMore:", "\n" + GATE_HELP + "\nMore:"))
 
 

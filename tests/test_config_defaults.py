@@ -166,8 +166,25 @@ class MinimalFleet(unittest.TestCase):
         self.assertFalse(got["queue_optional"])
         self.assertEqual(got["host"], "box")
 
-    def test_without_any_config_heavy_says_why_it_stopped_and_what_to_run_next(self):
-        result = self.run_here("cli", "sh", "-c", "true", code=1)
+    def test_without_any_config_a_command_runs_here_after_one_notice_line_on_stderr(self):
+        notice = ("[heavy] no host added: `heavy <cmd>` runs here as you, with no SSH and no sandbox; "
+                  "`heavy host add` sets up hosts and ends this notice\n")
+        ran = self.run_here("cli", "-e", "GREETING=hello", "sh", "-c", 'echo "$GREETING"; exit 3', code=3)
+        self.assertEqual((ran.stdout, ran.stderr), ("hello\n", notice))
+        for options in (["-q"], ["--quiet"], ["--local"]):
+            ran = self.run_here("cli", *options, "echo", "hello")
+            self.assertEqual((ran.stdout, ran.stderr), ("hello\n", ""))
+        missing = self.run_here("cli", "no-such-command-here", code=127)
+        self.assertEqual((missing.stdout, missing.stderr.splitlines()), ("", [
+            notice.rstrip(), "[heavy] cannot run no-such-command-here: No such file or directory (`heavy help` lists "
+            "heavy's own commands)"]))
+        self.assertFalse(os.listdir(self.live))
+        self.run_here("cli", "host", "add")
+        ran = self.run_here("cli", "echo", "hello")
+        self.assertEqual((ran.stdout, ran.stderr), ("hello\n", ""))
+
+    def test_without_any_config_a_word_that_needs_a_fleet_says_why_it_stopped_and_what_to_run_next(self):
+        result = self.run_here("cli", "log", code=1)
         self.assertEqual(result.stdout, "")
         stopped, next_step = result.stderr.splitlines()
         self.assertRegex(stopped, r"^\[heavy\] stopped: no machine added yet \(.*system\.json is missing\)$")
@@ -183,12 +200,16 @@ class MinimalFleet(unittest.TestCase):
         self.assertEqual((ran.stdout, ran.stderr), ("hello\n", ""))
         self.assertEqual(self.run_here("cli", "--local", "-q", "true").stderr, "")
         self.assertEqual(self.run_here("cli", "--local", "no-such-command-here", code=127).stderr,
-                         "[heavy] cannot run no-such-command-here: No such file or directory\n")
+                         "[heavy] cannot run no-such-command-here: No such file or directory (`heavy help` lists "
+                         "heavy's own commands)\n")
         for words in (["status"], ["where", "npm", "test"]):
             lines = self.run_here("cli", *words).stdout.splitlines()
             self.assertEqual(len(lines), 2, lines)
-            self.assertIn("heavy host add", lines[1])
-        self.assertIn("heavy --local npm test", lines[1])
+            self.assertIn("no host added", lines[0])
+            self.assertIn("runs here as you, with no SSH and no sandbox", lines[0])
+            self.assertIn("add hosts: heavy host add", lines[1])
+        self.assertIn("run it: heavy npm test ", lines[1])
+        self.assertIn("on this machine until you add an SSH host: heavy <cmd...>", self.run_here("cli").stdout)
         self.assertFalse(os.path.exists(os.path.join(self.live, "system.json")))
 
     def test_host_add_with_no_ssh_here_makes_this_machine_a_local_only_host(self):
@@ -231,6 +252,8 @@ class MinimalFleet(unittest.TestCase):
         self.assertIn("local not added: fix the lines above", failed.stderr)
         self.assertEqual(os.listdir(self.live), [])
         self.assertIn("heavy host add                  add this machine (needs an SSH server here, Git and rsync)",
+                      self.run_here("cli", "--help").stdout)
+        self.assertIn("heavy npm test                  run any command on the best host: heavy <cmd...>",
                       self.run_here("cli", "--help").stdout)
         self.assertEqual(self.run_here("cli").stdout.splitlines()[-1],
                          "Dashboard: python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)")

@@ -255,7 +255,7 @@ class LocalOnlyHost(Onboard):
         self.assertIn("fix: `ssh localhost true` must work with no prompt", out.splitlines()[0])
         self.assertFalse(self.local_only())
 
-    def test_a_local_only_host_runs_a_command_here_but_never_one_of_heavys_own_words(self):
+    def test_with_no_fleet_heavy_runs_a_command_here_but_never_one_of_its_own_words(self):
         with open(os.path.join(ROOT, "router", "heavy.py"), encoding="utf-8") as stream:
             own = set(re.findall(r'args\[:[12]\] (?:==|in) \(?\["([a-z][a-z-]*)"', stream.read()))
         self.assertGreaterEqual(own, {"log", "config", "status", "where", "long-report"})
@@ -266,14 +266,15 @@ class LocalOnlyHost(Onboard):
                     contextlib.redirect_stderr(io.StringIO()):
                 onboard.no_hosts.main(args, state)
             return [call.args[1] for call in run.call_args_list]
-        for word in sorted(own | {"help", "__grant-hold"}):
-            with self.subTest(word=word):
-                self.assertEqual(started([word, "20"], local_only), [])
-        self.assertEqual(started(["-q", "-e", "A=b", "npm", "test"], local_only), [["npm", "test"]])
-        self.assertEqual(started(["npm test && echo ok"], local_only), [["/bin/sh", "-c", "npm test && echo ok"]])
-        self.assertEqual(started(["--host", "mini", "npm", "test"], local_only), [])
-        self.assertEqual(started(["npm", "test"], nothing), [])
-        self.assertEqual(started(["--local", "npm", "test"], nothing), [["npm", "test"]])
+        for state in (local_only, nothing):
+            for word in sorted(own | {"help", "__grant-hold"}):
+                with self.subTest(state=state, word=word):
+                    self.assertEqual(started([word, "20"], state), [])
+            with self.subTest(state=state):
+                self.assertEqual(started(["-q", "-e", "A=b", "npm", "test"], state), [["npm", "test"]])
+                self.assertEqual(started(["npm test && echo ok"], state), [["/bin/sh", "-c", "npm test && echo ok"]])
+                self.assertEqual(started(["--host", "mini", "npm", "test"], state), [])
+                self.assertEqual(started(["--local", "npm", "test"], state), [["npm", "test"]])
 
 
 class ProjectAdd(Onboard):
