@@ -227,8 +227,10 @@ class KernelScope(unittest.TestCase):
                 plain = subprocess.run(show, env=env, stdin=subprocess.DEVNULL, capture_output=True)
                 child = subprocess.Popen(scope.gate(show), env=env, stdin=scope.stdin, stdout=subprocess.PIPE)
                 scope.adopt(child, env)
-                gated = child.communicate(timeout=10)[0]
-                self.assertEqual((child.returncode, gated), (0, plain.stdout))
+                code = child.wait(timeout=10)
+                gated = child.stdout.read()
+                child.stdout.close()
+                self.assertEqual((code, gated), (0, plain.stdout))
                 if show[0] == "/usr/bin/env":
                     self.assertIn(b"npm_config_//registry/:_authToken=b\0", gated)
         missing = subprocess.Popen(scope.gate(["/no/such/command"]), env=env, stdin=scope.stdin,
