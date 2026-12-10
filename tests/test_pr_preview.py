@@ -153,6 +153,24 @@ class OneBranch(Preview):
         self.assertIn("toy tests ok", lines)
         self.assertRegex(lines[-3], r"^gate green: 1 check passed")
 
+    def test_a_folder_that_is_not_there_ends_in_one_line_and_exit_2(self):
+        lines = self.preview("--tree", os.path.join(self.work, "nonexistent"), code=2)
+        self.assertEqual(lines, ["heavy gate --pr-preview: no check ran: cannot run git in %s: No such file or "
+                                 "directory" % os.path.join(self.work, "nonexistent")])
+
+    def test_safe_bare_repository_explicit_in_the_git_config_still_previews(self):
+        config = os.path.join(self.work, "gitconfig")
+        with open(config, "w", encoding="utf-8") as stream:
+            stream.write("[safe]\n\tbareRepository = explicit\n")
+        self.env["GIT_CONFIG_GLOBAL"] = config
+        self.project(check("unit", "true"))
+        self.commit()
+        self.assertRegex(self.preview()[-3], r"^gate green: 1 check passed")
+        self.git("checkout", "-q", "-b", "topic")
+        self.write("b.txt", "b\n")
+        self.commit()
+        self.assertRegex(self.preview()[-3], r"^gate green: 1 check passed")
+
     def test_ctrl_c_stops_the_check_and_removes_the_clean_copy(self):
         self.project(check("slow", "%s; sleep 30" % self.mark("started")))
         self.commit()
@@ -227,6 +245,8 @@ class OneBranch(Preview):
         self.assertRegex(out, r"(?m)^  heavy install  +link heavy into ~/.local/bin")
 
 
+
+
 class TwoBranches(Preview):
     def setUp(self):
         super().setUp()
@@ -283,6 +303,26 @@ class TwoBranches(Preview):
         self.assertIn("into main", lines[0])
         self.assertIn("run docs: docs/guide.md matches its `when`", lines)
         self.assertIn("skip web: no file of the diff matches its `when`", lines)
+
+    def test_a_file_name_that_is_not_utf_8_in_the_merge_diff_ends_in_one_line_and_exit_2(self):
+        blob = self.git("hash-object", "-w", "--stdin", "--path", "web/x.js")
+        self.git("update-index", "--add", "--cacheinfo", "100644,%s,%s" % (blob, os.fsdecode(b"web/\xff.js")))
+        self.git("commit", "-qm", "odd name")
+        lines = self.preview(code=2)
+        self.assertTrue(lines[-1].startswith("heavy gate --pr-preview: no check ran: "), lines[-1])
+        self.assertTrue(lines[-1].endswith("not UTF-8, which the preview cannot match")
+                        or "cannot copy the merge" in lines[-1], lines[-1])
+        self.assertFalse(self.made("unit-ran"))
+
+    def test_a_blobless_clone_that_lacks_a_file_of_the_merge_ends_in_one_line_and_exit_2(self):
+        self.git("config", "uploadpack.allowFilter", "true")
+        clone = os.path.join(self.work, "clone")
+        self.git("clone", "-q", "--filter=blob:none", "file://" + self.repo, clone)
+        self.repo = clone
+        lines = self.preview("--base", "origin/main", code=2)
+        self.assertTrue(lines[-1].startswith("heavy gate --pr-preview: no check ran: cannot copy the merge out of "
+                                             "Git: "), lines[-1])
+        self.assertFalse(self.made("unit-ran"))
 
 
 if __name__ == "__main__":

@@ -18,8 +18,8 @@ clean copy is removed at the end, also after Ctrl-C.
 The PR gate does more, and this preview does none of it: it runs the tests step (gate.tests), places each check on a
 host with Heavy, gives each check the tips of the other served branches, and reuses verdicts.
 
-exit codes: 0 gate green, 1 gate red or a merge conflict, 2 no check ran (no commit, an unknown base, or no or a
-refused .ci/factory.json)
+exit codes: 0 gate green, 1 gate red or a merge conflict, 2 no check ran (no commit, an unknown base, no or a
+refused .ci/factory.json, or a Git call that failed)
 """
 import os
 import shlex
@@ -43,8 +43,23 @@ LOG = "<log file>"
 BOOTSTRAP = " (bootstrap: base has version 1)"
 
 
-def git(root, *args):
-    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+class Failed(Exception):
+    """A git or tar call that gave no answer the preview can use: no check runs, or no further check."""
+
+
+def git(cwd, *args, check=False):
+    try:
+        run = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+    except OSError as error:
+        raise Failed("cannot run git in %s: %s" % (cwd, error.strerror))
+    try:
+        out = run.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Failed("git %s printed a file name that is not UTF-8, which the preview cannot match" % args[0])
+    err = run.stderr.decode("utf-8", "replace").strip()
+    if check and run.returncode:
+        raise Failed("git %s failed: %s" % (args[0], err.splitlines()[-1] if err else "exit %d" % run.returncode))
+    return subprocess.CompletedProcess(run.args, run.returncode, out, err)
 
 
 def commit(root, ref):
@@ -72,7 +87,7 @@ def load(tree, folder, branch):
     return side, problem
 
 
-def gate_side(gitdir, root, copy, head, base, branch):
+def gate_side(repo, root, copy, head, base, branch):
     """(side, where its file is, label suffix, problem): the file at the base, as the PR gate reads it; else the one
     in HEAD, as the PR gate reads the pull request that brings the first file; else the one in the work tree."""
     folder, refused = os.path.basename(root), None
@@ -80,8 +95,8 @@ def gate_side(gitdir, root, copy, head, base, branch):
              (head, ("in HEAD", ", as the PR gate reads the pull request that adds it"), BOOTSTRAP))
     for at, where, suffix in tried[:1 if head == base else 2]:
         try:
-            side, problem = load(GitTree(gitdir, at), folder, branch)
-        except TreeError as error:
+            side, problem = load(GitTree(repo, at), folder, branch)
+        except (TreeError, ValueError) as error:
             side, problem = None, gate_project.config.problem("E-TREE", "/", str(error))
         if problem is None:
             return side, where, suffix, None
@@ -113,11 +128,11 @@ def verdict(result, limit):
     return {"verdict": "fail" if result.code else "pass", "log": LOG}
 
 
-def select(gitdir, side, base, tree):
+def select(repo, side, base, tree):
     """The check ids that the PR gate's selection runs for the diff of the merge (None: every check), each with its
     reason on a line."""
     checks = side.cfg["gate"]["checks"]
-    changed = git(gitdir, "diff-tree", "--name-only", "--no-renames", "-r", "-z", base + "^{tree}", tree)
+    changed = git(repo, "diff-tree", "--name-only", "--no-renames", "-r", "-z", base + "^{tree}", tree)
     paths = changed.stdout.split("\0")[:-1] if changed.returncode == 0 and changed.stdout.endswith("\0") else None
     chosen, tests = gate_project.selected(side, paths)
     if paths is None:
@@ -136,19 +151,34 @@ def select(gitdir, side, base, tree):
     return chosen
 
 
+def unpack(repo, tree, copy):
+    os.makedirs(copy)
+    try:
+        archive = subprocess.Popen(["git", "archive", tree], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        untar = subprocess.run(["tar", "-x", "-C", copy], stdin=archive.stdout, capture_output=True)
+    except OSError as error:
+        raise Failed("cannot copy the merge: %s" % error.strerror)
+    archive.stdout.close()
+    err = (archive.stderr.read() + untar.stderr).decode("utf-8", "replace").strip()
+    if archive.wait() or untar.returncode:
+        raise Failed("cannot copy the merge out of Git: %s" % (err.splitlines() or ["git archive or tar failed"])[-1])
+
+
 def preview(root, work, head, base, branch, limit):
-    gitdir, copy = os.path.join(work, "git"), os.path.join(work, "copy")
-    git(work, "init", "-q", "--bare", gitdir)
-    objects = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects").stdout.strip()
-    with open(os.path.join(gitdir, "objects", "info", "alternates"), "w", encoding="utf-8") as stream:
+    repo, copy = os.path.join(work, "git"), os.path.join(work, "copy")
+    git(work, "init", "-q", repo, check=True)
+    objects = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects", check=True).stdout.strip()
+    info = os.path.join(repo, ".git", "objects", "info")
+    os.makedirs(info, exist_ok=True)
+    with open(os.path.join(info, "alternates"), "w", encoding="utf-8") as stream:
         stream.write(objects + "\n")
     short = "HEAD (%s) into %s (%s)" % (head[:12], branch, base[:12])
     if head == base:
         say("HEAD is %s (%s): no pull request diff, so every check runs on a clean copy of it, as the PR gate does "
             "for a branch tip" % (branch, head[:12]))
-        tree = git(gitdir, "rev-parse", base + "^{tree}").stdout.strip()
+        tree = git(repo, "rev-parse", base + "^{tree}", check=True).stdout.strip()
     else:
-        merged = git(gitdir, "merge-tree", "--write-tree", "--name-only", base, head)
+        merged = git(repo, "merge-tree", "--write-tree", "--name-only", base, head)
         if merged.returncode == 1:
             files = merged.stdout.split("\n\n", 1)[0].splitlines()[1:]
             say("merge: %s: merge conflict in %s" % (short, ", ".join(dict.fromkeys(files))))
@@ -156,16 +186,11 @@ def preview(root, work, head, base, branch, limit):
             say('would post: %s failure on %s: "merge conflict with %s; update the PR"' % (CONTEXT, head[:12], branch))
             return 1
         if merged.returncode != 0:
-            say("heavy gate --pr-preview: no check ran: git merge-tree failed: %s" % merged.stderr.strip())
-            return 2
+            raise Failed("git merge-tree failed: %s" % merged.stderr)
         tree = merged.stdout.split()[0]
         say("merge: %s in a clean copy: no conflict" % short)
-    os.makedirs(copy)
-    archive = subprocess.Popen(["git", "--git-dir", gitdir, "archive", tree], stdout=subprocess.PIPE)
-    subprocess.run(["tar", "-x", "-C", copy], stdin=archive.stdout, check=True)
-    archive.stdout.close()
-    archive.wait()
-    side, where, suffix, problem = gate_side(gitdir, root, copy, head, base, branch)
+    unpack(repo, tree, copy)
+    side, where, suffix, problem = gate_side(repo, root, copy, head, base, branch)
     if problem and problem["code"] == "E-MISSING":
         say("heavy gate --pr-preview: no check ran: no %s at %s, in HEAD or in %s" % (CONFIG, branch, root))
         say("next: `heavy project add -- <your test command>` writes a starter file")
@@ -176,7 +201,7 @@ def preview(root, work, head, base, branch, limit):
         return 2
     checks = side.cfg["gate"]["checks"]
     say("gate: %s of %s %s%s" % (count(len(checks)), CONFIG, *where))
-    chosen, label = (None, branch) if head == base else (select(gitdir, side, base, tree), "PR N" + suffix)
+    chosen, label = (None, branch) if head == base else (select(repo, side, base, tree), "PR N" + suffix)
     steps = [Step(check["id"], side.suites[check["id"]].argv, check["seconds"], side.suites[check["id"]].env)
              for check in checks if chosen is None or check["id"] in chosen]
     for step in steps:
@@ -219,25 +244,30 @@ def main(args):
         print(__doc__.strip())
         return 0
     root = os.path.abspath(args.tree) if args.tree else local_gate.top(os.getcwd())
-    head = commit(root, "HEAD")
-    if head is None:
-        say("heavy gate --pr-preview: %s has no Git commit, so there is no pull request to preview" % root)
-        return 2
-    name = args.base or default_base(root)
-    base = commit(root, name)
-    if base is None:
-        say("heavy gate --pr-preview: no commit %s in %s (--base names the branch the pull request goes into)"
-            % (name, root))
-        return 2
-    branch = branch_of(root, name)
-    say("PR gate preview: a pull request of HEAD into %s, checked on this machine with no GitHub and no SSH host; "
-        "nothing is posted" % branch)
-    if git(root, "status", "--porcelain").stdout.strip():
-        say("uncommitted changes are left out: a pull request has only commits (`git status` lists them)")
-    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(number, lambda number, frame: sys.exit(128 + number))
-    work = tempfile.mkdtemp(prefix="heavy-pr-preview-")
+    work = None
     try:
+        head = commit(root, "HEAD")
+        if head is None:
+            say("heavy gate --pr-preview: %s has no Git commit, so there is no pull request to preview" % root)
+            return 2
+        name = args.base or default_base(root)
+        base = commit(root, name)
+        if base is None:
+            say("heavy gate --pr-preview: no commit %s in %s (--base names the branch the pull request goes into)"
+                % (name, root))
+            return 2
+        branch = branch_of(root, name)
+        say("PR gate preview: a pull request of HEAD into %s, checked on this machine with no GitHub and no SSH "
+            "host; nothing is posted" % branch)
+        if git(root, "status", "--porcelain").stdout.strip():
+            say("uncommitted changes are left out: a pull request has only commits (`git status` lists them)")
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, lambda number, frame: sys.exit(128 + number))
+        work = tempfile.mkdtemp(prefix="heavy-pr-preview-")
         return preview(root, work, head, base, branch, args.limit)
+    except Failed as error:
+        say("heavy gate --pr-preview: no check ran: %s" % error)
+        return 2
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
