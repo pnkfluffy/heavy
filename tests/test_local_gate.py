@@ -90,8 +90,8 @@ class Gate(Tree):
         self.assertRegex(lines[3], r"^\[1/1\] smoke: passed in \d+\.\d s$")
         self.assertRegex(lines[4], r"^gate green: 1 check passed in \d+\.\d s$")
         self.assertEqual(lines[5:], [
-            "next: to gate pull requests, commit .ci/factory.json; the PR gate needs GitHub and an SSH host",
-            "add it: `heavy host add` (this machine) or `heavy host add NAME USER@ADDR`, then `heavy project add`"])
+            "next: `heavy gate --pr-preview` previews the PR gate here, with no GitHub; nothing is posted",
+            "the real PR gate needs GitHub and an SSH host: `heavy host add NAME USER@ADDR`, `heavy project add`"])
         self.assertLessEqual(max(map(len, lines[5:])), 100)
 
     def test_a_failed_check_makes_the_gate_red_and_is_named_and_the_checks_after_it_still_run(self):

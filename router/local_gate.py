@@ -1,6 +1,7 @@
 """heavy gate: run the gate of a repository on this machine, now.
 
 usage: heavy gate [--tree DIR] [--limit SECONDS]
+       heavy gate --pr-preview [--base REF]   the PR gate of HEAD, merged into REF in a clean copy, here (--help)
 
   --tree DIR        the repository (default: the Git top level of the current folder, else the current folder)
   --limit SECONDS   stop a check that runs longer (default 3600, the shortest limit of the PR gate)
@@ -135,7 +136,14 @@ def main(argv):
     parser.add_argument("--tree")
     parser.add_argument("--limit", default=str(LIMIT_S))
     parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--pr-preview", action="store_true")
+    parser.add_argument("--base")
     args = parser.parse_args(argv)
+    if args.base and not args.pr_preview:
+        parser.error("--base goes with --pr-preview")
+    if args.pr_preview:
+        import pr_preview
+        return pr_preview.main(args)
     if args.help:
         print(__doc__.strip())
         return 0
@@ -191,6 +199,6 @@ def main(argv):
         say("gate red: %d of %s failed in %.1f s: %s" % (len(failed), count(len(results)), took, ", ".join(failed)))
         return 1
     say("gate green: %s passed in %.1f s" % (count(len(results)), took))
-    say("next: to gate pull requests, commit %s; the PR gate needs GitHub and an SSH host" % CONFIG)
-    say("add it: `heavy host add` (this machine) or `heavy host add NAME USER@ADDR`, then `heavy project add`")
+    say("next: `heavy gate --pr-preview` previews the PR gate here, with no GitHub; nothing is posted")
+    say("the real PR gate needs GitHub and an SSH host: `heavy host add NAME USER@ADDR`, `heavy project add`")
     return 0
