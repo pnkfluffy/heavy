@@ -17,6 +17,11 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 - `python3 dashboard/factory/server.py --sample` serves the recorded sample fleet on the default port 43002. With
   no Heavy job logged on this machine, the dashboard page says so in one line and names that command, and so do
   the server's start text and, on a machine with no Heavy config, the `Dashboard:` line of `heavy`.
+- `heavy gate [--tree DIR]` runs the gate checks of a repository's `.ci/factory.json` on this machine, in the work
+  tree as it is, with no SSH, GitHub or sandbox, and prints `gate green` (exit 0) or `gate red` (exit 1). It works
+  before any machine is added. The word `gate` is now Heavy's own: `heavy --local gate` runs a command of that
+  name. After `heavy project add -- <cmd>` writes a starter file on a machine with no Heavy config, its `next:`
+  line names `heavy gate` (was `heavy --local <cmd>`).
 
 ### Changed
 

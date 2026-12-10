@@ -191,10 +191,13 @@ local_run() {
 }
 check 'on a local-only host, heavy echo and heavy --local echo print only the output of the command' \
   local_run 12-heavy-echo 13-heavy-local-echo
+check 'after heavy project add writes a starter, heavy gate runs its check here and is green' sh -c \
+  '[ "$1" = 0 ] && grep -qx "toy tests ok" "$2" && grep -q "^gate green: 1 check passed" "$2"' sh \
+  "$(code 21-gate)" "$out/21-gate.out"
 check "first-contact commands that exit 0: $passed of $total (at least $min_ok)" [ "$passed" -ge "$min_ok" ]
 if [ "$fail" != 0 ]; then
   for label in 01-demo-run 02-demo-batch 06-heavy-noargs 08-heavy-version 09-heavy-status check-echo-before-add \
-    11-host-add 12-heavy-echo 13-heavy-local-echo check-host-add-again 14-project-add \
+    11-host-add 12-heavy-echo 13-heavy-local-echo check-host-add-again 14-project-add 21-gate \
     15-factory 16-ciq-help 17-ciq-status 18-hooks-usage 19-heavy-demo check-batch-paths check-readme-try check-dashboard-port \
     check-page-empty check-page-sample check-page-demo check-page-data; do
     printf '\n== %s (exit %s)\n' "$label" "$(code "$label")"
