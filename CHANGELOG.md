@@ -41,6 +41,9 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   `heavy host add`. A machine with a Heavy config sees no change.
 - The README shows the path after the demo on the first screen, and states the GitHub scope, the test count per
   platform, how jobs run in parallel, how to install, and what runs where.
+- The README now has the whole first run at the top: the two demos as one first command, the dashboard command,
+  and 3 lines that link `heavy`, run your own test command and gate your own repository with no host added. It
+  names one dashboard command and one port, lists what Heavy does not do, and is shorter.
 - The logo files were renamed to `assets/logo/heavy-*`, so the file names match the project name.
 
 ## 2026-12-10

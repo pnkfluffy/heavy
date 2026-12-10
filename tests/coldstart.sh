@@ -64,9 +64,13 @@ run check-batch-paths 'sh examples/demo/batch.sh > "$HOME/batch.out" 2>&1 &&
   grep -oE "(^| )/[^ ]+" "$HOME/batch.out" | sed "s/^ //" > "$HOME/paths" && test -s "$HOME/paths" &&
   while read -r p; do test -e "$p" || { echo "missing after exit: $p"; exit 1; }; done < "$HOME/paths"'
 awk '/^```sh$/ { inside = 1; next } /^```/ { if (inside && found) exit; inside = 0; next }
-  inside && !/^git clone / && !/^cd heavy$/ { print; if ($0 == "sh examples/demo/run.sh") found = 1 }' \
+  inside && !/^git clone / && !/^cd heavy$/ { sub(/^ +/, ""); print; if ($0 == "sh examples/demo/run.sh") found = 1 }' \
   "$root/README.md" > "$box/src/heavy/try.sh"
 run check-readme-try 'cat try.sh && grep -qx "sh examples/demo/run.sh" try.sh && sh -eu try.sh'
+awk '/^### Your own repo / { found = 1 } found && /^```sh$/ { inside = 1; next } inside && /^```/ { exit } inside' \
+  "$root/README.md" > "$box/src/heavy/own.sh"
+run check-readme-own-repo 'mkdir -p "$HOME/code/myapp" && git init -q "$HOME/code/myapp" &&
+  printf "test:\n\t@echo toy tests ok\n" > "$HOME/code/myapp/Makefile" && cat own.sh && sh -eu own.sh'
 run check-hooks-unknown 'code=0; sh examples/demo/hooks.sh nope || code=$?; echo "exit $code"; [ "$code" = 2 ]'
 run check-dashboard-port 'python3 dashboard/factory/server.py --help | grep -e "--port PORT" || exit 1
   python3 dashboard/factory/server.py --port 43009 > "$HOME/port.log" 2>&1 & pid=$!; sleep 4;
@@ -168,6 +172,9 @@ check 'hooks.sh with no tool prints what it is and how to call it, and exits 0' 
   "$(code 18-hooks-usage)" "$out/18-hooks-usage.out"
 check 'hooks.sh with an unknown tool exits 2' [ "$(code check-hooks-unknown)" = 0 ]
 check 'the README quick start commands exit 0' [ "$(code check-readme-try)" = 0 ]
+check 'the README commands for your own repository link heavy, run make test here and print gate green' sh -c \
+  '[ "$1" = 0 ] && [ "$(grep -cx "toy tests ok" "$2")" = 2 ] && grep -q "^gate green: 1 check passed" "$2"' sh \
+  "$(code check-readme-own-repo)" "$out/check-readme-own-repo.out"
 check 'dashboard/factory/server.py --port PORT is in --help and serves there' [ "$(code check-dashboard-port)" = 0 ]
 local_only_added() {
   [ "$(code 11-host-add)" = 0 ] && [ "$(wc -l < "$1")" -eq 3 ] &&
@@ -197,8 +204,8 @@ check "first-contact commands that exit 0: $passed of $total (at least $min_ok)"
 if [ "$fail" != 0 ]; then
   for label in 01-demo-run 02-demo-batch 06-heavy-noargs 08-heavy-version 09-heavy-status check-echo-before-add \
     check-exit-before-add 11-host-add 12-heavy-echo 13-heavy-local-echo check-host-add-again 14-project-add 21-gate \
-    15-factory 16-ciq-help 17-ciq-status 18-hooks-usage 19-heavy-demo check-batch-paths check-readme-try check-dashboard-port \
-    check-page-empty check-page-sample check-page-demo check-page-data; do
+    15-factory 16-ciq-help 17-ciq-status 18-hooks-usage 19-heavy-demo check-batch-paths check-readme-try \
+    check-readme-own-repo check-dashboard-port check-page-empty check-page-sample check-page-demo check-page-data; do
     printf '\n== %s (exit %s)\n' "$label" "$(code "$label")"
     tail -n 20 "$out/$label.out" | cut -c 1-400
   done

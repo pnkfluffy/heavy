@@ -1,10 +1,12 @@
-"""README steps 3 and 4 as a stranger runs them: their commands and those of "Gate a GitHub PR", in a copy of this tree
-with no config/site.json, config/routing.json or config/system.json and a passwd home with no ~/.config/compute.
+"""The README's own-repository path as a stranger runs it: the commands of "Your own repo", "Add machines" and
+"Gate a GitHub PR", in a copy of this tree with no config/site.json, config/routing.json or config/system.json and
+a passwd home with no ~/.config/compute.
 
-`heavy` on the PATH is a stand-in that runs router/heavy.py with the passwd home of the test, a stand-in ssh that
-answers the host checks of `heavy host add`, and jobs placed with probes on this machine. `heavy <cmd>` runs as
-`heavy where <cmd>`: the test places the job and starts nothing. gh, node and git push are stand-ins; the lines that
-run the gate service (`pr_gate.py run`) or set up Git credentials are left out.
+`heavy` on the PATH is a stand-in that runs router/heavy.py with the passwd home of the test and a stand-in ssh that
+answers the host checks of `heavy host add`. With no host added, and for `heavy gate`, it runs the command as heavy
+does. With a fleet, `heavy <cmd>` runs as `heavy where <cmd>` with probes on this machine: the test places the job
+and starts nothing. The `export PATH` of the link line is left out, so that `heavy` stays the stand-in. gh, node and
+git push are stand-ins; the lines that set up Git credentials are left out.
 """
 import json
 import os
@@ -18,7 +20,10 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 README = os.path.join(ROOT, "README.md")
 LOCAL_CONFIG = ("config/site.json", "config/routing.json", "config/system.json")
-SKIPPED = ("gh auth ", "git push", 'python3 "$heavy_src/gh-tools/pr_gate.py" run')
+SKIPPED = ("gh auth ", "git push")
+EXPORT = ' && export PATH="$HOME/.local/bin:$PATH"'
+NOTICE = ("[heavy] no host added: `heavy <cmd>` runs here as you, with no SSH and no sandbox; `heavy host add` sets up "
+          "hosts and ends this notice")
 HEAVY = r'''#!/usr/bin/env python3
 import os, pwd, subprocess, sys
 from unittest import mock
@@ -29,12 +34,15 @@ class P(object):
 pwd.getpwuid = lambda uid: P
 sys.path.insert(0, os.path.join(tree, "router"))
 args = sys.argv[1:]
+import no_hosts, onboard
+state = no_hosts.state(os.path.dirname(onboard.SYSTEM), os.path.isfile(onboard.SYSTEM))
 if args[:2] in (["host", "add"], ["project", "add"]):
-    import no_hosts, onboard
     onboard.SSH, onboard.RSYNC = os.path.join(bin_dir, "fake-ssh"), os.path.join(bin_dir, "rsync")
-    sys.exit(onboard.main(args, no_hosts.state(os.path.dirname(onboard.SYSTEM), os.path.isfile(onboard.SYSTEM))))
-sys.argv = ["heavy", "where", *args]
+    sys.exit(onboard.main(args, state))
+sys.argv = ["heavy", *args] if state != no_hosts.FLEET or args[:1] == ["gate"] else ["heavy", "where", *args]
 import heavy
+if sys.argv[1:] == args:
+    sys.exit(heavy.cli())
 probe = {"tools": [], "ncpu": 2, "load": [0, 0, 0], "mem_free_pct": 80, "mem_used_pct": 20, "cpu_busy": 0,
          "platform": "linux", "running": []}
 healthy = ("synthetic 419430400 209715200 209715200 50% /\nSWAP total = 0.00M  used = 0.00M  free = 0.00M\n"
@@ -71,7 +79,7 @@ esac
 def block(text, start):
     """The shell lines of the first sh block after start."""
     found = re.search(r"```sh\n(.*?)\n\s*```", text[text.index(start):], re.S).group(1)
-    return [line for line in textwrap.dedent(found).splitlines()
+    return [line.replace(EXPORT, "") for line in textwrap.dedent(found).splitlines()
             if not any(line.startswith(skip) for skip in SKIPPED)]
 
 
@@ -100,6 +108,8 @@ class ReadmeQuickStartTest(unittest.TestCase):
             stream.write('{"scripts": {"test": "node test.js"}}\n')
         with open(os.path.join(app, "package-lock.json"), "w") as stream:
             stream.write("{}\n")
+        with open(os.path.join(app, "Makefile"), "w") as stream:
+            stream.write("test:\n\t@echo toy tests ok\n")
         for argv in (["init", "-q", "-b", "main"], ["remote", "add", "origin", "https://github.com/octo/myapp.git"],
                      ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty",
                       "-m", "start"]):
@@ -121,25 +131,35 @@ class ReadmeQuickStartTest(unittest.TestCase):
         with open(os.path.join(self.home, ".config", "compute", "system.json"), encoding="utf-8") as stream:
             return json.load(stream)
 
-    def test_step_3_adds_this_machine_and_places_a_job(self):
-        result = self.sh(block(self.readme, "### 3. Add this machine"))
+    def test_your_own_repo_runs_and_gates_with_no_host_added(self):
+        lines = block(self.readme, "### Your own repo (2 minutes)")
+        self.assertIn(EXPORT, self.readme)
+        result = self.sh(lines)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.system(), {"version": 1, "hosts": {"local": {"ssh": "localhost", "os": "linux"}}})
-        self.assertRegex(result.stdout.splitlines()[-1], r"^local \(")
-        self.assertTrue(os.path.islink(os.path.join(self.home, ".local/bin/heavy")))
+        self.assertEqual(os.path.realpath(os.path.join(self.home, ".local/bin/heavy")),
+                         os.path.realpath(os.path.join(self.tree, "router", "heavy.py")))
+        self.assertEqual(result.stderr.splitlines(), [NOTICE])
+        out = result.stdout.splitlines()
+        self.assertEqual(out[0], "toy tests ok")
+        self.assertRegex(out[-2], r"^gate green: 1 check passed in ")
+        app = os.path.join(self.home, "code", "myapp")
+        with open(os.path.join(app, ".ci", "factory.json"), encoding="utf-8") as stream:
+            self.assertEqual(json.load(stream)["gate"]["checks"][0]["run"], ["make", "test"])
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".config", "compute")))
+        shown = re.search(r"## Before you add a machine\n.*?```text\n(.*?)\n```", self.readme, re.S).group(1)
+        self.assertEqual(shown.splitlines()[:4], ["$ heavy make test", NOTICE, "toy tests ok", "$ heavy gate"])
+        ran = [line for line in out if line.startswith(("[1/1]", "toy ", "gate "))][1:]
+        self.assertEqual(shown.splitlines()[4:], [re.sub(r"in \d+\.\d s", "in 0.0 s", line) for line in ran])
 
-    def test_steps_3_and_4_add_two_hosts_and_place_a_job(self):
-        result = self.sh(block(self.readme, "### 3. Add this machine")
-                         + block(self.readme, "### 4. Add another machine"))
+    def test_add_machines_adds_two_hosts_and_places_a_job(self):
+        result = self.sh(block(self.readme, "## Add machines (5 minutes)"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.system(), {"version": 1, "hosts": {
             "local": {"ssh": "localhost", "os": "linux"}, "mini": {"ssh": "me@mini.local", "os": "darwin"}}})
         self.assertRegex(result.stdout.splitlines()[-1], r"^(local|mini) \(")
-        self.assertTrue(os.path.islink(os.path.join(self.home, ".local/bin/heavy")))
 
     def test_the_gate_section_enrolls_the_repository_with_a_valid_starter(self):
-        result = self.sh(block(self.readme, "### 3. Add this machine") + block(self.readme, "### 4. Add another machine")
-                         + block(self.readme, "#### Gate a GitHub PR"))
+        result = self.sh(block(self.readme, "## Add machines (5 minutes)") + block(self.readme, "### Gate a GitHub PR"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         system = self.system()
         self.assertEqual(system["projects"], {"myapp": {"repo": "octo/myapp", "repo_id": 4242, "branch": "main"}})
@@ -154,7 +174,7 @@ class ReadmeQuickStartTest(unittest.TestCase):
         self.assertIn(".ci/factory.json", log)
 
     def test_the_wire_your_own_repo_file_is_a_valid_gate(self):
-        found = re.search(r"#### Wire your own repo\n.*?```json\n(.*?)\n```", self.readme, re.S)
+        found = re.search(r"### Wire your own repo\n.*?```json\n(.*?)\n```", self.readme, re.S)
         app = os.path.join(self.home, "code", "myapp")
         os.makedirs(os.path.join(app, ".ci"))
         with open(os.path.join(app, ".ci", "factory.json"), "w", encoding="utf-8") as stream:
