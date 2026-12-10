@@ -1,16 +1,16 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo/anvil-lockup-dark-512.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/logo/anvil-lockup-light-512.png">
-  <img src="assets/logo/anvil-lockup-light-512.png" alt="Heavy" width="256" height="80">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo/heavy-lockup-dark-512.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/logo/heavy-lockup-light-512.png">
+  <img src="assets/logo/heavy-lockup-light-512.png" alt="Heavy" width="256" height="80">
 </picture>
 
 ## CI for machines you already own.
 
-Heavy runs your tests, builds and agent jobs on your homelab or small fleet, over plain SSH. No cloud runners needed.
+Heavy runs your tests, builds and agent jobs on machines you own, two at home or a team's rack, over SSH. No cloud needed.
 
 ### Quick start
 
-**Needs only Git, Python 3.10 or later and a POSIX shell.** No SSH, GitHub account or cloud.
+**Needs only Git, Python 3.10 or later and a POSIX shell.** No SSH, cloud or account. The PR gate needs GitHub; jobs do not.
 
 ```sh
 git clone https://github.com/pnkfluffy/heavy.git && cd heavy
@@ -18,35 +18,35 @@ sh examples/demo/run.sh
 sh examples/demo/batch.sh
 ```
 
-Look for `gate passed`, then `batch passed`.
+**1 min:** look for `gate passed`, then `batch passed`. **2 min:** [add this machine](#3-add-this-machine-2-minutes), no SSH needed. **5 min:** [add more and gate PRs](#4-add-another-machine-and-gate-prs-5-minutes).
 
 <img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" height="360" alt="Heavy dashboard catching a broken merge in the post-merge batch, bisecting the culprit, and reverting it while new PRs keep landing">
 
 *A broken merge caught in the post-merge batch, bisected automatically, and reverted while new PRs keep landing.*
 
-**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can still change. Apache-2.0, so change any part of it to fit your fleet.
+**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can still change. Every PR runs 2,077 Python tests on Linux and again on macOS. Apache-2.0, so change any part of it to fit your fleet.
 
-**Platforms.** Linux and macOS, tested in CI on every PR. Windows through WSL2 and Linux on ARM64 are not in CI; Heavy is Python standard library plus POSIX `sh`, with nothing to compile.
+**Install.** Clone, then link one file onto your `PATH` ([step 3](#3-add-this-machine-2-minutes)). Heavy is Python standard library plus POSIX `sh`, with nothing to build. WSL2 and ARM64 Linux are not in CI. `main` is ahead of the only tag, `v0.1.0` ([changelog](CHANGELOG.md)).
 
-**Cost.** GitHub lists its hosted runners at $0.006 per minute for Linux 2-core and $0.062 for macOS ([pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing), December 2026). Heavy adds no per-minute charge: a job on your own machine costs its power.
+**Cost.** GitHub lists its hosted runners at $0.006 per minute for Linux 2-core and $0.062 for macOS ([pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing), December 2026). Heavy adds no per-minute charge: a job costs its power.
 
 ## What Heavy does
 
 - **Runs each job on your least busy machine.** `heavy npm test` picks a host from live CPU, memory and disk, syncs the work tree over SSH and rsync, and streams the output back.
-- **Gates PRs fast, runs full suites after merge.** A short gate lands the PR; the post-merge batch runs the long suites.
-- **Finds and reverts a bad merge.** When the batch is red, Heavy bisects it and reverts the culprit.
-- **Fits any repository.** Coding agents that open dozens of PRs a day are one use. The PR gate uses GitHub and `gh`; `heavy <cmd>` and the demos do not.
-- **Keeps you in control.** Jobs use your own SSH keys, and `heavy host add` never accepts a host key for you. See [SECURITY.md](SECURITY.md).
+- **Runs many jobs at once.** Jobs run in parallel across hosts, as many per host as its memory and disk limits allow, and the optional queue adds CPU-based admission. Heavy does not cache build outputs between jobs.
+- **Gates PRs fast, then finds and reverts a bad merge.** A short gate lands the PR. The post-merge batch runs the long suites; when it is red, Heavy bisects it and reverts the culprit.
+- **Fits any repository.** `heavy <cmd>` and the demos work in any folder or Git repository, GitLab included. The PR gate uses GitHub and `gh`.
+- **Keeps you in control.** Jobs use your own SSH keys, and `heavy host add` never accepts a host key for you. See [what runs where](#security).
 
-**Next steps.** [Live dashboard replay](#2-live-dashboard-replay-2-minutes) (2 minutes). [Add your own machine](#3-add-your-own-machine-5-minutes) (5 minutes) with `heavy host add`.
+**Next steps.** [Add this machine](#3-add-this-machine-2-minutes) with no SSH server. SSH is needed only for [other machines and the PR gate](#4-add-another-machine-and-gate-prs-5-minutes).
 
 ## Quick start in detail
 
 ### 1. Offline demo (1 minute)
 
-The demos run on this machine without SSH, a GitHub account, or a queue. Run them from the checkout, as in the [Quick start](#quick-start) above.
+Both demos run on this machine.
 
-The first demo validates the sample project, plans the gate, and runs its checks. Each step prints one line. Look for `gate passed` and `batch passed`. Add `--json` to see the raw plans. The second demo plants a red merge, bisects it, reverts it, and runs a handback hook. Look for `hook: event=reverted` and `batch passed`. Add `--proof DIR` to keep its proof report in `DIR`. After you link `heavy` (step 3.3), `heavy demo` runs the first demo from any folder.
+The first validates the sample project, plans the gate, and runs its checks. The second plants a red merge, bisects it, and reverts it.
 
 #### Wire your own repo
 
@@ -66,7 +66,7 @@ python3 pipeline/cli.py validate --tree ~/code/myapp
 python3 pipeline/cli.py plan gate --tree ~/code/myapp
 ```
 
-`heavy project add -- CMD` (below) writes this file for you. For a post-merge batch with bisect and revert, set `"type": "batch"` and add `batch.suites`. [examples/demo/.ci/factory.json](examples/demo/.ci/factory.json) is a full example, and the [config schema](pipeline/engine/schema/factory.v2.schema.json) describes every key. Run `python3 pipeline/cli.py batch --help` to run a batch on your own repository.
+`heavy project add -- CMD` (below) writes this file for you. Demo options: `run.sh --json` shows the raw plans, and `batch.sh --proof DIR` keeps its proof report in `DIR`; it also runs a handback hook (look for `hook: event=reverted`). After you link `heavy` (step 3), `heavy demo` runs the first demo from any folder. For a post-merge batch with bisect and revert, set `"type": "batch"` and add `batch.suites`. [examples/demo/.ci/factory.json](examples/demo/.ci/factory.json) is a full example, and the [config schema](pipeline/engine/schema/factory.v2.schema.json) describes every key. Run `python3 pipeline/cli.py batch --help` to run a batch on your own repository.
 
 ### 2. Live dashboard replay (2 minutes)
 
@@ -76,33 +76,53 @@ sh examples/demo/dashboard.sh
 
 Open `http://127.0.0.1:43003/`. You see a sample fleet with jobs at each station. The page serves a recorded answer (`CIF_REPLAY` mode) and reads no live data. Press Ctrl-C to stop. The [Dashboard](#dashboard) section starts the same page on your own fleet.
 
-### 3. Add your own machine (5 minutes)
+<a id="3-add-your-own-machine-5-minutes"></a>
 
-This step runs `heavy <cmd>` on this machine, a home LAN, or both, and gates GitHub PRs.
+### 3. Add this machine (2 minutes)
+
+This step needs no SSH server. Link Heavy from this checkout, add the machine you are on, and run your own command in your own folder. `~/.local/bin` must be on your `PATH`.
+
+```sh
+heavy_src=$PWD
+mkdir -p "$HOME/.local/bin"
+ln -s "$PWD/router/heavy.py" "$HOME/.local/bin/heavy"
+heavy host add                       # this machine
+cd ~/code/myapp
+heavy npm test                       # any command of yours
+```
+
+`heavy host add` checks this machine over SSH at `localhost`. When the check passes, it saves this machine as the host `local`, and Heavy reaches it over SSH like any other host. When no SSH server answers, or another check fails, it adds this machine as a **local-only host**, prints each failed check as a `fix:` line, and exits 0. On a local-only host:
+
+- `heavy <cmd>` runs the command on this machine, in the folder you are in, as you. It uses no SSH, makes no copy of the work tree, and does not sandbox the command. The exit code is the command's.
+- `heavy status` and `heavy where <cmd>` say that this machine is the only host, in local-only mode.
+- SSH is needed only for other machines and the PR gate. Fix the printed lines and run `heavy host add` again to switch this machine to SSH. Adding any host over SSH ends local-only mode.
+
+Before you add a machine, `heavy <cmd>` runs nothing and prints the next step. `heavy --local <cmd>` runs one command here without adding anything.
+
+### 4. Add another machine and gate PRs (5 minutes)
+
+This step needs SSH. It runs `heavy <cmd>` on this machine, a home LAN, or both, and gates GitHub PRs.
 
 Plain LAN SSH works directly with `user@<host>.local` or `user@<LAN IP>`. Tailscale or WireGuard is optional; you only need a VPN when your machines sit on different networks (for example, a laptop you take outside).
 
 1. Install Git 2.40 or later, rsync 3.1 or later, the OpenSSH client and server, `/usr/bin/python3`, and the GitHub CLI (`gh`) on this machine. Turn on the SSH server (macOS: System Settings > General > Sharing > Remote Login; Ubuntu: `sudo apt install openssh-server`). Each job host needs SSH, Git, rsync 3.1 or later, and `/usr/bin/python3`. On macOS, install Homebrew rsync.
 2. Make sure SSH to every job host works without a prompt. Heavy reaches this machine over SSH too, at `localhost`. If you do not have a key yet, run `ssh-keygen` and add the public key to `~/.ssh/authorized_keys` on each job host. Make sure `~/.ssh/config` exists (an empty file is fine).
-3. Link Heavy from this checkout, add your hosts, and run a job. `~/.local/bin` must be on your `PATH`.
+3. Add your hosts and run a job, in the same shell as step 3.
 
    ```sh
-   heavy_src=$PWD
-   mkdir -p "$HOME/.local/bin"
-   ln -s "$heavy_src/router/heavy.py" "$HOME/.local/bin/heavy"
-   heavy host add                       # this machine
+   heavy host add                       # this machine, over SSH now
    heavy host add mini me@mini.local    # a machine on the LAN
    cd ~/code/myapp
    heavy npm test                       # runs on the best host
    ```
 
-`heavy host add` probes the host with one `ssh -o BatchMode=yes` call and never auto-accepts host keys. If any check fails (promptless SSH, `uname`, `/usr/bin/python3`, Git, or rsync 3.1), it prints one `fix:` line and writes nothing. When all checks pass, it saves the host to `~/.config/compute/system.json`. With no argument, it adds this machine as `local` at `localhost`. Running the command again re-checks the host and prints `already added`. Changing the address for an existing name requires `--replace`. Pass `--offers browser` to mark a host for browser jobs (`pw`).
+`heavy host add` probes the host with one `ssh -o BatchMode=yes` call and never auto-accepts host keys. If any check of a named host fails (promptless SSH, `uname`, `/usr/bin/python3`, Git, or rsync 3.1), it prints one `fix:` line for each and writes nothing. When all checks pass, it saves the host to `~/.config/compute/system.json`. With no argument, it adds this machine as `local` at `localhost`; only on a machine with no Heavy config does a failed check make it a local-only host (step 3). Running the command again re-checks the host and prints `already added`. Changing the address for an existing name requires `--replace`. Pass `--offers browser` to mark a host for browser jobs (`pw`).
 
 Heavy needs no other config file or environment variable. It picks a host from live CPU, memory, and disk readings, syncs the work tree into `~/compute-router.noindex`, streams command output back, and copies back the results you request. Run `heavy where <cmd>` to see which host Heavy would pick without running anything. Heavy installs Node and npm dependencies on the host only when a project declares its Node version (`.node-version`, `.nvmrc`, or `package.json` `engines.node`). Running `heavy project add -- npm test` below writes `.node-version` if the project does not name one.
 
 #### Gate a GitHub PR
 
-Enroll a repository and start the gate. Run these commands in the same shell as step 3.3, inside a checkout of your GitHub repository:
+Enroll a repository and start the gate. This needs a host added over SSH (step 4), a GitHub repository and a `gh` login. Run these commands in the same shell as step 3, inside a checkout of your GitHub repository:
 
 ```sh
 cd ~/code/myapp
@@ -137,7 +157,7 @@ To enable a post-merge batch, set `"type": "batch"` and `batch.suites` in `.ci/f
 Device A is where you write code. Device B is an always-on Mac mini or Linux box.
 
 - **Device A** runs `heavy <cmd>`. Add Device B with `heavy host add deviceb me@deviceb.local`. Heavy syncs the work tree to Device B over SSH, runs the build or test there, and streams output back.
-- **Device B** runs CI. Run step 3.3 and `heavy project add` on Device B, then start `pr_gate.py run` there so PR gates keep running when Device A sleeps.
+- **Device B** runs CI. Run steps 3 and 4 and `heavy project add` on Device B, then start `pr_gate.py run` there so PR gates keep running when Device A sleeps.
 - When jobs from Device A and gates on Device B share Device B, add [`ciq`](#share-the-fleet-between-many-agents-optional-ciq) on Device B.
 
 ### Share the fleet between many agents (optional `ciq`)
@@ -183,7 +203,8 @@ Install Node.js 22 or later to include the watcher tests. The script skips them 
 
 ## What it needs
 
-- **Caller and job hosts:** SSH, Git, rsync 3.1 or later, and `/usr/bin/python3`.
+- **Platforms:** Linux and macOS, tested in CI on every PR. Windows through WSL2 and Linux on ARM64 are not in CI. Heavy has nothing to compile.
+- **Caller and job hosts:** SSH, Git, rsync 3.1 or later, and `/usr/bin/python3`. A local-only host needs only `/usr/bin/python3`.
 - **macOS:** Install Homebrew rsync. Heavy checks `/opt/homebrew/bin/rsync` before `/usr/bin/rsync` on the caller, and SSH must find Homebrew rsync on each macOS job host.
 - **GitHub PR gate:** A GitHub repository and the `gh` CLI.
 - **Node.js projects:** Heavy manages Node.js for projects with `.node-version`, `.nvmrc`, `package.json` `engines.node`, or a project config that sets `node`. On a cache miss, the runner downloads Node from `nodejs.org` with `curl`. Set `install.node_cache_only: true` in routing config to require a preloaded runtime instead.
@@ -244,7 +265,26 @@ A routing or site file reads the `system.json` in its own directory.
 
 ## Security
 
-`heavy` runs the commands its caller gives it on your hosts. Read [SECURITY.md](SECURITY.md) before giving anyone access.
+`heavy` runs the commands its caller gives it on your hosts. Read [SECURITY.md](SECURITY.md) before giving anyone access. What runs where:
+
+- **As whom.** A job runs on one of your hosts as the SSH login user of that host. It can do anything that user can.
+- **Over what.** Heavy reaches every host, `localhost` too, with the system `ssh` client, your own keys and your `~/.ssh/config`, and it never answers a prompt. Files travel by rsync over the same SSH connection.
+- **Host keys.** Heavy never accepts a host key for you. An unknown key fails `heavy host add` with a `fix:` line.
+- **No sandbox.** Heavy does not isolate a job in a container or a namespace. On Linux it puts the job in a systemd user scope, only to stop it cleanly.
+- **Local-only host.** A local-only host runs each command on this machine as the current user, with no SSH and no sandbox, the same as `heavy --local <cmd>`. It opens no port and writes nothing under `~/.ssh`.
+- **PR gate.** The gate runs a PR head only when the repository's GitHub ID equals the pinned `repo_id`, the base and head are in that repository (no forks), the author is in `pushers`, and a `pushers` account pushed the head.
+- **Secrets.** Proof records keep the names of `-e` variables and a digest, never the values. Heavy does not sync `.env`, key, or credential files by default.
+- **Listeners.** The queue listens only on a Unix socket. The dashboard binds to `127.0.0.1` by default and has no authentication.
+
+## Terms
+
+- **CI.** Running a project's checks automatically on each change. In Heavy, that is the gate before a merge and the batch after it.
+- **Gate (PR gate).** The short check that runs on each eligible pull request before it merges, and posts the `ci-cd/gate` status.
+- **Batch (post-merge batch).** The long suites, run on the branch tip for every landing since the last green commit.
+- **Bisect.** The search through those landings for the one that turned a test red.
+- **Revert.** A commit that undoes that landing. It lands only if every batch suite passes on it.
+- **Host.** A machine that Heavy runs jobs on over SSH, listed under `hosts` in `~/.config/compute/system.json`. A **local-only host** is this machine, used without SSH.
+- **Queue (`ciq`).** An optional service that orders waiting jobs by lane and age.
 
 ## Contributing
 

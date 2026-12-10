@@ -13,7 +13,7 @@ THEMES = {
     "dark": {"ink": "#F2F2F5", "pink": "#F5A0C5"},
     "light": {"ink": "#1B202A", "pink": "#AA265D"},
 }
-ANVIL = (
+MARK = (
     (5, 15), (39, 15), (42, 18), (59, 18), (56, 24), (40, 31), (37, 39),
     (45, 44), (47, 50), (12, 50), (15, 44), (22, 39), (20, 32), (5, 28),
 )
@@ -33,16 +33,16 @@ def ink_mask(font_path):
 
 def draw_mark(image, theme, x, y, size):
     ImageDraw.Draw(image).polygon(
-        [(x + px * size / 64, y + py * size / 64) for px, py in ANVIL],
+        [(x + px * size / 64, y + py * size / 64) for px, py in MARK],
         fill=theme["pink"],
     )
 
 
 def svg_mark(theme):
-    path = "L".join(f"{x} {y}" for x, y in ANVIL)
+    path = "L".join(f"{x} {y}" for x, y in MARK)
     return (
         '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img">\n'
-        '  <title>Heavy Anvil mark</title>\n'
+        '  <title>Heavy mark</title>\n'
         f'  <path fill="{theme["pink"]}" d="M{path}Z"/>\n'
         '</svg>\n'
     )
@@ -72,10 +72,10 @@ def main():
         wordmark.putalpha(mask)
         lockup.alpha_composite(wordmark, (156 * SCALE, round(85 * SCALE - mask.height / 2)))
         mark_svg = svg_mark(theme)
-        (logo / f"anvil-mark-{name}.svg").write_text(mark_svg, encoding="utf-8")
+        (logo / f"heavy-mark-{name}.svg").write_text(mark_svg, encoding="utf-8")
         for width in (512, 64):
-            save_png(mark, (width, width), logo / f"anvil-mark-{name}-{width}.png")
-            save_png(lockup, (width, 5 * width // 16), logo / f"anvil-lockup-{name}-{width}.png")
+            save_png(mark, (width, width), logo / f"heavy-mark-{name}-{width}.png")
+            save_png(lockup, (width, 5 * width // 16), logo / f"heavy-lockup-{name}-{width}.png")
 
         if name == "dark":
             (dashboard / "favicon.svg").write_text(mark_svg, encoding="utf-8")

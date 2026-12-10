@@ -172,6 +172,7 @@ class MinimalFleet(unittest.TestCase):
         stopped, next_step = result.stderr.splitlines()
         self.assertRegex(stopped, r"^\[heavy\] stopped: no machine added yet \(.*system\.json is missing\)$")
         self.assertIn("`heavy host add`", next_step)
+        self.assertIn("`heavy --local <cmd>`", next_step)
         self.assertIn("try the offline demo: sh ", next_step)
         self.assertTrue(next_step.endswith("examples/demo/run.sh"), next_step)
         self.assertIn("heavy demo", self.run_here("cli").stdout)
@@ -188,6 +189,39 @@ class MinimalFleet(unittest.TestCase):
             self.assertIn("heavy host add", lines[1])
         self.assertIn("heavy --local npm test", lines[1])
         self.assertFalse(os.path.exists(os.path.join(self.live, "system.json")))
+
+    def test_host_add_with_no_ssh_here_makes_this_machine_a_local_only_host(self):
+        added = self.run_here("cli", "host", "add").stdout.splitlines()
+        self.assertIn("added this machine in local-only mode", added[0])
+        self.assertIn("  fix: ", added[3])
+        ran = self.run_here("cli", "-e", "GREETING=hello", "sh", "-c", 'echo "$GREETING"; exit 3', code=3)
+        self.assertEqual(ran.stdout, "hello\n")
+        self.assertRegex(ran.stderr, r"^\[heavy\] local-only host: running here, with no SSH; .*\n$")
+        self.assertEqual(self.run_here("cli", "-q", "true").stderr, "")
+        self.assertIn("local-only host", self.run_here("cli", "--local", "true").stderr)
+        for words in (["status"], ["where", "npm", "test"]):
+            lines = self.run_here("cli", *words).stdout.splitlines()
+            self.assertEqual(len(lines), 2, lines)
+            self.assertIn("this machine is the only host", lines[0])
+            self.assertIn("local-only", lines[0])
+        self.assertIn("run it: heavy npm test", lines[1])
+        stopped = self.run_here("cli", "log", code=1).stderr.splitlines()
+        self.assertIn("this needs an SSH host, and this machine is a local-only host", stopped[0])
+        self.assertIn("`heavy host add` again", stopped[1])
+        self.assertIn("heavy host add                  add this machine (local-only when no SSH server answers here)",
+                      self.run_here("cli", "--help").stdout)
+        self.assertIn("already added (local-only)", self.run_here("cli", "host", "add").stdout.splitlines()[0])
+        self.assertEqual(os.listdir(self.live), ["local-only.json"])
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".ssh")))
+
+    def test_with_a_fleet_config_a_failed_host_add_adds_nothing_and_the_help_keeps_its_ssh_line(self):
+        self.write(minimal("box"))
+        failed = self.run_here("cli", "host", "add", code=1)
+        self.assertIn("fix: ", failed.stdout)
+        self.assertIn("local not added: fix the lines above", failed.stderr)
+        self.assertEqual(os.listdir(self.live), [])
+        self.assertIn("heavy host add                  add this machine (needs an SSH server here, Git and rsync)",
+                      self.run_here("cli", "--help").stdout)
 
     def test_the_gate_reads_the_system_publisher_and_no_example_project(self):
         self.write(minimal("box", pushers=["octo", "cat"], gate_publisher="cat",

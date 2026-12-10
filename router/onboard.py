@@ -12,6 +12,10 @@ host add checks the host with one `ssh -o BatchMode=yes` call, the way heavy rea
 never accepts a host key. It prints one fix line for each failed check and writes nothing then. The same row again
 prints `already added`; another row for the same name needs --replace.
 
+One case writes no system file: `heavy host add` with no argument on an account with no fleet, when a check of this
+machine fails. It adds this machine as a local-only host (no_hosts.LOCAL_ONLY): heavy then runs each command here
+directly, with no SSH. The next host that passes its checks ends that mode.
+
 project add enrolls the repository of the checkout it runs in with `pipeline/cli.py enroll` (the repository ID and
 default branch come from gh). When the system file has no pushers, it writes the gh login to pushers and, when the
 file has no gate_publisher, to gate_publisher, and prints both. It never changes a list or a publisher that is set.
@@ -27,6 +31,7 @@ import shlex
 import subprocess
 import sys
 
+import no_hosts
 import site_config
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -66,9 +71,13 @@ def shown(path):
     return "~/" + path[len(home):] if path.startswith(home) else path
 
 
-def no_machine(system_path):
-    fix = "run `heavy host add` first (needs an SSH server here)" if system_path == SYSTEM else (
-        "write it (template: config/system.example.json)")
+def no_machine(system_path, state):
+    if state == no_hosts.LOCAL_ONLY:
+        return ("stopped: this needs an SSH host, and this machine is a local-only host (%s is missing)\n"
+                "next: `heavy <cmd>` runs a command here; for SSH, run `heavy host add` again and fix what it prints"
+                % shown(system_path))
+    fix = ("run `heavy host add` first, or `heavy --local <cmd>` to run it here" if system_path == SYSTEM
+           else "write it (template: config/system.example.json)")
     return ("stopped: no machine added yet (%s is missing)\n"
             "next: %s, or try the offline demo: sh %s" % (shown(system_path), fix, shown(DEMO)))
 
@@ -147,6 +156,8 @@ def host_add(args):
                       % (name, json.dumps(old, sort_keys=True)))
     kind, fixes = probe(target)
     fixes += filter(None, [local_rsync_fix()])
+    if fixes and args.state != no_hosts.FLEET and not (args.name or args.offers or args.replace):
+        return local_only(fixes, args.state)
     if fixes:
         print("\n".join(fixes))
         raise Refused("%s not added: fix the lines above, then run this command again\n"
@@ -164,6 +175,21 @@ def host_add(args):
     system().write(SYSTEM, [(("hosts", name), row)])
     print("added host %s to %s: %s" % (name, SYSTEM, json.dumps(row)))
     print("next: `heavy where <cmd>` shows the host that heavy picks; `heavy <cmd>` runs the command there")
+    if no_hosts.forget(os.path.dirname(SYSTEM)):
+        print("local-only mode ended: heavy now runs jobs over SSH, on the hosts in %s only" % SYSTEM)
+    return 0
+
+
+def local_only(fixes, state):
+    if state == no_hosts.LOCAL_ONLY:
+        print("already added (local-only): heavy runs commands on this machine directly, with no SSH")
+    else:
+        no_hosts.remember(os.path.dirname(SYSTEM))
+        print("added this machine in local-only mode: its SSH check did not pass, so heavy runs jobs here directly")
+        print("next: `heavy <cmd>` runs the command on this machine, as you, with no SSH and no sandbox")
+    print("SSH is needed only for other machines and the PR gate. To switch to it, fix this, then run "
+          "`heavy host add` again:")
+    print("\n".join("  " + fix for fix in fixes))
     return 0
 
 
@@ -237,13 +263,15 @@ def local_node():
     return out.lstrip("v") if re.fullmatch(r"v?\d+\.\d+\.\d+", out) else None
 
 
-def starter(cli, root, name, command, branch):
+def starter(cli, root, name, command, branch, named):
     """(file text, {path: text} of the other new files): the smallest project file that runs command as the gate
     check, with what the engine asks for it: toolchain.install from the lock file, and .node-version from this
-    machine's node when the tree names no Node version. Refused with the engine's problems when it still fails."""
+    machine's node when the tree names no Node version. Refused with the engine's problems when it still fails.
+    named: the file carries the project id, for a checkout that no enrollment names."""
     words = [word for word in command if re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", word)]
     check = {"id": words[-1] if words else "check", "run": command}
-    data, extra = {"version": 2, "type": "direct", "gate": {"checks": [check]}}, {}
+    head = {"version": 2, "project": name} if named else {"version": 2}
+    data, extra = {**head, "type": "direct", "gate": {"checks": [check]}}, {}
     tree = cli.FolderTree(root)
 
     def problems():
@@ -253,7 +281,7 @@ def starter(cli, root, name, command, branch):
     toolchain = [p for p in found if p["code"] == "E-TOOLCHAIN"]
     if any(p["message"].endswith("/toolchain/install") for p in toolchain):
         install = next((argv for lock, argv in LOCKFILES if tree.exists(lock)), ["npm", "install"])
-        data = {"version": 2, "type": "direct", "toolchain": {"install": install}, "gate": data["gate"]}
+        data = {**head, "type": "direct", "toolchain": {"install": install}, "gate": data["gate"]}
     node = local_node() if any(p["message"].endswith(cli.config.NO_NODE) for p in toolchain) else None
     if node:
         extra[".node-version"] = node + "\n"
@@ -281,14 +309,15 @@ def gh_login():
     return login
 
 
-def write_starter(cli, root, name, args):
+def write_starter(cli, root, name, args, named=False):
     path = os.path.join(root, STARTER)
     for rel in (STARTER, ".node-version"):
         no_links(root, rel)
     if os.path.exists(path) and not args.replace:
         print("kept %s (it exists; --replace writes the starter)" % path)
         return False
-    text, extra = starter(cli, root, name, args.command, git(root, "symbolic-ref", "--short", "HEAD") or "main")
+    text, extra = starter(cli, root, name, args.command, git(root, "symbolic-ref", "--short", "HEAD") or "main",
+                          named)
     for rel, body in {**extra, STARTER: text}.items():
         os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
         with open(os.path.join(root, rel), "w", encoding="utf-8") as stream:
@@ -302,7 +331,7 @@ def starter_only(args, root):
         repo = args.repo or origin_repo(root)
     except Refused:
         repo = "local/" + os.path.basename(root)
-    write_starter(load_cli(), root, project_name(root, repo), args)
+    write_starter(load_cli(), root, project_name(root, repo), args, named=True)
     print("next: `heavy --local %s` runs the check on this machine" % shlex.join(args.command))
     print("to gate pull requests: `heavy host add`, then `heavy project add` again in this checkout")
     return 0
@@ -310,7 +339,7 @@ def starter_only(args, root):
 
 def project_add(args):
     if not os.path.isfile(SYSTEM) and not args.command:
-        raise Refused(no_machine(SYSTEM))
+        raise Refused(no_machine(SYSTEM, args.state))
     root = git(os.getcwd(), "rev-parse", "--show-toplevel")
     if root is None:
         raise Refused("run heavy project add in a Git checkout of the project")
@@ -363,10 +392,10 @@ def parser():
     return top
 
 
-def main(argv):
+def main(argv, state):
     argv, command = (argv[:argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     args = parser().parse_args(argv)
-    args.command = command
+    args.command, args.state = command, state
     try:
         if command and args.noun != "project":
             raise Refused("only heavy project add takes -- CMD")

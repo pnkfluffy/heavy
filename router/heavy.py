@@ -10958,7 +10958,7 @@ def _main():
     if args[:1] == ["seed-marker"]:
         return cmd_seed_marker(args[1:])
     if not args or args[0] in ("-h", "--help", "help"):
-        print(__doc__ if args[1:2] == ["all"] else QUICK_HELP)
+        print(__doc__ if args[1:2] == ["all"] else quick_help())
         return 0
     cfg = load_cfg()
     refresh_copy_hygiene(cfg)
@@ -11091,7 +11091,7 @@ def _main():
             job_queue_lane({}) == "release" or is_release(declared_kind, os.environ)):
         raise SystemExit("[heavy] the release lane cannot run locally on %s" % AGENT_HOME_HOST)
     if not args:
-        print(QUICK_HELP)
+        print(quick_help())
         return 2
     if forced_host == AGENT_HOME_HOST and strict_host and not caller_worker:
         # A strict pin asks for a job on that host. The agents' home host takes no jobs, and only an agent's own
@@ -12744,6 +12744,8 @@ Start here:
 
 More: heavy help all (every command and option), heavy --version
 Dashboard: python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)"""
+HOST_ADD_HELP = ("add this machine (needs an SSH server here, Git and rsync)",
+                 "add this machine (local-only when no SSH server answers here)")
 
 
 def version_line():
@@ -12761,13 +12763,19 @@ def configured():
     return os.path.isfile(path) or site_config.system().sibling(path) is not None
 
 
+def quick_help():
+    return QUICK_HELP if configured() else QUICK_HELP.replace(*HOST_ADD_HELP)
+
+
 def cli():
     if sys.argv[1:] == ["--version"]:
         print(version_line())
         return 0
+    import no_hosts
+    state = no_hosts.state(os.path.dirname(INSTALLED_CONFIG), configured())
     if sys.argv[1:3] in (["host", "add"], ["project", "add"]):   # the system file of a new fleet: no config read
         import onboard
-        return onboard.main(sys.argv[1:])
+        return onboard.main(sys.argv[1:], state)
     if sys.argv[1:2] == ["demo"]:
         import onboard
         os.execv("/bin/sh", ["sh", onboard.DEMO, *sys.argv[2:]])
@@ -12776,9 +12784,8 @@ def cli():
             sys.exit("usage: heavy runner-spec HOST")
         print(json.dumps(runner_spec(sys.argv[2])))
         sys.exit(0)
-    if not configured():
-        import no_hosts
-        code = no_hosts.main(sys.argv[1:])
+    if state != no_hosts.FLEET:
+        code = no_hosts.main(sys.argv[1:], state)
         if code is not None:
             return code
     watchdog_fd = where_watchdog() if sys.argv[1:2] == ["where"] else None
@@ -12787,7 +12794,7 @@ def cli():
     except site_config.system().NoConfig as error:
         import onboard
         raise SystemExit(onboard.tagged(onboard.no_machine(
-            os.path.join(os.path.dirname(error.filename), site_config.system().NAME))))
+            os.path.join(os.path.dirname(error.filename), site_config.system().NAME), state)))
     finally:
         if watchdog_fd is not None:
             os.close(watchdog_fd)

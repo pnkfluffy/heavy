@@ -1,0 +1,59 @@
+# Changelog
+
+Heavy is v0. Config and interfaces can still change. `v0.1.0` is the only tag, and `main` is ahead of it: the
+Quick start clones `main`. This file lists what changed on `main`, newest first. Numbers link to pull requests.
+
+## Unreleased
+
+### Added
+
+- `heavy host add` with no argument adds this machine even when no SSH server answers here. On a machine with no
+  Heavy config, a failed check now adds this machine as a local-only host and exits 0 (was 1): `heavy <cmd>` then
+  runs the command on this machine as the current user, with no SSH and no sandbox. `heavy host add` again
+  re-checks SSH, and any host added over SSH ends local-only mode. With an existing config, and for a named host,
+  nothing changes.
+- `heavy project add -- <cmd>` on a machine with no Heavy config writes the project name into the starter
+  `.ci/factory.json`, so `pipeline/cli.py validate --tree` and `plan gate --tree` accept the file.
+
+### Changed
+
+- Before any machine is added, `heavy <cmd>` still exits 1, and its hint now names `heavy --local <cmd>` and
+  `heavy host add`.
+- The README shows the path after the demo on the first screen, and states the GitHub scope, the test count per
+  platform, how jobs run in parallel, how to install, and what runs where.
+- The logo files were renamed to `assets/logo/heavy-*`, so the file names match the project name.
+
+## 2026-12-10
+
+### Added
+
+- `heavy demo` runs the offline demo from any folder. ([#5](https://github.com/pnkfluffy/heavy/pull/5))
+- `heavy status`, `heavy where <cmd>`, `heavy --local <cmd>` and `heavy project add -- <cmd>` work before any
+  machine is added, and each prints the next step. ([#9](https://github.com/pnkfluffy/heavy/pull/9))
+- The README shows the dashboard demo: a bad merge found, bisected and reverted.
+  ([#2](https://github.com/pnkfluffy/heavy/pull/2))
+
+### Changed
+
+- `python3 ciq/ciq.py status` on a machine where no queue has ever run exits 0 and says how to start one (was 1).
+  A queue folder with no live socket still exits 1. ([#9](https://github.com/pnkfluffy/heavy/pull/9))
+- `sh examples/demo/hooks.sh` with no argument prints its usage and exits 0 (was 2).
+  ([#9](https://github.com/pnkfluffy/heavy/pull/9))
+- The README opens with the logo, one sentence, and a three-command Quick start.
+  ([#5](https://github.com/pnkfluffy/heavy/pull/5), [#9](https://github.com/pnkfluffy/heavy/pull/9))
+
+### Fixed
+
+- The first five minutes work on an empty machine: `heavy --version`, `ciq.py --help`, both demos and the
+  dashboard run with no config. ([#3](https://github.com/pnkfluffy/heavy/pull/3))
+
+## v0.1.0 (2026-12-08)
+
+### Added
+
+- Public source snapshot.
+
+### Fixed
+
+- The synthetic `heavy where` tests mock the host disk and memory probes.
+  ([#1](https://github.com/pnkfluffy/heavy/pull/1))

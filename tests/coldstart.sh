@@ -8,7 +8,7 @@ cmds="$root/tests/coldstart-cmds.tsv"
 out=${1:-${TMPDIR:-/tmp}/heavy-coldstart}
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
-min_ok=18
+min_ok=20
 
 if command -v bwrap >/dev/null 2>&1; then
   mode=bwrap
@@ -97,7 +97,7 @@ dash_logs=$(grep -E '^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] ' "$out/15-factory.out" |
 guided() {
   for label in "$@"; do
     [ "$(wc -l < "$out/$label.out" | tr -d ' ')" -eq 2 ] && grep -q 'examples/demo/run.sh' "$out/$label.out" &&
-      grep -q 'heavy host add' "$out/$label.out" || return 1
+      grep -q 'heavy host add' "$out/$label.out" && grep -q 'heavy --local' "$out/$label.out" || return 1
   done
 }
 hostless() {
@@ -106,7 +106,7 @@ hostless() {
   done
 }
 passed=$(awk -F'\t' 'NR > 1 && $1 ~ /^[0-9]/ && $2 == 0' "$out/scoreboard.tsv" | wc -l | tr -d ' ')
-total=$(grep -c . "$cmds")
+total=$(grep -c '^[0-9]' "$cmds")
 
 check 'heavy --version exits 0' [ "$(code 08-heavy-version)" = 0 ]
 check 'ciq/ciq.py --help exits 0' [ "$(code 16-ciq-help)" = 0 ]
@@ -123,7 +123,9 @@ check 'heavy with no command prints the short help and exits 0' sh -c '[ "$1" = 
   "$(code 06-heavy-noargs)" "$out/06-heavy-noargs.out"
 check 'heavy demo runs the offline demo' sh -c '[ "$1" = 0 ] && grep -q "gate passed" "$2"' sh \
   "$(code 19-heavy-demo)" "$out/19-heavy-demo.out"
-check 'with no machine, heavy echo stops in 2 lines that name the next command' guided 12-heavy-echo
+check 'before heavy host add, heavy echo exits 1' sh -c \
+  '[ "$1" = 0 ]' sh "$(code check-echo-before-add)"
+check 'before heavy host add, the 2 lines of heavy echo name the next commands' guided check-echo-before-add
 check 'with no machine, status, where, --local and project add exit 0 and name heavy host add' \
   hostless 09-heavy-status 10-heavy-where 13-heavy-local-echo 14-project-add
 check 'with no queue, ciq status says so, names the next step and exits 0' sh -c \
@@ -135,10 +137,16 @@ check 'hooks.sh with no tool prints what it is and how to call it, and exits 0' 
 check 'hooks.sh with an unknown tool exits 2' [ "$(code check-hooks-unknown)" = 0 ]
 check 'the README quick start commands exit 0' [ "$(code check-readme-try)" = 0 ]
 check 'dashboard/factory/server.py --port PORT is in --help and serves there' [ "$(code check-dashboard-port)" = 0 ]
-check 'a failed heavy host add names the offline demo' grep -q 'examples/demo/run.sh' "$out/11-host-add.out"
+check 'heavy host add with no SSH server adds this machine in local-only mode and prints the SSH fix' sh -c \
+  '[ "$1" = 0 ] && grep -q "local-only mode" "$2" && grep -q "^  fix: " "$2"' sh \
+  "$(code 11-host-add)" "$out/11-host-add.out"
+check 'on a local-only host, heavy echo runs here with one notice line' sh -c \
+  '[ "$1" = 0 ] && grep -qx hello "$2" && grep -q "local-only host: running here" "$2" && [ "$(wc -l < "$2")" -eq 2 ]' sh \
+  "$(code 12-heavy-echo)" "$out/12-heavy-echo.out"
 check "first-contact commands that exit 0: $passed of $total (at least $min_ok)" [ "$passed" -ge "$min_ok" ]
 if [ "$fail" != 0 ]; then
-  for label in 01-demo-run 02-demo-batch 06-heavy-noargs 08-heavy-version 09-heavy-status 11-host-add 14-project-add \
+  for label in 01-demo-run 02-demo-batch 06-heavy-noargs 08-heavy-version 09-heavy-status check-echo-before-add \
+    11-host-add 12-heavy-echo 14-project-add \
     15-factory 16-ciq-help 17-ciq-status 18-hooks-usage 19-heavy-demo check-batch-paths check-readme-try check-dashboard-port; do
     printf '\n== %s (exit %s)\n' "$label" "$(code "$label")"
     tail -n 20 "$out/$label.out"

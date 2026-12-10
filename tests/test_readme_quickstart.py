@@ -1,4 +1,4 @@
-"""README step 2 as a stranger runs it: the commands of step 2.3 and of "Gate a GitHub PR", in a copy of this tree
+"""README steps 3 and 4 as a stranger runs them: their commands and those of "Gate a GitHub PR", in a copy of this tree
 with no config/site.json, config/routing.json or config/system.json and a passwd home with no ~/.config/compute.
 
 `heavy` on the PATH is a stand-in that runs router/heavy.py with the passwd home of the test, a stand-in ssh that
@@ -30,9 +30,9 @@ pwd.getpwuid = lambda uid: P
 sys.path.insert(0, os.path.join(tree, "router"))
 args = sys.argv[1:]
 if args[:2] in (["host", "add"], ["project", "add"]):
-    import onboard
+    import no_hosts, onboard
     onboard.SSH, onboard.RSYNC = os.path.join(bin_dir, "fake-ssh"), os.path.join(bin_dir, "rsync")
-    sys.exit(onboard.main(args))
+    sys.exit(onboard.main(args, no_hosts.state(os.path.dirname(onboard.SYSTEM), os.path.isfile(onboard.SYSTEM))))
 sys.argv = ["heavy", "where", *args]
 import heavy
 probe = {"tools": [], "ncpu": 2, "load": [0, 0, 0], "mem_free_pct": 80, "mem_used_pct": 20, "cpu_busy": 0,
@@ -121,8 +121,16 @@ class ReadmeQuickStartTest(unittest.TestCase):
         with open(os.path.join(self.home, ".config", "compute", "system.json"), encoding="utf-8") as stream:
             return json.load(stream)
 
-    def test_step_23_adds_two_hosts_and_places_a_job(self):
-        result = self.sh(block(self.readme, "3. Link Heavy from this checkout"))
+    def test_step_3_adds_this_machine_and_places_a_job(self):
+        result = self.sh(block(self.readme, "### 3. Add this machine"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.system(), {"version": 1, "hosts": {"local": {"ssh": "localhost", "os": "linux"}}})
+        self.assertRegex(result.stdout.splitlines()[-1], r"^local \(")
+        self.assertTrue(os.path.islink(os.path.join(self.home, ".local/bin/heavy")))
+
+    def test_steps_3_and_4_add_two_hosts_and_place_a_job(self):
+        result = self.sh(block(self.readme, "### 3. Add this machine")
+                         + block(self.readme, "### 4. Add another machine"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.system(), {"version": 1, "hosts": {
             "local": {"ssh": "localhost", "os": "linux"}, "mini": {"ssh": "me@mini.local", "os": "darwin"}}})
@@ -130,7 +138,7 @@ class ReadmeQuickStartTest(unittest.TestCase):
         self.assertTrue(os.path.islink(os.path.join(self.home, ".local/bin/heavy")))
 
     def test_the_gate_section_enrolls_the_repository_with_a_valid_starter(self):
-        result = self.sh(block(self.readme, "3. Link Heavy from this checkout")
+        result = self.sh(block(self.readme, "### 3. Add this machine") + block(self.readme, "### 4. Add another machine")
                          + block(self.readme, "#### Gate a GitHub PR"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         system = self.system()
