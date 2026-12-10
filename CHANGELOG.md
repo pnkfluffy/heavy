@@ -26,6 +26,13 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 
 ### Changed
 
+- The README Quick start is one line that clones Heavy and runs the first demo, then one line for the batch demo.
+- The README says that a run with no host, or on a local-only host, runs here directly as your user, the same as
+  typing the command yourself. It states the CI platforms (x86_64 Ubuntu, arm64 macOS) and that ARM64 Linux runs
+  the same code.
+- The README `Add machines` section opens with the two-machine path: a picture of the pick, the commands, and the
+  output of `heavy host add` and `heavy where`. A new `Cost` section turns a GitHub Actions bill into job slots
+  that must be busy all month, from GitHub's list prices.
 - On a local-only host, and with `heavy --local <cmd>` on a machine with no Heavy config, `heavy <cmd>` prints only
   what the command prints: the `[heavy] ... running here` line on stderr is gone. The first local-only result of
   `heavy host add` is 3 lines with no `fix:` line; `heavy host add` again lists the `fix:` lines. `heavy host add`,
