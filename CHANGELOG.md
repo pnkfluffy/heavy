@@ -48,8 +48,9 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 - `heavy install` and `heavy gate --pr-preview` each have one line in `heavy help all`, and in the short help of a
   machine with no Heavy config.
 - `sh examples/demo/fleet.sh` shows a fleet of 2 hosts, simulated on this machine and offline: the real placement
-  of `heavy where` picks the host with the most idle cores, then the other host after the load flips. Only the
-  SSH answers of the 2 hosts are simulated. It ends with the 2 commands that add a real second machine.
+  of `heavy where` picks the host with the most idle cores, then the other host after the load flips. Only what
+  Heavy's probe reports for the 2 hosts (cores, load, memory, disk) is simulated. It ends with the 2 commands that
+  add a real second machine. Ctrl-C removes its temporary folder.
 - `bin/heavy`, a link to `router/heavy.py`: `./bin/heavy <cmd>` runs Heavy from the checkout before anything is
   installed, from any folder and through another link.
 

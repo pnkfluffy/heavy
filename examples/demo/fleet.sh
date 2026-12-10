@@ -14,10 +14,11 @@ root=$(pwd -P)
 export COMPUTE_SITE_CONFIG="$root/config/site.example.json" PYTHONDONTWRITEBYTECODE=1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT TERM
 
 python3 - "$root" "$work" <<'PY'
 """Two hosts, simulated on this machine: the real `heavy where` placement code of router/heavy.py runs unchanged.
-Only the SSH answers of the 2 hosts (CPU count, busy cores, memory, disk) are made up here."""
+Only what Heavy's probe reports for the 2 hosts (cores, load, memory, disk) is made up here."""
 import contextlib
 import io
 import json
@@ -78,13 +79,14 @@ def where(a, b):
 
 os.chdir(home)
 print("Heavy demo 3: a fleet of 2 hosts, simulated on this machine. Nothing leaves it: no SSH, no network.")
-print("The hosts as `heavy host add` saves them: mini-a and mini-b, 8 cores each.")
+print("The hosts as `heavy host add` saves them, an SSH name and an OS each: mini-a and mini-b.")
 first = where(6.0, 1.0)
 print("Heavy picks %s, the host with the most idle cores." % first)
 print("Now the load flips: mini-a is idle and mini-b is busy.")
 second = where(1.0, 6.0)
 print("Heavy picks %s now. Same command, other host." % second)
-print("Real code: the placement of `heavy where` in router/heavy.py. Simulated: the SSH answers of mini-a and mini-b.")
+print("Real code: the placement of `heavy where` in router/heavy.py.")
+print("Simulated: what Heavy's probe reports for mini-a and mini-b (cores, load, memory, disk).")
 print("Add a real second machine (heavy is ./bin/heavy in this checkout):")
 print("  heavy host add mini me@mini.local")
 print("  heavy where make test")

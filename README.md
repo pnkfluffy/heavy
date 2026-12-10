@@ -128,7 +128,7 @@ For a post-merge batch, set `"type": "batch"` and add `batch.suites`, as in [exa
 
 A fleet of two is this machine and one more over SSH. Heavy probes both and runs each job on the host with the most idle CPU cores and enough free memory and disk.
 
-`sh examples/demo/fleet.sh` is the offline dry run of this path, with 2 hosts on this machine. Heavy's real `heavy where` placement code runs, and only the SSH answers of the 2 hosts (CPU count, busy cores, memory, disk) are simulated.
+`sh examples/demo/fleet.sh` is the offline dry run of this path, with 2 hosts on this machine. Heavy's real `heavy where` placement code runs, and only what Heavy's probe reports for the 2 hosts (cores, load, memory, disk) is simulated.
 
 ```text
 laptop$ heavy make test
