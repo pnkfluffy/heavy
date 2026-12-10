@@ -28,7 +28,7 @@ sh examples/demo/batch.sh
 Run line 1 in the Heavy checkout, where the demos ran. It links `heavy` into `~/.local/bin`. When that folder is not on your `PATH`, it adds it to your shell's start file and prints one `export` line: run that line in this shell too.
 
 ```sh
-./router/heavy.py install
+./bin/heavy install
 cd ~/code/myapp && heavy make test                                # runs here, now
 cd ~/code/myapp && heavy project add -- make test && heavy gate   # writes .ci/factory.json, runs it
 cd ~/code/myapp && heavy gate --pr-preview                        # the PR gate, previewed here; posts nothing

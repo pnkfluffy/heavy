@@ -5,7 +5,7 @@ a passwd home with no ~/.config/compute.
 `heavy` on the PATH is a stand-in that runs router/heavy.py with the passwd home of the test and a stand-in ssh that
 answers the host checks of `heavy host add`. With no host added, and for `heavy gate`, it runs the command as heavy
 does. With a fleet, `heavy <cmd>` runs as `heavy where <cmd>` with probes on this machine: the test places the job
-and starts nothing. `./router/heavy.py install` runs as it is, with the passwd home of the test; `heavy` stays the
+and starts nothing. `./bin/heavy install` runs as it is, with the passwd home of the test; `heavy` stays the
 stand-in, first on the PATH. gh, node and git push are stand-ins; the lines that set up Git credentials are left out.
 """
 import json
@@ -135,7 +135,7 @@ class ReadmeQuickStartTest(unittest.TestCase):
 
     def test_your_own_repo_runs_and_gates_with_no_host_added(self):
         lines = block(self.readme, "### Your own repo (2 minutes)")
-        self.assertEqual(lines[0], "./router/heavy.py install")
+        self.assertEqual(lines[0], "./bin/heavy install")
         site = os.path.join(os.path.dirname(self.home), "site")
         os.mkdir(site)
         with open(os.path.join(site, "sitecustomize.py"), "w", encoding="utf-8") as stream:
