@@ -1,10 +1,12 @@
-"""README steps 3 and 4 as a stranger runs them: their commands and those of "Gate a GitHub PR", in a copy of this tree
-with no config/site.json, config/routing.json or config/system.json and a passwd home with no ~/.config/compute.
+"""The README's own-repository path as a stranger runs it: the commands of "Gate your own repository", "Run any
+command on this machine", "Add another machine and gate PRs" and "Gate a GitHub PR", in a copy of this tree with no
+config/site.json, config/routing.json or config/system.json and a passwd home with no ~/.config/compute.
 
 `heavy` on the PATH is a stand-in that runs router/heavy.py with the passwd home of the test, a stand-in ssh that
-answers the host checks of `heavy host add`, and jobs placed with probes on this machine. `heavy <cmd>` runs as
-`heavy where <cmd>`: the test places the job and starts nothing. gh, node and git push are stand-ins; the lines that
-run the gate service (`pr_gate.py run`) or set up Git credentials are left out.
+answers the host checks of `heavy host add`, and jobs placed with probes on this machine. `heavy gate` runs for
+real. `heavy <cmd>` runs as `heavy where <cmd>`: the test places the job and starts nothing. gh, node and git push
+are stand-ins; the lines that set up Git credentials are left out, and so is the `export PATH` part of the link
+line, which would put the linked router/heavy.py before the stand-in.
 """
 import json
 import os
@@ -18,7 +20,10 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 README = os.path.join(ROOT, "README.md")
 LOCAL_CONFIG = ("config/site.json", "config/routing.json", "config/system.json")
-SKIPPED = ("gh auth ", "git push", 'python3 "$heavy_src/gh-tools/pr_gate.py" run')
+SKIPPED = ("gh auth ", "git push")
+PATH_EXPORT = ' && export PATH="$HOME/.local/bin:$PATH"'
+OWN, HERE, MORE, PR = ("## Gate your own repository", "## Run any command on this machine",
+                       "## Add another machine and gate PRs", "### Gate a GitHub PR")
 HEAVY = r'''#!/usr/bin/env python3
 import os, pwd, subprocess, sys
 from unittest import mock
@@ -33,6 +38,9 @@ if args[:2] in (["host", "add"], ["project", "add"]):
     import no_hosts, onboard
     onboard.SSH, onboard.RSYNC = os.path.join(bin_dir, "fake-ssh"), os.path.join(bin_dir, "rsync")
     sys.exit(onboard.main(args, no_hosts.state(os.path.dirname(onboard.SYSTEM), os.path.isfile(onboard.SYSTEM))))
+if args[:1] == ["gate"]:
+    import local_gate
+    sys.exit(local_gate.main(args[1:]))
 sys.argv = ["heavy", "where", *args]
 import heavy
 probe = {"tools": [], "ncpu": 2, "load": [0, 0, 0], "mem_free_pct": 80, "mem_used_pct": 20, "cpu_busy": 0,
@@ -71,7 +79,7 @@ esac
 def block(text, start):
     """The shell lines of the first sh block after start."""
     found = re.search(r"```sh\n(.*?)\n\s*```", text[text.index(start):], re.S).group(1)
-    return [line for line in textwrap.dedent(found).splitlines()
+    return [line.replace(PATH_EXPORT, "") for line in textwrap.dedent(found).splitlines()
             if not any(line.startswith(skip) for skip in SKIPPED)]
 
 
@@ -121,25 +129,40 @@ class ReadmeQuickStartTest(unittest.TestCase):
         with open(os.path.join(self.home, ".config", "compute", "system.json"), encoding="utf-8") as stream:
             return json.load(stream)
 
-    def test_step_3_adds_this_machine_and_places_a_job(self):
-        result = self.sh(block(self.readme, "### 3. Add this machine"))
+    def link(self):
+        """The line that puts `heavy` on the PATH: the first command of the own-repository block."""
+        return [line for line in block(self.readme, OWN) if not line.startswith("#")][:1]
+
+    def test_the_own_repository_block_links_heavy_and_gates_the_checkout(self):
+        app = os.path.join(self.home, "code", "myapp")
+        with open(os.path.join(app, "Makefile"), "w", encoding="utf-8") as stream:
+            stream.write("test:\n\t@echo tests ok\n")
+        self.assertIn(PATH_EXPORT, self.readme)
+        result = self.sh(block(self.readme, OWN))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(os.path.islink(os.path.join(self.home, ".local/bin/heavy")))
+        with open(os.path.join(app, ".ci", "factory.json"), encoding="utf-8") as stream:
+            self.assertEqual(json.load(stream)["gate"]["checks"], [{"id": "test", "run": ["make", "test"]}])
+        shown = re.search(r"```text\n(.*?)\n```", self.readme[self.readme.index(OWN):], re.S).group(1)
+        self.assertIn("gate green: 1 check passed", shown)
+        self.assertIn(re.sub(r"\d+\.\d s", "N s", shown), re.sub(r"\d+\.\d s", "N s", result.stdout))
+
+    def test_the_run_any_command_block_adds_this_machine_and_places_a_job(self):
+        result = self.sh(self.link() + block(self.readme, HERE))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.system(), {"version": 1, "hosts": {"local": {"ssh": "localhost", "os": "linux"}}})
         self.assertRegex(result.stdout.splitlines()[-1], r"^local \(")
         self.assertTrue(os.path.islink(os.path.join(self.home, ".local/bin/heavy")))
 
-    def test_steps_3_and_4_add_two_hosts_and_place_a_job(self):
-        result = self.sh(block(self.readme, "### 3. Add this machine")
-                         + block(self.readme, "### 4. Add another machine"))
+    def test_the_add_another_machine_block_adds_two_hosts_and_places_a_job(self):
+        result = self.sh(self.link() + block(self.readme, HERE) + block(self.readme, MORE))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.system(), {"version": 1, "hosts": {
             "local": {"ssh": "localhost", "os": "linux"}, "mini": {"ssh": "me@mini.local", "os": "darwin"}}})
         self.assertRegex(result.stdout.splitlines()[-1], r"^(local|mini) \(")
-        self.assertTrue(os.path.islink(os.path.join(self.home, ".local/bin/heavy")))
 
     def test_the_gate_section_enrolls_the_repository_with_a_valid_starter(self):
-        result = self.sh(block(self.readme, "### 3. Add this machine") + block(self.readme, "### 4. Add another machine")
-                         + block(self.readme, "#### Gate a GitHub PR"))
+        result = self.sh(self.link() + block(self.readme, HERE) + block(self.readme, MORE) + block(self.readme, PR))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         system = self.system()
         self.assertEqual(system["projects"], {"myapp": {"repo": "octo/myapp", "repo_id": 4242, "branch": "main"}})
@@ -153,13 +176,15 @@ class ReadmeQuickStartTest(unittest.TestCase):
         self.assertIn("Add the Heavy gate", log)
         self.assertIn(".ci/factory.json", log)
 
-    def test_the_wire_your_own_repo_file_is_a_valid_gate(self):
-        found = re.search(r"#### Wire your own repo\n.*?```json\n(.*?)\n```", self.readme, re.S)
+    def test_the_gate_file_of_the_readme_passes_both_dry_runs(self):
+        found = re.search(r"### Edit the gate file\n.*?```json\n(.*?)\n```", self.readme, re.S)
         app = os.path.join(self.home, "code", "myapp")
         os.makedirs(os.path.join(app, ".ci"))
         with open(os.path.join(app, ".ci", "factory.json"), "w", encoding="utf-8") as stream:
             stream.write(found.group(1))
-        result = self.sh(block(self.readme, "Put your own test command in `run`"))
+        dry_runs = re.findall(r"`(python3 pipeline/cli\.py (?:validate|plan gate) --tree ~/code/myapp)`", self.readme)
+        self.assertEqual(len(dry_runs), 2, dry_runs)
+        result = self.sh(dry_runs)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("valid: ", result.stdout)
         self.assertEqual([step["run"] for step in json.loads(result.stdout[result.stdout.index("{"):])["steps"]],

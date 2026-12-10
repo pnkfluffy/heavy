@@ -17,12 +17,12 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 - `python3 dashboard/factory/server.py --sample` serves the recorded sample fleet on the default port 43002. With
   no Heavy job logged on this machine, the dashboard page says so in one line and names that command, and so do
   the server's start text and, on a machine with no Heavy config, the `Dashboard:` line of `heavy`.
-- `heavy gate [--tree DIR] [--limit SECONDS]` runs the gate checks of a repository's `.ci/factory.json` on this machine, in the work
-  tree as it is, with no SSH, GitHub or sandbox, and prints `gate green` (exit 0) or `gate red` (exit 1). It stops a
-  check at `--limit` seconds (default 3600, the shortest limit of the PR gate), not at its planned `seconds`. It works
-  before any machine is added. The word `gate` is now Heavy's own: `heavy --local gate` runs a command of that
-  name. After `heavy project add -- <cmd>` writes a starter file on a machine with no Heavy config, its `next:`
-  line names `heavy gate` (was `heavy --local <cmd>`).
+- `heavy gate [--tree DIR] [--limit SECONDS]` runs the gate checks of a repository's `.ci/factory.json` on this
+  machine, in the work tree as it is, with no SSH, GitHub or sandbox, and prints `gate green` (exit 0) or `gate red`
+  (exit 1). It stops a check at `--limit` seconds (default 3600, the shortest limit of the PR gate), not at its
+  planned `seconds`. It works before any machine is added. The word `gate` is now Heavy's own: `heavy --local gate`
+  runs a command of that name. After `heavy project add -- <cmd>` writes a starter file on a machine with no Heavy
+  config, its `next:` line names `heavy gate` (was `heavy --local <cmd>`).
 
 ### Changed
 
@@ -34,6 +34,11 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   43002 (was 43003). `--port` or the `PORT` variable changes it.
 - Before any machine is added, `heavy <cmd>` still exits 1, and its hint now names `heavy --local <cmd>` and
   `heavy host add`.
+- The README's path for your own repository is one line that puts `heavy` on the `PATH`, then
+  `heavy project add -- <cmd>` and `heavy gate`, with the output of a green gate. The first screen names the first
+  command, `sh examples/demo/run.sh`. The README names one dashboard command and one port, lists what Heavy does not
+  do, and no longer repeats the Quick start. The config lookup order, alerts and agent hooks, caller state and
+  output files, and outside runners moved to `config/README.md`.
 - The README shows the path after the demo on the first screen, and states the GitHub scope, the test count per
   platform, how jobs run in parallel, how to install, and what runs where.
 - The logo files were renamed to `assets/logo/heavy-*`, so the file names match the project name.
