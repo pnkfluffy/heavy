@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LAUNCHER = os.path.join(ROOT, "bin", "heavy")
 
 
@@ -19,7 +19,8 @@ class BinHeavy(unittest.TestCase):
         expected = version([os.path.join(ROOT, "router", "heavy.py"), "--version"], ROOT)
         self.assertEqual(expected[0], 0, expected)
         self.assertTrue(expected[1].startswith("heavy "), expected)
-        with tempfile.TemporaryDirectory() as elsewhere:
+        with tempfile.TemporaryDirectory() as folder:
+            elsewhere = os.path.realpath(folder)
             link = os.path.join(elsewhere, "heavy")
             os.symlink(LAUNCHER, link)
             calls = {"relative, from the checkout": (["./bin/heavy", "--version"], ROOT),
