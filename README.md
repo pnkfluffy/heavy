@@ -70,7 +70,7 @@ toy tests ok
 gate green: 1 check passed in 0.0 s
 ```
 
-- **`heavy <cmd>`** needs no host, SSH, GitHub or config file, and exits with the command's code. The `[heavy]` line goes to stderr, and `-q` leaves it out. Until you add a host, Heavy adds nothing to the command. After that, the same line runs on your least busy machine.
+- **`heavy <cmd>`** needs no host, SSH, GitHub or config file, and exits with the command's code. The `[heavy]` line goes to stderr, and `-q` leaves it out. Once you add a host, the same line runs on your least busy machine.
 - **`heavy project add -- <cmd>`** needs a Git repository. It writes `.ci/factory.json`, a gate with that command as its one check, and keeps a file that exists.
 - **`heavy gate`** runs every check of `gate.checks` in the work tree as it is. It exits 0 for `gate green` and 1 for `gate red`. The lines above leave out its header line and the 2 lines after `gate green` that name the next step. `heavy gate --help` has the rest.
 
@@ -193,8 +193,8 @@ python3 dashboard/factory/server.py --sample & sleep 4; python3 -c "import urlli
 
 ## What Heavy does not do
 
-- **No build-output cache.** Heavy shares no build outputs between jobs and is no remote cache for Bazel or Nx. The PR gate reuses a verdict only for the same command on the same trees.
-- **No split of a batch suite.** The PR gate splits its tests over up to 8 jobs. A batch suite is one job on one host.
+- **No build-output cache.** Heavy shares no build outputs between jobs and is no remote cache for Bazel or Nx.
+- **No split of a batch suite.** A batch suite runs as one job on one host.
 - **No PR gate outside GitHub.** The PR gate and its enrollment need GitHub and `gh`.
 - **No sandbox, no Windows hosts.** A job can do what its user can, on a Linux or macOS host ([Security](#security)).
 - **No support promise.** Heavy is v0, and `main` is ahead of the only tag, `v0.1.0` ([changelog](CHANGELOG.md)).
@@ -265,7 +265,7 @@ A routing or site file reads the `system.json` in its own directory.
 ### Caller state and output files
 
 - `~/.cache/heavy/` (under the passwd home, regardless of `$HOME`): probe, gate, and busy caches, copy-in slot locks, and queue markers of all `heavy` processes of the user. It has mode 0700, and `heavy` refuses a symlink or a folder of another user. `HEAVY_STATE_DIR` (absolute path) overrides it.
-- `~/.local/share/compute-router/`: job log, proof records (`-e` variable names and a digest, never the values), and staging.
+- `~/.local/share/compute-router/`: job log, proof records ([Security](#security)), and staging.
 - Environment paths outside the work tree (for example `E2E_REPORT_DIR=/abs/path`) become a scratch folder on the host. Heavy copies them back only when the path is under the directory where `heavy` started, the caller's `$TMPDIR` (a real directory of this user with no group or world write access), `~/.local/share/compute-router/output/` (or `HEAVY_OUTPUT_DIR`), or a folder of `sync.env_output_roots` (absolute paths, default none).
 - Snapshot folders without `.git` can seed from the Git objects of their source work tree: `heavy seed-marker DIR --worktree WT [--commit SHA]` writes `DIR/.heavy-seed.json`. Heavy only uses markers it wrote for that folder; any other folder gets a full copy.
 
