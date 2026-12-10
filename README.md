@@ -10,7 +10,7 @@ Heavy runs tests, builds and agent jobs from any Git repository on your own mach
 
 ### Quick start
 
-**The demos need only Git, Python 3.10+ and a POSIX shell.** No SSH, account or cloud. The PR gate uses GitHub and `gh`; `heavy <cmd>` does not.
+**The demos need only Git, Python 3.10+ and a POSIX shell.** No SSH, account or cloud. The PR gate uses GitHub and `gh`.
 
 ```sh
 git clone https://github.com/pnkfluffy/heavy.git && cd heavy
