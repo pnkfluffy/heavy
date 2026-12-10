@@ -72,6 +72,17 @@ run check-dashboard-port 'python3 dashboard/factory/server.py --help | grep -e "
   python3 dashboard/factory/server.py --port 43009 > "$HOME/port.log" 2>&1 & pid=$!; sleep 4;
   python3 -c "import urllib.request as u; print(u.urlopen(\"http://127.0.0.1:43009/\", timeout=30).status)"; rc=$?;
   kill $pid; cat "$HOME/port.log"; exit $rc'
+page() {
+  label=$1
+  shift
+  run "$label" "$* > \"\$HOME/$label.log\" 2>&1 & pid=\$!; sleep 4;
+    python3 -c 'import urllib.request as u; print(u.urlopen(\"http://127.0.0.1:43002/\", timeout=30).read().decode())'; rc=\$?;
+    kill \$pid; cat \"\$HOME/$label.log\"; exit \$rc"
+}
+page check-page-empty 'python3 dashboard/factory/server.py'
+page check-page-sample 'python3 dashboard/factory/server.py --sample'
+page check-page-demo 'sh examples/demo/dashboard.sh'
+page check-page-data 'touch "$HOME/jobs.log"; CIF_HEAVY_LOG="$HOME/jobs.log" python3 dashboard/factory/server.py'
 column -t -s "$tab" "$out/scoreboard.tsv"
 
 code() {
@@ -119,6 +130,28 @@ check 'dashboard/factory/server.py answers HTTP 200' grep -q '^200 ' "$out/15-fa
 check "dashboard/factory/server.py starts with no error lines ($dash_errors)" [ "$dash_errors" -eq 0 ]
 check "dashboard/factory/server.py logs nothing but its address at start ($dash_logs)" [ "$dash_logs" -eq 0 ]
 check 'dashboard/factory/server.py --help names --port' grep -q -- '--port' "$out/20-factory-help.out"
+sample='python3 dashboard/factory/server.py --sample'
+empty_page() {
+  [ "$(code check-page-empty)" = 0 ] && grep -qx "Sample fleet: $sample" "$out/15-factory.out" &&
+    grep -q "<p class=\"fleet\" id=\"empty\">Empty fleet: .*<code>$sample</code></p>" "$out/check-page-empty.out"
+}
+sample_page() {
+  for label in "$@"; do
+    [ "$(code "$label")" = 0 ] && grep -q 'listening on http://127.0.0.1:43002/' "$out/$label.out" &&
+      grep -q '<p class="fleet">Sample fleet: recorded data' "$out/$label.out" && grep -q '"jobs":\[{' "$out/$label.out" &&
+      ! grep -q '<p class="fleet" id="empty"' "$out/$label.out" || return 1
+  done
+}
+live_page() {
+  [ "$(code check-page-data)" = 0 ] && ! grep -q '<p class="fleet"' "$out/check-page-data.out"
+}
+check 'with no Heavy job logged, the dashboard names the --sample command at start and in one line of its page' empty_page
+check 'server.py --sample and examples/demo/dashboard.sh serve the recorded sample fleet on port 43002 and say so' \
+  sample_page check-page-sample check-page-demo
+check 'with a Heavy job log, the dashboard page has no empty or sample line' live_page
+check 'dashboard/factory/server.py --help names --sample' grep -q -- '--sample' "$out/20-factory-help.out"
+check 'with no config, the Dashboard line of heavy names the --sample command' \
+  grep -q "^Dashboard: $sample " "$out/06-heavy-noargs.out"
 check 'heavy with no command prints the short help and exits 0' sh -c '[ "$1" = 0 ] && grep -q "heavy demo" "$2"' sh \
   "$(code 06-heavy-noargs)" "$out/06-heavy-noargs.out"
 check 'heavy demo runs the offline demo' sh -c '[ "$1" = 0 ] && grep -q "gate passed" "$2"' sh \
@@ -162,9 +195,10 @@ check "first-contact commands that exit 0: $passed of $total (at least $min_ok)"
 if [ "$fail" != 0 ]; then
   for label in 01-demo-run 02-demo-batch 06-heavy-noargs 08-heavy-version 09-heavy-status check-echo-before-add \
     11-host-add 12-heavy-echo 13-heavy-local-echo check-host-add-again 14-project-add \
-    15-factory 16-ciq-help 17-ciq-status 18-hooks-usage 19-heavy-demo check-batch-paths check-readme-try check-dashboard-port; do
+    15-factory 16-ciq-help 17-ciq-status 18-hooks-usage 19-heavy-demo check-batch-paths check-readme-try check-dashboard-port \
+    check-page-empty check-page-sample check-page-demo check-page-data; do
     printf '\n== %s (exit %s)\n' "$label" "$(code "$label")"
-    tail -n 20 "$out/$label.out"
+    tail -n 20 "$out/$label.out" | cut -c 1-400
   done
 fi
 exit "$fail"

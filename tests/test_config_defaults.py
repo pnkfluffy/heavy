@@ -215,6 +215,9 @@ class MinimalFleet(unittest.TestCase):
         self.assertIn("`heavy host add` again", stopped[1])
         self.assertIn("heavy host add                  add this machine (local-only when no SSH server answers here)",
                       self.run_here("cli", "--help").stdout)
+        self.assertEqual(self.run_here("cli").stdout.splitlines()[-1],
+                         "Dashboard: python3 dashboard/factory/server.py --sample in the Heavy checkout (a recorded "
+                         "sample fleet on http://127.0.0.1:43002/)")
         again = self.run_here("cli", "host", "add").stdout.splitlines()
         self.assertIn("already added (local-only): `heavy <cmd>` runs here as you, with no SSH and no sandbox", again[0])
         self.assertIn("  fix: ", again[2])
@@ -229,6 +232,8 @@ class MinimalFleet(unittest.TestCase):
         self.assertEqual(os.listdir(self.live), [])
         self.assertIn("heavy host add                  add this machine (needs an SSH server here, Git and rsync)",
                       self.run_here("cli", "--help").stdout)
+        self.assertEqual(self.run_here("cli").stdout.splitlines()[-1],
+                         "Dashboard: python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)")
 
     def test_the_gate_reads_the_system_publisher_and_no_example_project(self):
         self.write(minimal("box", pushers=["octo", "cat"], gate_publisher="cat",

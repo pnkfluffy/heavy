@@ -18,6 +18,8 @@ button,select{font:inherit;color:inherit}
 #brand h1{margin:0;font-size:2.6rem;font-weight:400;letter-spacing:-.04rem;white-space:nowrap}
 #wasted{font-size:1.5rem;color:var(--dim);white-space:nowrap}
 #wasted[hidden]{display:none}
+.fleet{flex:none;margin:0;padding:1rem 3rem 0;font-size:1.7rem;color:var(--dim)}
+.fleet code{display:inline-block;padding:.1rem .7rem;border:1px solid #2b2e36;border-radius:.6rem;background:var(--card);color:var(--txt);font:1.6rem ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere;user-select:all}
 #age{font-size:1.5rem;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .seg{display:inline-flex;background:var(--card);border:1px solid #2b2e36;border-radius:1rem;padding:.3rem;gap:.3rem}
 .seg button{background:none;border:0;border-radius:.7rem;padding:.6rem 1.4rem;font-size:1.6rem;font-weight:600;color:var(--dim);cursor:pointer;white-space:nowrap}
@@ -453,6 +455,7 @@ body.paused *,body.paused *::after{animation-play-state:paused!important}
   #tabs button{flex:1;padding:1rem .4rem;font-size:1.9rem}
   #tabs button kbd{display:none}
   #wasted{order:3;width:100%;font-size:1.4rem}
+  .fleet{padding:1rem 1.4rem 0;font-size:1.6rem}
   #opts{order:2;gap:.8rem 1.2rem}
   .og>span{display:none}
   .seg button{padding:.7rem .85rem;font-size:1.6rem}
@@ -561,6 +564,7 @@ body.paused *,body.paused *::after{animation-play-state:paused!important}
   </div>
   <span id="wasted" hidden></span>
 </header>
+<!--@FLEET-->
 <main>
 <section class="view" id="vM"></section>
 <section class="view" id="vA"><div class="sum" id="aSum"></div><svg id="aSvg" viewBox="0 0 1920 900" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Factory floor"></svg><div class="leg" id="aLeg"></div><div id="aList"></div></section>
@@ -3297,6 +3301,8 @@ function render(fresh) {
   const minutes = F.attempt_health?.wasted_job_minutes;
   wasted.hidden = tab === 'machines' || minutes == null;
   wasted.textContent = minutes == null ? '' : `wasted: ${minutes} job-minutes in the last hour`;
+  const empty = document.getElementById('empty');
+  if (empty) empty.hidden = !F.empty;
   const icF = document.activeElement && document.activeElement.matches && document.activeElement.matches('.si') ? document.activeElement.dataset.fk : null;
   // a refresh rebuilds the view: keep keyboard focus on the same station or machine
   const ae = document.activeElement, fk = ae && ae.closest && ae.closest('.view') && (ae.dataset.st ? `[data-st="${ae.dataset.st}"]` : ae.dataset.host ? `[data-host="${ae.dataset.host}"]` : null);

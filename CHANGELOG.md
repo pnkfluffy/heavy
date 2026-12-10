@@ -14,6 +14,9 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   nothing changes.
 - `heavy project add -- <cmd>` on a machine with no Heavy config writes the project name into the starter
   `.ci/factory.json`, so `pipeline/cli.py validate --tree` and `plan gate --tree` accept the file.
+- `python3 dashboard/factory/server.py --sample` serves the recorded sample fleet on the default port 43002. With
+  no Heavy job logged on this machine, the dashboard page says so in one line and names that command, and so do
+  the server's start text and, on a machine with no Heavy config, the `Dashboard:` line of `heavy`.
 
 ### Changed
 
@@ -21,6 +24,8 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   what the command prints: the `[heavy] ... running here` line on stderr is gone. The first local-only result of
   `heavy host add` is 3 lines with no `fix:` line; `heavy host add` again lists the `fix:` lines. `heavy host add`,
   `heavy status` and `heavy where` say that a command runs here as you, with no SSH and no sandbox.
+- The dashboard replay port changed: `sh examples/demo/dashboard.sh` now runs `server.py --sample` and listens on
+  43002 (was 43003). `--port` or the `PORT` variable changes it.
 - Before any machine is added, `heavy <cmd>` still exits 1, and its hint now names `heavy --local <cmd>` and
   `heavy host add`.
 - The README shows the path after the demo on the first screen, and states the GitHub scope, the test count per

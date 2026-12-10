@@ -12746,6 +12746,9 @@ More: heavy help all (every command and option), heavy --version
 Dashboard: python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)"""
 HOST_ADD_HELP = ("add this machine (needs an SSH server here, Git and rsync)",
                  "add this machine (local-only when no SSH server answers here)")
+DASHBOARD_HELP = ("python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)",
+                  "python3 dashboard/factory/server.py --sample in the Heavy checkout (a recorded sample fleet on "
+                  "http://127.0.0.1:43002/)")
 
 
 def version_line():
@@ -12764,7 +12767,7 @@ def configured():
 
 
 def quick_help():
-    return QUICK_HELP if configured() else QUICK_HELP.replace(*HOST_ADD_HELP)
+    return QUICK_HELP if configured() else QUICK_HELP.replace(*HOST_ADD_HELP).replace(*DASHBOARD_HELP)
 
 
 def cli():

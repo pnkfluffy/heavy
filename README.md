@@ -74,7 +74,7 @@ python3 pipeline/cli.py plan gate --tree ~/code/myapp
 sh examples/demo/dashboard.sh
 ```
 
-Open `http://127.0.0.1:43003/`. You see a sample fleet with jobs at each station. The page serves a recorded answer (`CIF_REPLAY` mode) and reads no live data. Press Ctrl-C to stop. The [Dashboard](#dashboard) section starts the same page on your own fleet.
+Open `http://127.0.0.1:43002/`. You see a sample fleet with jobs at each station. The page serves a recorded answer (`server.py --sample`) and reads no live data. Press Ctrl-C to stop. The [Dashboard](#dashboard) section starts the same page on your own fleet.
 
 <a id="3-add-your-own-machine-5-minutes"></a>
 
