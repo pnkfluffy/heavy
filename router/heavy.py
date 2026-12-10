@@ -10938,6 +10938,58 @@ def finish_failed_placement(rec, why, registration):
     return 98
 
 
+def cmd_help(args):
+    print(__doc__ if args[1:2] == ["all"] else QUICK_HELP)
+    return 0
+
+
+def config_free_command(args):
+    """The command of heavy's own that args names and that reads no routing config, as a function to call. None for
+    every other args."""
+    if args[:1] == ["long-report"]:                     # the day's long jobs per project
+        return lambda: cmd_long_report(args[1:])
+    if args[:1] == ["config-check"]:                    # check a routing.json before it is installed
+        return lambda: cmd_config_check(args[1:])
+    if args[:2] in (["config", "show"], ["config", "sources"]):   # the effective routing config, one leaf per line
+        def config_show_command():
+            import config_show
+            return config_show.main(sys.modules[__name__], args[1:])
+        return config_show_command
+    if args[:1] == ["seed-marker"]:
+        return lambda: cmd_seed_marker(args[1:])
+    if not args or args[0] in ("-h", "--help", "help"):
+        return lambda: cmd_help(args)
+    return None
+
+
+def config_command(args):
+    """The command of heavy's own that args names and that reads the routing config, as a function of that config.
+    None for every other args: `where`, an option, or a job to place."""
+    if args[:1] == ["--runner-inventory"]:
+        def runner_inventory_command(cfg):
+            import runner_inventory
+            return runner_inventory.main(sys.modules[__name__], cfg, args[1:])
+        return runner_inventory_command
+    if args[:1] == ["gate-capacity"]:
+        def gate_capacity_command(cfg):
+            import gate_capacity
+            return gate_capacity.main(sys.modules[__name__], cfg, args[1:])
+        return gate_capacity_command
+    if args[:1] == ["status"]:
+        return lambda cfg: cmd_status(cfg)
+    if args[:1] == ["log"]:
+        return lambda cfg: cmd_log(int(args[1]) if len(args) > 1 else 20)
+    if args[:1] == ["mirrors"]:                          # pre-fill the minis' Git mirrors
+        return lambda cfg: cmd_mirrors(cfg, args[1:])
+    if args[:1] == ["__grant-hold"] and len(args) == 2:  # the holder of a `where --hold` grant (internal)
+        return lambda cfg: cmd_grant_hold(args[1])
+    if args[:1] == ["__pro-gc"]:                         # Pro job copies (internal)
+        return lambda cfg: cmd_pro_gc(cfg)
+    if args[:1] == ["__pro-warm"] and len(args) >= 4:
+        return lambda cfg: cmd_pro_warm(cfg, args[1], args[2], json.loads(args[3]))
+    return None
+
+
 def _main():
     global QUIET
     gate = gate_admission.GateOptions(time.time())
@@ -10948,18 +11000,9 @@ def _main():
         for name in removed_env:
             del os.environ[name]
         sys.stderr.write(outside_job.REMOVED_NOTICE % ", ".join(removed) + "\n")
-    if args[:1] == ["long-report"]:                     # the day's long jobs per project
-        return cmd_long_report(args[1:])
-    if args[:1] == ["config-check"]:                    # check a routing.json before it is installed
-        return cmd_config_check(args[1:])
-    if args[:2] in (["config", "show"], ["config", "sources"]):   # the effective routing config, one leaf per line
-        import config_show
-        return config_show.main(sys.modules[__name__], args[1:])
-    if args[:1] == ["seed-marker"]:
-        return cmd_seed_marker(args[1:])
-    if not args or args[0] in ("-h", "--help", "help"):
-        print(__doc__ if args[1:2] == ["all"] else QUICK_HELP)
-        return 0
+    command = config_free_command(args)
+    if command is not None:
+        return command()
     cfg = load_cfg()
     refresh_copy_hygiene(cfg)
     refresh_seed_marker_policy(cfg)
@@ -10968,24 +11011,9 @@ def _main():
         _placement.HISTORY_TAIL_BYTES = int(float(cfg.get("history_tail_mb", 32)) * 1048576) or None
     except (TypeError, ValueError):
         pass
-    if args[:1] == ["--runner-inventory"]:
-        import runner_inventory
-        return runner_inventory.main(sys.modules[__name__], cfg, args[1:])
-    if args[:1] == ["gate-capacity"]:
-        import gate_capacity
-        return gate_capacity.main(sys.modules[__name__], cfg, args[1:])
-    if args[:1] == ["status"]:
-        return cmd_status(cfg)
-    if args[:1] == ["log"]:
-        return cmd_log(int(args[1]) if len(args) > 1 else 20)
-    if args[:1] == ["mirrors"]:                          # pre-fill the minis' Git mirrors
-        return cmd_mirrors(cfg, args[1:])
-    if args[:1] == ["__grant-hold"] and len(args) == 2:  # the holder of a `where --hold` grant (internal)
-        return cmd_grant_hold(args[1])
-    if args[:1] == ["__pro-gc"]:                         # Pro job copies (internal)
-        return cmd_pro_gc(cfg)
-    if args[:1] == ["__pro-warm"] and len(args) >= 4:
-        return cmd_pro_warm(cfg, args[1], args[2], json.loads(args[3]))
+    command = config_command(args)
+    if command is not None:
+        return command(cfg)
     dry = False
     if args[:1] == ["where"]:
         dry, args = True, args[1:]
