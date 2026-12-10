@@ -64,7 +64,8 @@ run check-batch-paths 'sh examples/demo/batch.sh > "$HOME/batch.out" 2>&1 &&
   grep -oE "(^| )/[^ ]+" "$HOME/batch.out" | sed "s/^ //" > "$HOME/paths" && test -s "$HOME/paths" &&
   while read -r p; do test -e "$p" || { echo "missing after exit: $p"; exit 1; }; done < "$HOME/paths"'
 awk '/^```sh$/ { inside = 1; next } /^```/ { if (inside && found) exit; inside = 0; next }
-  inside && !/^git clone / && !/^cd heavy$/ { sub(/^ +/, ""); print; if ($0 == "sh examples/demo/run.sh") found = 1 }' \
+  inside { sub(/^git clone [^ ]+ && cd heavy && /, ""); sub(/^ +/, "") }
+  inside && !/^git clone / && !/^cd heavy$/ { print; if ($0 == "sh examples/demo/run.sh") found = 1 }' \
   "$root/README.md" > "$box/src/heavy/try.sh"
 run check-readme-try 'cat try.sh && grep -qx "sh examples/demo/run.sh" try.sh && sh -eu try.sh'
 awk '/^### Your own repo / { found = 1 } found && /^```sh$/ { inside = 1; next } inside && /^```/ { exit } inside' \

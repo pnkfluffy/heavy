@@ -13,8 +13,7 @@ Heavy runs your tests, builds and agent jobs on machines you own, two at home or
 **Needs only Git, Python 3.10 or later and a POSIX shell.** No SSH, cloud or account.
 
 ```sh
-git clone https://github.com/pnkfluffy/heavy.git && cd heavy &&
-  sh examples/demo/run.sh
+git clone https://github.com/pnkfluffy/heavy.git && cd heavy && sh examples/demo/run.sh
 sh examples/demo/batch.sh
 ```
 
