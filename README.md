@@ -25,12 +25,13 @@ sh examples/demo/batch.sh
 
 ### Your own repo (2 minutes)
 
-Run line 1 in the Heavy checkout, where the demos ran. It installs `heavy` as a link. Keep its `export` in your shell profile.
+Run line 1 in the Heavy checkout, where the demos ran. It links `heavy` into `~/.local/bin` and, when that folder is not on your `PATH`, adds it to your shell's start file.
 
 ```sh
-mkdir -p ~/.local/bin && ln -sf "$PWD/router/heavy.py" ~/.local/bin/heavy && export PATH="$HOME/.local/bin:$PATH"
+./router/heavy.py install
 cd ~/code/myapp && heavy make test                                # runs here, now
 cd ~/code/myapp && heavy project add -- make test && heavy gate   # writes .ci/factory.json, runs it
+cd ~/code/myapp && heavy gate --pr-preview                        # the PR gate, previewed here; posts nothing
 ```
 
 With no host added, `heavy <cmd>` runs here directly as your user, the same as typing the command yourself ([details](#before-you-add-a-machine)).

@@ -71,7 +71,8 @@ run check-readme-try 'cat try.sh && grep -qx "sh examples/demo/run.sh" try.sh &&
 awk '/^### Your own repo / { found = 1 } found && /^```sh$/ { inside = 1; next } inside && /^```/ { exit } inside' \
   "$root/README.md" > "$box/src/heavy/own.sh"
 run check-readme-own-repo 'mkdir -p "$HOME/code/myapp" && git init -q "$HOME/code/myapp" &&
-  printf "test:\n\t@echo toy tests ok\n" > "$HOME/code/myapp/Makefile" && cat own.sh && sh -eu own.sh'
+  printf "test:\n\t@echo toy tests ok\n" > "$HOME/code/myapp/Makefile" && git -C "$HOME/code/myapp" add Makefile &&
+  git -C "$HOME/code/myapp" -c user.name=t -c user.email=t@example.invalid commit -qm start && cat own.sh && sh -eu own.sh'
 run check-hooks-unknown 'code=0; sh examples/demo/hooks.sh nope || code=$?; echo "exit $code"; [ "$code" = 2 ]'
 run check-dashboard-port 'python3 dashboard/factory/server.py --help | grep -e "--port PORT" || exit 1
   python3 dashboard/factory/server.py --port 43009 > "$HOME/port.log" 2>&1 & pid=$!; sleep 4;
@@ -174,8 +175,9 @@ check 'hooks.sh with no tool prints what it is and how to call it, and exits 0' 
   "$(code 18-hooks-usage)" "$out/18-hooks-usage.out"
 check 'hooks.sh with an unknown tool exits 2' [ "$(code check-hooks-unknown)" = 0 ]
 check 'the README quick start commands exit 0' [ "$(code check-readme-try)" = 0 ]
-check 'the README commands for your own repository link heavy, run make test here and print gate green' sh -c \
-  '[ "$1" = 0 ] && [ "$(grep -cx "toy tests ok" "$2")" = 2 ] && grep -q "^gate green: 1 check passed" "$2"' sh \
+check 'the README commands for your own repository link heavy, run make test, gate and preview the PR gate' sh -c \
+  '[ "$1" = 0 ] && [ "$(grep -cx "toy tests ok" "$2")" = 3 ] && [ "$(grep -c "^gate green: 1 check passed" "$2")" = 2 ] &&
+  grep -q "^would post: ci-cd/gate success on " "$2"' sh \
   "$(code check-readme-own-repo)" "$out/check-readme-own-repo.out"
 check 'dashboard/factory/server.py --port PORT is in --help and serves there' [ "$(code check-dashboard-port)" = 0 ]
 local_only_added() {

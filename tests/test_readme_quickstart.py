@@ -5,8 +5,8 @@ a passwd home with no ~/.config/compute.
 `heavy` on the PATH is a stand-in that runs router/heavy.py with the passwd home of the test and a stand-in ssh that
 answers the host checks of `heavy host add`. With no host added, and for `heavy gate`, it runs the command as heavy
 does. With a fleet, `heavy <cmd>` runs as `heavy where <cmd>` with probes on this machine: the test places the job
-and starts nothing. The `export PATH` of the link line is left out, so that `heavy` stays the stand-in. gh, node and
-git push are stand-ins; the lines that set up Git credentials are left out.
+and starts nothing. `./router/heavy.py install` runs as it is, with the passwd home of the test; `heavy` stays the
+stand-in, first on the PATH. gh, node and git push are stand-ins; the lines that set up Git credentials are left out.
 """
 import json
 import os
@@ -21,7 +21,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 README = os.path.join(ROOT, "README.md")
 LOCAL_CONFIG = ("config/site.json", "config/routing.json", "config/system.json")
 SKIPPED = ("gh auth ", "git push")
-EXPORT = ' && export PATH="$HOME/.local/bin:$PATH"'
+SITE = '''import os, pwd
+real = pwd.getpwuid(os.getuid())
+fake = pwd.struct_passwd((real.pw_name, "x", real.pw_uid, real.pw_gid, "", os.environ["QS_HOME"], "/bin/sh"))
+pwd.getpwuid = lambda uid: fake
+'''
 HEAVY = r'''#!/usr/bin/env python3
 import os, pwd, subprocess, sys
 from unittest import mock
@@ -78,8 +82,7 @@ esac
 def block(text, start):
     """The shell lines of the first sh block after start."""
     found = re.search(r"```sh\n(.*?)\n\s*```", text[text.index(start):], re.S).group(1)
-    return [line.replace(EXPORT, "") for line in textwrap.dedent(found).splitlines()
-            if not any(line.startswith(skip) for skip in SKIPPED)]
+    return [line for line in textwrap.dedent(found).splitlines() if not any(line.startswith(skip) for skip in SKIPPED)]
 
 
 @unittest.skipUnless(os.path.isfile(README), "README.md is at the top of the published tree only")
@@ -110,8 +113,8 @@ class ReadmeQuickStartTest(unittest.TestCase):
         with open(os.path.join(app, "Makefile"), "w") as stream:
             stream.write("test:\n\t@echo toy tests ok\n")
         for argv in (["init", "-q", "-b", "main"], ["remote", "add", "origin", "https://github.com/octo/myapp.git"],
-                     ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty",
-                      "-m", "start"]):
+                     ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
+                                     "-m", "start"]):
             subprocess.run(["git", "-C", app, *argv], check=True)
         with open(README, encoding="utf-8") as stream:
             self.readme = stream.read()
@@ -122,8 +125,8 @@ class ReadmeQuickStartTest(unittest.TestCase):
         if os.environ.get("PYTHONPATH"):
             self.env["PYTHONPATH"] = os.environ["PYTHONPATH"]
 
-    def sh(self, lines):
-        return subprocess.run(["/bin/sh", "-eu", "-c", "\n".join(lines)], cwd=self.tree, env=self.env,
+    def sh(self, lines, env=None):
+        return subprocess.run(["/bin/sh", "-eu", "-c", "\n".join(lines)], cwd=self.tree, env=env or self.env,
                               capture_output=True, text=True, timeout=180)
 
     def system(self):
@@ -132,18 +135,33 @@ class ReadmeQuickStartTest(unittest.TestCase):
 
     def test_your_own_repo_runs_and_gates_with_no_host_added(self):
         lines = block(self.readme, "### Your own repo (2 minutes)")
-        self.assertIn(EXPORT, self.readme)
-        result = self.sh(lines)
+        self.assertEqual(lines[0], "./router/heavy.py install")
+        site = os.path.join(os.path.dirname(self.home), "site")
+        os.mkdir(site)
+        with open(os.path.join(site, "sitecustomize.py"), "w", encoding="utf-8") as stream:
+            stream.write(SITE)
+        path = os.pathsep.join(filter(None, (site, self.env.get("PYTHONPATH"))))
+        result = self.sh(lines, dict(self.env, PYTHONPATH=path))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(os.path.realpath(os.path.join(self.home, ".local/bin/heavy")),
-                         os.path.realpath(os.path.join(self.tree, "router", "heavy.py")))
+        link, bin_dir = os.path.join(self.home, ".local/bin/heavy"), os.path.join(self.home, ".local/bin")
+        self.assertEqual(os.path.realpath(link), os.path.realpath(os.path.join(self.tree, "router", "heavy.py")))
+        with open(os.path.join(self.home, ".profile"), encoding="utf-8") as stream:
+            self.assertEqual(stream.read(), 'export PATH=%s:"$PATH"  # added by heavy install\n' % bin_dir)
         self.assertEqual(result.stderr.splitlines()[0], "")
         notice = result.stderr.splitlines()[1:]
         self.assertEqual(len(notice), 1)
         self.assertTrue(notice[0].startswith("[heavy] no host added: "), notice)
         out = result.stdout.splitlines()
-        self.assertEqual(out[0], "toy tests ok")
+        self.assertEqual(out[:4], [
+            "linked %s -> %s" % (link, os.path.realpath(os.path.join(self.tree, "router", "heavy.py"))),
+            "%s is not on your PATH: added it to %s for new shells" % (bin_dir, os.path.join(self.home, ".profile")),
+            'for this shell: export PATH=%s:"$PATH"' % bin_dir, "toy tests ok"])
+        preview = out.index("PR gate preview: a pull request of HEAD into main, checked on this machine with no GitHub "
+                            "and no SSH host; nothing is posted")
+        self.assertRegex(out[preview - 3], r"^gate green: 1 check passed in ")
         self.assertRegex(out[-3], r"^gate green: 1 check passed in ")
+        self.assertTrue(out[-2].startswith('would post: ci-cd/gate success on '), out)
+        out = out[3:preview]
         app = os.path.join(self.home, "code", "myapp")
         with open(os.path.join(app, ".ci", "factory.json"), encoding="utf-8") as stream:
             self.assertEqual(json.load(stream)["gate"]["checks"][0]["run"], ["make", "test"])
