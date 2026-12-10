@@ -58,8 +58,8 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 - On a machine with no Heavy config, the `[heavy] no host added: ...` notice shows on the first `heavy <cmd>` of
   each user only (was: every run), in new words: "`heavy <cmd>` runs here directly as your user, with no SSH.
   `heavy host add` adds machines. This notice shows once." A file in heavy's state folder (`~/.cache/heavy`, or
-  `HEAVY_STATE_DIR`) records it; when that file cannot be written, the notice shows on every run. The command's
-  stdout and exit code do not change.
+  `HEAVY_STATE_DIR`) records it; when that file cannot be written, the notice shows on every run, without "This
+  notice shows once.". The command's stdout and exit code do not change.
 - The README Quick start has a third line, `sh examples/demo/fleet.sh`, and the "Your own repo" block starts with
   `./bin/heavy install`.
 - After `gate green`, `heavy gate` prints 2 new lines: `next:` names `heavy gate --pr-preview`, and the second

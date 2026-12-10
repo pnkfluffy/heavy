@@ -11,10 +11,11 @@ tells them apart:
 
 heavy never writes into the stdout of a command that runs here. The notice of NOTHING goes to stderr before the
 command starts, once per user: a file in heavy's state folder records it, and when that file cannot be written the
-notice shows again. -q and --local print no notice, and `heavy host add` ends it. On a terminal it is the first
-line. When stderr is not a terminal, an empty line comes first: a caller that shows stdout and then stderr, with no
-line break between them, then shows the notice on a line of its own. The notice, `heavy host add`, `heavy status` and
-`heavy where` say what such a run is, in the words of ISOLATION.
+notice shows again, without its last sentence "This notice shows once.". -q and --local print no notice, and
+`heavy host add` ends it. On a terminal it is the first line. When stderr is not a terminal, an empty line comes
+first: a caller that shows stdout and then stderr, with no line break between them, then shows the notice on a line
+of its own. The notice, `heavy host add`, `heavy status` and `heavy where` say what such a run is, in the words of
+ISOLATION.
 """
 import json
 import os
@@ -32,8 +33,7 @@ TEXT = {
     NOTHING: {"status": "no host added: `heavy <cmd>` " + ISOLATION,
               "where": "here (no host added): the command " + ISOLATION,
               "next": "run it: heavy %s    add hosts: heavy host add",
-              "notice": "no host added: `heavy <cmd>` %s. `heavy host add` adds machines. This notice shows once."
-                        % ISOLATION},
+              "notice": "no host added: `heavy <cmd>` %s. `heavy host add` adds machines." % ISOLATION},
     LOCAL_ONLY: {"status": "local-only: this machine is the only host; `heavy <cmd>` " + ISOLATION,
                  "where": "here (local-only): this machine is the only host; the command " + ISOLATION,
                  "next": "run it: heavy %s    switch to SSH or add machines: heavy host add"},
@@ -64,19 +64,20 @@ def forget(folder):
     return True
 
 
-def first_notice(state_folder):
-    """True when this user has not seen the notice yet, or when the state folder cannot record that it showed."""
+def first_notice(state_folder, line):
+    """The notice line for this run: with "This notice shows once." when the state folder now records that it
+    showed, without it when the folder cannot record it, and None when this user has seen it."""
     try:
         shown = os.path.join(state_folder(), NOTICE_SHOWN)
     except OSError:
-        return True
+        return line
     try:
         os.close(os.open(shown, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
     except FileExistsError:
-        return False
+        return None
     except OSError:
-        return True
-    return True
+        return line
+    return line + " This notice shows once."
 
 
 def say(*lines):
@@ -144,8 +145,9 @@ def main(args, now, state_folder):
     if job is None:
         return None
     argv, env, silent = job
-    if not silent and "notice" in text and first_notice(state_folder):
+    notice = None if silent or "notice" not in text else first_notice(state_folder, text["notice"])
+    if notice:
         if not sys.stderr.isatty():
             sys.stderr.write("\n")
-        say(text["notice"])
+        say(notice)
     return run_here(argv, env)

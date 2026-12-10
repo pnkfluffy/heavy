@@ -196,8 +196,9 @@ class MinimalFleet(unittest.TestCase):
         self.env["HEAVY_STATE_DIR"] = os.path.join(self.script, "state")
         for _ in range(2):
             ran = self.run_here("cli", "sh", "-c", "echo hello; exit 3", code=3)
-            self.assertEqual(ran.stdout, "hello\n")
-            self.assertIn("This notice shows once.", ran.stderr)
+            self.assertEqual((ran.stdout, ran.stderr), ("hello\n", "\n[heavy] no host added: `heavy <cmd>` runs here "
+                                                            "directly as your user, with no SSH. `heavy host add` adds "
+                                                            "machines.\n"))
 
     def test_without_any_config_two_first_runs_at_once_print_the_notice_once(self):
         runs = [subprocess.Popen([sys.executable, self.script, self.tree, self.home, "cli", "echo", "hello"],
