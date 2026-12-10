@@ -126,8 +126,8 @@ check 'heavy demo runs the offline demo' sh -c '[ "$1" = 0 ] && grep -q "gate pa
 check 'before heavy host add, heavy echo exits 1' sh -c \
   '[ "$1" = 0 ]' sh "$(code check-echo-before-add)"
 check 'before heavy host add, the 2 lines of heavy echo name the next commands' guided check-echo-before-add
-check 'with no machine, status, where, --local and project add exit 0 and name heavy host add' \
-  hostless 09-heavy-status 10-heavy-where 13-heavy-local-echo 14-project-add
+check 'with no machine, status, where and project add exit 0 and name heavy host add' \
+  hostless 09-heavy-status 10-heavy-where 14-project-add
 check 'with no queue, ciq status says so, names the next step and exits 0' sh -c \
   '[ "$1" = 0 ] && grep -q "no ciq queue on this machine yet" "$2" && grep -q "^next: " "$2"' sh \
   "$(code 17-ciq-status)" "$out/17-ciq-status.out"
@@ -137,16 +137,31 @@ check 'hooks.sh with no tool prints what it is and how to call it, and exits 0' 
 check 'hooks.sh with an unknown tool exits 2' [ "$(code check-hooks-unknown)" = 0 ]
 check 'the README quick start commands exit 0' [ "$(code check-readme-try)" = 0 ]
 check 'dashboard/factory/server.py --port PORT is in --help and serves there' [ "$(code check-dashboard-port)" = 0 ]
-check 'heavy host add with no SSH server adds this machine in local-only mode and prints the SSH fix' sh -c \
-  '[ "$1" = 0 ] && grep -q "local-only mode" "$2" && grep -q "^  fix: " "$2"' sh \
-  "$(code 11-host-add)" "$out/11-host-add.out"
-check 'on a local-only host, heavy echo runs here with one notice line' sh -c \
-  '[ "$1" = 0 ] && grep -qx hello "$2" && grep -q "local-only host: running here" "$2" && [ "$(wc -l < "$2")" -eq 2 ]' sh \
-  "$(code 12-heavy-echo)" "$out/12-heavy-echo.out"
+local_only_added() {
+  [ "$(code 11-host-add)" = 0 ] && [ "$(wc -l < "$1")" -eq 3 ] &&
+    sed -n 1p "$1" | grep -q 'local-only host: `heavy <cmd>` runs here as you, with no SSH and no sandbox' &&
+    sed -n 2p "$1" | grep -q '^next: ' && sed -n 3p "$1" | grep -q '`heavy host add` again' &&
+    ! grep -q -e 'fix:' -e '\.ssh' "$1"
+}
+added_again() {
+  [ "$(code check-host-add-again)" = 0 ] && grep -q '^  fix: ' "$1" &&
+    sed -n 1p "$1" | grep -q '^already added (local-only): `heavy <cmd>` runs here as you, with no SSH and no sandbox$'
+}
+check 'heavy host add with no SSH server adds a local-only host in 3 lines, with no fix line and no ~/.ssh path' \
+  local_only_added "$out/11-host-add.out"
+check 'heavy host add again on a local-only host exits 0 and lists the SSH fix' \
+  added_again "$out/check-host-add-again.out"
+local_run() {
+  for label in "$@"; do
+    [ "$(code "$label")" = 0 ] && [ "$(cat "$out/$label.out")" = hello ] || return 1
+  done
+}
+check 'on a local-only host, heavy echo and heavy --local echo print only the output of the command' \
+  local_run 12-heavy-echo 13-heavy-local-echo
 check "first-contact commands that exit 0: $passed of $total (at least $min_ok)" [ "$passed" -ge "$min_ok" ]
 if [ "$fail" != 0 ]; then
   for label in 01-demo-run 02-demo-batch 06-heavy-noargs 08-heavy-version 09-heavy-status check-echo-before-add \
-    11-host-add 12-heavy-echo 14-project-add \
+    11-host-add 12-heavy-echo 13-heavy-local-echo check-host-add-again 14-project-add \
     15-factory 16-ciq-help 17-ciq-status 18-hooks-usage 19-heavy-demo check-batch-paths check-readme-try check-dashboard-port; do
     printf '\n== %s (exit %s)\n' "$label" "$(code "$label")"
     tail -n 20 "$out/$label.out"

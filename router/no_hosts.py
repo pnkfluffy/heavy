@@ -6,6 +6,9 @@ tells them apart:
               system file would be). This machine is the only host: heavy runs each command here directly, as the
               current user, with no SSH, no rsync, no queue and no sandbox.
   FLEET       heavy has a routing or system file. The record is ignored, and nothing in this module runs.
+
+A command that runs here prints only what it prints: heavy adds no line of its own. `heavy host add`, `heavy status`
+and `heavy where` say what such a run is, in the words of ISOLATION.
 """
 import json
 import os
@@ -16,15 +19,14 @@ NOTHING, LOCAL_ONLY, FLEET = "nothing added", "local-only", "fleet"
 RECORD = "local-only.json"
 OWN_WORDS = ("status", "where", "help", "log", "mirrors", "gate-capacity", "long-report", "config-check", "config",
              "seed-marker")
+ISOLATION = "runs here as you, with no SSH and no sandbox"
 TEXT = {
     NOTHING: {"status": "no hosts yet: heavy runs nothing until you add one",
               "where": "nowhere: no hosts yet",
-              "next": "run it on this machine: heavy --local %s    add a host: heavy host add",
-              "notice": "no hosts yet: running here; `heavy host add` adds one"},
-    LOCAL_ONLY: {"status": "local-only: this machine is the only host; heavy runs commands here as you, with no SSH",
-                 "where": "here: this machine is the only host (local-only, no SSH)",
-                 "next": "run it: heavy %s    switch to SSH or add machines: heavy host add",
-                 "notice": "local-only host: running here, with no SSH; `heavy host add` switches to SSH"},
+              "next": "run it on this machine: heavy --local %s    add a host: heavy host add"},
+    LOCAL_ONLY: {"status": "local-only: this machine is the only host; `heavy <cmd>` " + ISOLATION,
+                 "where": "here (local-only): this machine is the only host; the command " + ISOLATION,
+                 "next": "run it: heavy %s    switch to SSH or add machines: heavy host add"},
 }
 
 
@@ -57,27 +59,23 @@ def say(*lines):
 
 
 def local_job(args, added):
-    env, quiet, local = dict(os.environ), False, False
+    env, local = dict(os.environ), False
     while args and args[0].startswith("-"):
         option = args.pop(0)
         if option == "--local":
             local = True
-        elif option in ("-q", "--quiet"):
-            quiet = True
         elif option == "-e" and args and "=" in args[0]:
             key, value = args.pop(0).split("=", 1)
             env[key] = value
-        else:
+        elif option not in ("-q", "--quiet"):
             return None
     if not args:
         return None
     own = args[0] in OWN_WORDS or args[0].startswith("__")
-    return (args, env, quiet) if local or added and not own else None
+    return (args, env) if local or added and not own else None
 
 
-def run_here(args, env, quiet, notice):
-    if not quiet:
-        say(notice)
+def run_here(args, env):
     shell = len(args) == 1 and any(c in args[0] for c in " ;&|<>$*`()")
     argv = ["/bin/sh", "-c", args[0]] if shell else args
     try:
@@ -98,4 +96,4 @@ def main(args, now):
         print(text["next"] % (shlex.join(args[1:]) or "<cmd>"))
         return 0
     job = local_job(list(args), now == LOCAL_ONLY)
-    return None if job is None else run_here(*job, text["notice"])
+    return None if job is None else run_here(*job)

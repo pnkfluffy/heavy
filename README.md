@@ -91,11 +91,11 @@ cd ~/code/myapp
 heavy npm test                       # any command of yours
 ```
 
-`heavy host add` checks this machine over SSH at `localhost`. When the check passes, it saves this machine as the host `local`, and Heavy reaches it over SSH like any other host. When no SSH server answers, or another check fails, it adds this machine as a **local-only host**, prints each failed check as a `fix:` line, and exits 0. On a local-only host:
+`heavy host add` checks this machine over SSH at `localhost`. When the check passes, it saves this machine as the host `local`, and Heavy reaches it over SSH like any other host. When no SSH server answers, or another check fails, it adds this machine as a **local-only host** and exits 0. On a local-only host:
 
 - `heavy <cmd>` runs the command on this machine, in the folder you are in, as you. It uses no SSH, makes no copy of the work tree, and does not sandbox the command. The exit code is the command's.
 - `heavy status` and `heavy where <cmd>` say that this machine is the only host, in local-only mode.
-- SSH is needed only for other machines and the PR gate. Fix the printed lines and run `heavy host add` again to switch this machine to SSH. Adding any host over SSH ends local-only mode.
+- SSH is needed only for other machines and the PR gate. Run `heavy host add` again and it prints each failed check as a `fix:` line. Fix those and run it once more to switch this machine to SSH. Adding any host over SSH ends local-only mode.
 
 Before you add a machine, `heavy <cmd>` runs nothing and prints the next step. `heavy --local <cmd>` runs one command here without adding anything.
 

@@ -12,6 +12,7 @@ check-echo-before-add	heavy echo hello; [ $? = 1 ]
 11-host-add	heavy host add
 12-heavy-echo	heavy echo hello
 13-heavy-local-echo	heavy --local echo hello
+check-host-add-again	heavy host add
 14-project-add	mkdir -p /tmp/myapp && cd /tmp/myapp && git init -q && heavy project add -- npm test
 15-factory	python3 dashboard/factory/server.py & pid=$!; sleep 4; python3 -c "import urllib.request as u;r=u.urlopen(\"http://127.0.0.1:43002/\",timeout=5);b=r.read();print(r.status,len(b))"; rc=$?; kill $pid; exit $rc
 16-ciq-help	python3 ciq/ciq.py --help
