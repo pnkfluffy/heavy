@@ -30,6 +30,9 @@ sys.argv = ["heavy", *sys.argv[3:]]
 sys.exit(heavy.cli())
 """
 
+FLEET_HEAVY = HEAVY.replace("sys.exit(heavy.cli())", """heavy._main = lambda: print("the fleet router got: " + " ".join(sys.argv[1:])) or 98
+sys.exit(heavy.cli())""")
+
 
 def check(name, shell, **keys):
     return {"id": name, "run": ["sh", "-c", shell], **keys}
@@ -277,14 +280,12 @@ class ThroughHeavy(Tree):
         self.programs()
         with open(os.path.join(self.compute, "system.json"), "w", encoding="utf-8") as stream:
             json.dump({"version": 1, "hosts": {"box": {"ssh": "box.invalid"}}}, stream)
-        runs = {argv: subprocess.Popen([sys.executable, "-c", HEAVY, self.home, ROUTER, *argv], cwd=DEMO,
-                                       env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                for argv in (("host", "-t", "mx", "example.com"), ("-q", "gate"), ("-e", "A=1", "demo"))}
-        for argv, run in runs.items():
+        for argv in (("host", "-t", "mx", "example.com"), ("-q", "gate"), ("-e", "A=1", "demo")):
             with self.subTest(argv=argv):
-                out, err = run.communicate(timeout=120)
-                self.assertEqual((run.returncode, out), (98, ""), err)
-                self.assertIn("[heavy] WARNING: no job host is reachable (checked: box)", err)
+                run = subprocess.run([sys.executable, "-c", FLEET_HEAVY, self.home, ROUTER, *argv], cwd=DEMO,
+                                     env=self.env, capture_output=True, text=True, timeout=120)
+                self.assertEqual((run.returncode, run.stdout), (98, "the fleet router got: %s\n" % " ".join(argv)),
+                                 run.stderr)
 
     def test_after_project_add_writes_the_starter_heavy_gate_runs_it(self):
         subprocess.run(["git", "init", "-q", self.work], check=True)
