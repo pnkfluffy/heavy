@@ -61,14 +61,13 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   `heavy host add` adds machines. This notice shows once." A file in heavy's state folder (`~/.cache/heavy`, or
   `HEAVY_STATE_DIR`) records it; when that file cannot be written, the notice shows on every run, without "This
   notice shows once.". The command's stdout and exit code do not change.
-- The README Quick start has a third line, `sh examples/demo/fleet.sh`, and the "Your own repo" block starts with
-  `./bin/heavy install`.
+- The README Quick start has a third line, `sh examples/demo/fleet.sh`.
 - After `gate green`, `heavy gate` prints 2 new lines: `next:` names `heavy gate --pr-preview`, and the second
   says that the real PR gate needs GitHub and an SSH host (`heavy host add NAME USER@ADDR`, `heavy project add`).
 - The text of a PR gate status (`ci-cd/gate` description and state) is built by `gate_state.status_detail` and
   `gate_state.commit_state`, and its retry rule is `gate_state.attempts`, so `pr_gate.py` and
   `heavy gate --pr-preview` print the same text and run a check as often. No output of the PR gate changes.
-- The README "Your own repo" block starts with `./router/heavy.py install` (was a `mkdir`, `ln` and `export`
+- The README "Your own repo" block starts with `./bin/heavy install` (was a `mkdir`, `ln` and `export`
   line) and ends with `heavy gate --pr-preview`.
 - The README Quick start is one line that clones Heavy and runs the first demo, then one line for the batch demo.
 - The README says that a run with no host, or on a local-only host, runs here directly as your user, the same as
