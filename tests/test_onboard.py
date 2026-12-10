@@ -285,6 +285,21 @@ class ProjectAdd(Onboard):
         self.assertIn("heavy host add", out)
         self.assertFalse(os.path.exists(self.system))
 
+    def test_without_a_system_file_the_starter_names_the_project_and_the_engine_accepts_the_folder(self):
+        os.remove(self.system)
+        subprocess.run(["git", "-C", self.repo, "remote", "remove", "origin"], check=True)
+        self.file("package.json", '{"scripts": {"test": "node test.js"}}\n')
+        self.file(".node-version", "22\n")
+        for command in (["sh", "-c", "true"], ["npm", "test"]):
+            with self.subTest(command=command):
+                code, out = self.heavy("project", "add", "--replace", "--", *command, cwd=self.repo)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(json.loads(self.file(".ci/factory.json"))["project"], "myapp")
+                for words in (["validate"], ["plan", "gate"]):
+                    run = subprocess.run([sys.executable, onboard.CLI, *words, "--tree", self.repo],
+                                         capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

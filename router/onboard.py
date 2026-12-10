@@ -237,13 +237,15 @@ def local_node():
     return out.lstrip("v") if re.fullmatch(r"v?\d+\.\d+\.\d+", out) else None
 
 
-def starter(cli, root, name, command, branch):
+def starter(cli, root, name, command, branch, named=False):
     """(file text, {path: text} of the other new files): the smallest project file that runs command as the gate
     check, with what the engine asks for it: toolchain.install from the lock file, and .node-version from this
-    machine's node when the tree names no Node version. Refused with the engine's problems when it still fails."""
+    machine's node when the tree names no Node version. Refused with the engine's problems when it still fails.
+    named writes the project id into the file, for a checkout that no enrollment names."""
     words = [word for word in command if re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", word)]
     check = {"id": words[-1] if words else "check", "run": command}
-    data, extra = {"version": 2, "type": "direct", "gate": {"checks": [check]}}, {}
+    head = {"version": 2, "project": name} if named else {"version": 2}
+    data, extra = dict(head, type="direct", gate={"checks": [check]}), {}
     tree = cli.FolderTree(root)
 
     def problems():
@@ -253,7 +255,7 @@ def starter(cli, root, name, command, branch):
     toolchain = [p for p in found if p["code"] == "E-TOOLCHAIN"]
     if any(p["message"].endswith("/toolchain/install") for p in toolchain):
         install = next((argv for lock, argv in LOCKFILES if tree.exists(lock)), ["npm", "install"])
-        data = {"version": 2, "type": "direct", "toolchain": {"install": install}, "gate": data["gate"]}
+        data = dict(head, type="direct", toolchain={"install": install}, gate=data["gate"])
     node = local_node() if any(p["message"].endswith(cli.config.NO_NODE) for p in toolchain) else None
     if node:
         extra[".node-version"] = node + "\n"
@@ -281,14 +283,15 @@ def gh_login():
     return login
 
 
-def write_starter(cli, root, name, args):
+def write_starter(cli, root, name, args, named=False):
     path = os.path.join(root, STARTER)
     for rel in (STARTER, ".node-version"):
         no_links(root, rel)
     if os.path.exists(path) and not args.replace:
         print("kept %s (it exists; --replace writes the starter)" % path)
         return False
-    text, extra = starter(cli, root, name, args.command, git(root, "symbolic-ref", "--short", "HEAD") or "main")
+    text, extra = starter(cli, root, name, args.command, git(root, "symbolic-ref", "--short", "HEAD") or "main",
+                          named)
     for rel, body in {**extra, STARTER: text}.items():
         os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
         with open(os.path.join(root, rel), "w", encoding="utf-8") as stream:
@@ -302,7 +305,7 @@ def starter_only(args, root):
         repo = args.repo or origin_repo(root)
     except Refused:
         repo = "local/" + os.path.basename(root)
-    write_starter(load_cli(), root, project_name(root, repo), args)
+    write_starter(load_cli(), root, project_name(root, repo), args, named=True)
     print("next: `heavy --local %s` runs the check on this machine" % shlex.join(args.command))
     print("to gate pull requests: `heavy host add`, then `heavy project add` again in this checkout")
     return 0
