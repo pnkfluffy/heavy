@@ -18,7 +18,7 @@ sh examples/demo/run.sh
 sh examples/demo/batch.sh
 ```
 
-**1 min:** run the 3 lines; `sh examples/demo/run.sh` prints `gate passed`. **2 min:** [run your own command](#run-your-own-command-2-minutes), no SSH needed. **5 min:** [add machines and gate PRs](#add-machines-and-gate-prs-5-minutes).
+**1 min:** `sh examples/demo/run.sh` prints `gate passed`. **2 min:** [run your own command](#run-your-own-command-2-minutes), no SSH. **5 min:** [add machines and gate PRs](#add-machines-and-gate-prs-5-minutes).
 
 <img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" height="360" alt="Heavy dashboard catching a broken merge in the post-merge batch, bisecting the culprit, and reverting it while new PRs keep landing">
 
