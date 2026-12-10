@@ -1,0 +1,18 @@
+01-demo-run	sh examples/demo/run.sh
+02-demo-batch	sh examples/demo/batch.sh
+03-batch-help	python3 pipeline/cli.py batch --help
+04-cli-help	python3 pipeline/cli.py --help
+05-heavy-help-direct	python3 router/heavy.py --help
+06-heavy-noargs	python3 router/heavy.py
+07-link	mkdir -p "$HOME/.local/bin" && ln -s "$PWD/router/heavy.py" "$HOME/.local/bin/heavy" && heavy --help
+08-heavy-version	heavy --version
+09-heavy-status	heavy status
+10-heavy-where	heavy where npm test
+11-host-add	heavy host add
+12-heavy-echo	heavy echo hello
+13-heavy-local-echo	heavy --local echo hello
+14-project-add	mkdir -p /tmp/myapp && cd /tmp/myapp && git init -q && heavy project add -- npm test
+15-factory	python3 dashboard/factory/server.py & pid=$!; sleep 4; python3 -c "import urllib.request as u;r=u.urlopen(\"http://127.0.0.1:43002/\",timeout=5);b=r.read();print(r.status,len(b))"; rc=$?; kill $pid; exit $rc
+16-ciq-help	python3 ciq/ciq.py --help
+17-ciq-status	python3 ciq/ciq.py status
+18-hooks-usage	sh examples/demo/hooks.sh

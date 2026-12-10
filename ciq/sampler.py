@@ -42,7 +42,7 @@ present, `civol`. Each device has a whole-disk `bsd` name, a 60-second `busy_pct
 `mean_ms`, `state`, `baseline_ms`, `busy_ms`, and `waiting_ms`. The direction states are `ok`, `busy`,
 `waiting`, `idle`, and `insufficient_data`.
 
-Python 3.9, standard library only.
+Python 3.10 or later, standard library only.
 """
 import asyncio
 import collections

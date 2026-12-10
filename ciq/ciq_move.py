@@ -30,7 +30,7 @@ Rules of this module:
   (no `/`, no `..`); each path is resolved and must stay in its folder. The digest does not cover these names
   (exports made before this check must still import), so they are checked one by one.
 
-Python 3.9, standard library only.
+Python 3.10 or later, standard library only.
 """
 import fcntl
 import hashlib

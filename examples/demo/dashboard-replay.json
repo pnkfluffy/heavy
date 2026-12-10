@@ -1,0 +1,469 @@
+{
+ "built_at": 1796880270.520815,
+ "date": "2026-12-10",
+ "queue": {
+  "at": 1796880270.5003774,
+  "at_hms": "05:24:30",
+  "err": null,
+  "ok": true,
+  "bad_rows": 0
+ },
+ "stations": [
+  {
+   "id": "work",
+   "name": "Agent work",
+   "lanes": "work"
+  },
+  {
+   "id": "landing",
+   "name": "Landing",
+   "lanes": "gate, hotfix"
+  },
+  {
+   "id": "merge",
+   "name": "Merge"
+  },
+  {
+   "id": "batch",
+   "name": "Merge batch",
+   "lanes": "batch"
+  },
+  {
+   "id": "verdict",
+   "name": "Verdict"
+  },
+  {
+   "id": "release",
+   "name": "Release",
+   "lanes": "release"
+  },
+  {
+   "id": "bisect",
+   "name": "Bisect",
+   "loop": true
+  },
+  {
+   "id": "revert",
+   "name": "Revert",
+   "loop": true
+  }
+ ],
+ "jobs": [
+  {
+   "id": "j101",
+   "k": "j101",
+   "line": "app",
+   "station": "work",
+   "lane": "work",
+   "class": "compute",
+   "state": "running",
+   "label": "agent fix login",
+   "caller": "npm",
+   "cpu": 4,
+   "waited_s": 2,
+   "host": "mini1",
+   "ran_s": 95,
+   "usual_s": null,
+   "usual_src": null
+  },
+  {
+   "id": "j102",
+   "k": "j102",
+   "line": "app",
+   "station": "landing",
+   "lane": "gate",
+   "class": "compute",
+   "state": "running",
+   "label": "cr pr gate app 412",
+   "caller": "land gate",
+   "cpu": 2,
+   "waited_s": 1,
+   "host": "mini2",
+   "ran_s": 31,
+   "usual_s": null,
+   "usual_src": null
+  },
+  {
+   "id": "j103",
+   "k": "j103",
+   "line": "app",
+   "station": "landing",
+   "lane": "gate",
+   "class": "compute",
+   "state": "running",
+   "label": "cr pr gate app 413",
+   "caller": "land gate",
+   "cpu": 4,
+   "waited_s": 4,
+   "host": "mini3",
+   "ran_s": 74,
+   "usual_s": null,
+   "usual_src": null
+  },
+  {
+   "id": "j104",
+   "k": "j104",
+   "line": "app",
+   "station": "batch",
+   "lane": "batch",
+   "class": "compute",
+   "state": "running",
+   "label": "app batch",
+   "caller": "npm",
+   "cpu": 6,
+   "waited_s": 6,
+   "merge_batch": {
+    "project": "app",
+    "id": "app-merge-7c1e9a2"
+   },
+   "host": "linux1",
+   "ran_s": 182,
+   "usual_s": null,
+   "usual_src": null
+  },
+  {
+   "id": "j105",
+   "k": "j105",
+   "line": "app",
+   "station": "work",
+   "lane": "work",
+   "class": "compute",
+   "state": "running",
+   "label": "agent docs search",
+   "caller": "npm",
+   "cpu": 3,
+   "waited_s": 0,
+   "host": "linux1",
+   "ran_s": 12,
+   "usual_s": null,
+   "usual_src": null
+  },
+  {
+   "id": "j106",
+   "k": "j106",
+   "line": "app",
+   "station": "work",
+   "lane": "work",
+   "class": "compute",
+   "state": "waiting",
+   "label": "agent cart totals",
+   "caller": "npm",
+   "cpu": 4,
+   "waited_s": 14,
+   "qpos": 1,
+   "qn": 1,
+   "due_s": null,
+   "why": "all hosts busy",
+   "why_k": "other",
+   "why_h": [],
+   "late": false
+  },
+  {
+   "id": "j107",
+   "k": "j107",
+   "line": "app",
+   "station": "landing",
+   "lane": "gate",
+   "class": "compute",
+   "state": "waiting",
+   "label": "cr pr gate app 413",
+   "caller": "land gate",
+   "cpu": 4,
+   "waited_s": 5,
+   "qpos": 1,
+   "qn": 1,
+   "due_s": null,
+   "why": "all hosts busy",
+   "why_k": "other",
+   "why_h": [],
+   "late": false
+  }
+ ],
+ "river": {
+  "window_s": 3600,
+  "runs": [
+   {
+    "host": "linux1",
+    "line": "app",
+    "lane": "batch",
+    "station": "batch",
+    "label": "app batch",
+    "k": "j104",
+    "started_at": 1796880088.5003774,
+    "finished_at": null,
+    "status": "running"
+   },
+   {
+    "host": "mini1",
+    "line": "app",
+    "lane": "work",
+    "station": "work",
+    "label": "agent fix login",
+    "k": "j101",
+    "started_at": 1796880175.5003774,
+    "finished_at": null,
+    "status": "running"
+   },
+   {
+    "host": "mini3",
+    "line": "app",
+    "lane": "gate",
+    "station": "landing",
+    "label": "cr pr gate app 413",
+    "k": "j103",
+    "started_at": 1796880196.5003774,
+    "finished_at": null,
+    "status": "running"
+   },
+   {
+    "host": "mini2",
+    "line": "app",
+    "lane": "gate",
+    "station": "landing",
+    "label": "cr pr gate app 412",
+    "k": "j102",
+    "started_at": 1796880239.5003774,
+    "finished_at": null,
+    "status": "running"
+   },
+   {
+    "host": "linux1",
+    "line": "app",
+    "lane": "work",
+    "station": "work",
+    "label": "agent docs search",
+    "k": "j105",
+    "started_at": 1796880258.5003774,
+    "finished_at": null,
+    "status": "running"
+   }
+  ]
+ },
+ "bottleneck": null,
+ "belts": {},
+ "flow_window_s": 0,
+ "landing": {
+  "app": null,
+  "app_err": null,
+  "web": null
+ },
+ "projects": [
+  {
+   "id": "app",
+   "name": "App",
+   "color": "#9ee5e5",
+   "branch": "main",
+   "type": "batch",
+   "landing": "ledger",
+   "pr_branches": [
+    "main"
+   ],
+   "batch": true,
+   "release": false,
+   "ci_runs_release": false
+  }
+ ],
+ "run_urls": {
+  "app": "https://github.com/example/app/actions/runs/"
+ },
+ "merges": {
+  "app": null
+ },
+ "verdicts": {
+  "app": {
+   "last": null,
+   "running": []
+  }
+ },
+ "late_rule": {
+  "factor": 4,
+  "min_s": 300
+ },
+ "hosts": [
+  {
+   "id": "linux1",
+   "name": "linux1",
+   "jobs": 2,
+   "cpu_pct": 59,
+   "mem_pct": 59,
+   "src": "queue",
+   "cores": 16,
+   "cpu_busy": 9.5,
+   "outside": false,
+   "closed": null,
+   "online": true,
+   "warn": [],
+   "state_why": "jobs run on it",
+   "disk": {
+    "dev": "nvme0n1",
+    "busy_pct": null,
+    "ci_share_pct": null,
+    "window_s": null,
+    "stall_pct": null,
+    "stall10_pct": null,
+    "wait_pct": 0.08,
+    "wait10_pct": 0.0,
+    "free_gb": 32,
+    "size_gb": 32,
+    "history": []
+   },
+   "agents_stalled_pct": null,
+   "disk_busy": {
+    "pct": null,
+    "state": null
+   },
+   "attempt_health": {
+    "count": 0,
+    "recent": [],
+    "alert": false
+   },
+   "whole_host": false,
+   "agent_home": true
+  },
+  {
+   "id": "mini1",
+   "name": "mini1",
+   "jobs": 1,
+   "cpu_pct": 72,
+   "mem_pct": 42,
+   "src": "queue",
+   "cores": 10,
+   "cpu_busy": 7.2,
+   "outside": false,
+   "closed": null,
+   "online": true,
+   "warn": [],
+   "state_why": "jobs run on it",
+   "disk_latency": null,
+   "disk_busy": {
+    "pct": null,
+    "state": null
+   },
+   "attempt_health": {
+    "count": 0,
+    "recent": [],
+    "alert": false
+   },
+   "whole_host": false,
+   "agent_home": false
+  },
+  {
+   "id": "mini2",
+   "name": "mini2",
+   "jobs": 1,
+   "cpu_pct": 41,
+   "mem_pct": 34,
+   "src": "queue",
+   "cores": 10,
+   "cpu_busy": 4.1,
+   "outside": false,
+   "closed": null,
+   "online": true,
+   "warn": [],
+   "state_why": "jobs run on it",
+   "disk_latency": null,
+   "disk_busy": {
+    "pct": null,
+    "state": null
+   },
+   "attempt_health": {
+    "count": 0,
+    "recent": [],
+    "alert": false
+   },
+   "whole_host": false,
+   "agent_home": false
+  },
+  {
+   "id": "mini3",
+   "name": "mini3",
+   "jobs": 1,
+   "cpu_pct": 88,
+   "mem_pct": 53,
+   "src": "queue",
+   "cores": 10,
+   "cpu_busy": 8.8,
+   "outside": false,
+   "closed": null,
+   "online": true,
+   "warn": [],
+   "state_why": "jobs run on it",
+   "disk_latency": null,
+   "disk_busy": {
+    "pct": null,
+    "state": null
+   },
+   "attempt_health": {
+    "count": 0,
+    "recent": [],
+    "alert": false
+   },
+   "whole_host": false,
+   "agent_home": false
+  }
+ ],
+ "release": {},
+ "verified": {},
+ "reds": {
+  "lines": {
+   "app": [],
+   "web": null
+  },
+  "err": {},
+  "usual": {},
+  "src": {},
+  "gh_calls_10m": 3,
+  "not_code": {
+   "app": {},
+   "web": {}
+  },
+  "unconfirmed": {
+   "app": {},
+   "web": {}
+  },
+  "handback": []
+ },
+ "landings": {
+  "app": {
+   "windows": {},
+   "last": [],
+   "titles": {},
+   "groups": {}
+  }
+ },
+ "flow": {
+  "calls": {
+   "gating": [],
+   "answers": [],
+   "window_s": 21600,
+   "err": null
+  },
+  "tokens": [],
+  "batches": [],
+  "episodes": [],
+  "numbers": {
+   "since": "00:00",
+   "app": {
+    "landed_1h": 0,
+    "landed_today": 0,
+    "ready_s": null,
+    "ready_p90_s": null,
+    "n": 0,
+    "red_s": null,
+    "reverts": 0,
+    "green": null
+   }
+  },
+  "back": [],
+  "batch_history": []
+ },
+ "merge_history": [],
+ "merge_history_since": 1796774400.0,
+ "page_v": "db0d77a62084",
+ "agent_runs": null,
+ "attempt_health": {
+  "wasted_job_minutes": 0.0,
+  "landing": []
+ },
+ "prs": []
+}

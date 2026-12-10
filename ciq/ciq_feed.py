@@ -33,7 +33,7 @@ Steps (config keys, all optional; defaults for the laptop):
 A row may carry "tag": the status file repeats it with the row's period, so a reader can judge only its own inputs
 (the watcher reads the rows tagged "watcher": host-env.mjs inputFeedAge).
 
-Python 3.9, standard library only. It needs `ssh` and `rsync` and an ssh host alias with a shell on the other host.
+Python 3.10 or later, standard library only. It needs `ssh` and `rsync` and an ssh host alias with a shell on the other host.
 """
 import json
 import os

@@ -5,6 +5,7 @@ usage: heavy [opts] <cmd...>        run on the best host (compute class unless t
        pw [opts] <cmd...>           same, forced browser class (prefers the hosts of classes.browser.prefer)
        browser [opts] <cmd...>      alias of pw
        heavy gate-capacity --repo KEY [--lane gate]  JSON measured Mac capacity; no job starts
+       heavy --version              print the Heavy version (no config needed)
        heavy status                 load / mem / running jobs on every host
        heavy log [N]                last N job records
        heavy where <cmd...>         print which host would be chosen, run nothing
@@ -12727,7 +12728,20 @@ def where_watchdog():
     return write_fd
 
 
+def version_line():
+    """The one-line version for `heavy --version`: the commits of the VERSION file beside router/."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.dirname(HEAVY_SOURCE)), "VERSION")) as stream:
+            words = stream.read().split()
+    except OSError:
+        return "heavy (no VERSION file)"
+    return " ".join(["heavy"] + [word[:12] for word in words])
+
+
 def cli():
+    if sys.argv[1:] == ["--version"]:
+        print(version_line())
+        return 0
     if sys.argv[1:3] in (["host", "add"], ["project", "add"]):   # the system file of a new fleet: no config read
         import onboard
         return onboard.main(sys.argv[1:])

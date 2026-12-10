@@ -18,7 +18,7 @@ Every rule enforces; policy.json has no per-rule row.
 
     ciq_rules.py replay [--log FILE ...] [--hours 24] [--policy FILE] [--check] [--json]
 
-Python 3.9, standard library only.
+Python 3.10 or later, standard library only.
 """
 import fnmatch
 import math

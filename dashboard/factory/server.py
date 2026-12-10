@@ -1775,19 +1775,44 @@ class H(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
 
+def start(*loops):
+    for f in loops:
+        threading.Thread(target=f, daemon=True, name=f.__name__).start()
+
+
+def heavy_ran():
+    """True once this home has Heavy state to read: heavy's job log or the ciq socket."""
+    return os.path.exists(HEAVY_LOG) or os.path.exists(CIQ_SOCK)
+
+
+READERS = (queue_loop, hosts_loop, disk_loop, attempts_loop, inplace_loop, slow_loop)
+
+
+def readers_when_heavy_runs():
+    """A home where Heavy never ran has nothing to read: start the readers when its first state appears."""
+    while not heavy_ran():
+        time.sleep(5)
+    log("Heavy state found: reading the queue, hosts and jobs")
+    start(*READERS)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default=config.listen_host(), help="address to bind")
     host = parser.parse_args(argv).host
-    if not REPLAY:
+    if REPLAY:
+        start(replay_loop)
+    else:
         Path(STATE).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         load_state()
         river.warm_start(RIVER, river_history, time.time(), log)
-    for f in ((replay_loop,) if REPLAY else (queue_loop, hosts_loop, disk_loop, attempts_loop, inplace_loop, slow_loop, build_loop)):
-        threading.Thread(target=f, daemon=True, name=f.__name__).start()
+        start(build_loop, *(READERS if heavy_ran() else (readers_when_heavy_runs,)))
     srv = ThreadingHTTPServer((host, PORT), H)
     srv.daemon_threads = True
     log("listening on %s:%d" % (host, PORT))
+    if not REPLAY and not heavy_ran():
+        log("no Heavy state on this machine yet: the page fills in after heavy runs its first job")
+        log("to see a sample fleet now: sh %s" % os.path.relpath(os.path.join(HERE, "..", "..", "examples", "demo", "dashboard.sh")))
     srv.serve_forever()
 
 

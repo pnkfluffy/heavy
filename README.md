@@ -21,25 +21,26 @@ Work through these three steps in order and stop once you have what you need.
 | Step | Time | You get | You need |
 |---|---|---|---|
 | 1. Local demos | 1 minute | gate, batch, bisect, revert, and handback on a sample repository | Git, Python 3.10 or later, a POSIX shell |
-| 2. One machine or a home LAN | 5 minutes | `heavy <cmd>` on your own hosts and a GitHub PR gate | SSH, rsync, `gh` |
+| 2. One machine or a home LAN | 5 minutes | `heavy <cmd>` on your own hosts and a GitHub PR gate | an SSH server on this machine (Heavy reaches it at `localhost`), SSH, rsync, `gh` |
 | 3. Shared fleet | optional | one queue (`ciq`) for many callers and agents | step 2 |
 
 ### Step 1. Run the local demos (1 minute)
 
-Start from a Heavy snapshot checkout. These demos run locally without SSH, a GitHub account, or a queue.
+Clone Heavy and run the demos. They run locally without SSH, a GitHub account, or a queue.
 
 ```sh
+git clone https://github.com/pnkfluffy/heavy.git && cd heavy
 sh examples/demo/run.sh
 sh examples/demo/batch.sh
 ```
 
-The first demo validates the sample project, plans the gate, and runs its checks. Look for `gate passed` and `batch passed`. The second demo plants a red merge, bisects it, reverts it, and runs a handback hook. Look for `hook: event=reverted` and `batch passed`. Run `python3 pipeline/cli.py batch --help` to see the same command for your own repository.
+The first demo validates the sample project, plans the gate, and runs its checks. Each step prints one line. Look for `gate passed` and `batch passed`. Add `--json` to see the raw plans. The second demo plants a red merge, bisects it, reverts it, and runs a handback hook. Look for `hook: event=reverted` and `batch passed`. Add `--proof DIR` to keep its proof report in `DIR`. Run `python3 pipeline/cli.py batch --help` to see the same command for your own repository.
 
 ### Step 2. Run jobs on one machine or a home LAN (5 minutes)
 
 Plain LAN SSH works directly with `user@<host>.local` or `user@<LAN IP>`. Tailscale or WireGuard is optional; you only need a VPN when your machines sit on different networks (for example, a laptop you take outside).
 
-1. Install Git 2.40 or later, rsync 3.1 or later, the OpenSSH client and server, `/usr/bin/python3`, and the GitHub CLI (`gh`) on this machine. Each job host needs SSH, Git, rsync 3.1 or later, and `/usr/bin/python3`. On macOS, install Homebrew rsync.
+1. Install Git 2.40 or later, rsync 3.1 or later, the OpenSSH client and server, `/usr/bin/python3`, and the GitHub CLI (`gh`) on this machine. Turn on the SSH server (macOS: System Settings > General > Sharing > Remote Login; Ubuntu: `sudo apt install openssh-server`). Each job host needs SSH, Git, rsync 3.1 or later, and `/usr/bin/python3`. On macOS, install Homebrew rsync.
 2. Make sure SSH to every job host works without a prompt. Heavy reaches this machine over SSH too, at `localhost`. If you do not have a key yet, run `ssh-keygen` and add the public key to `~/.ssh/authorized_keys` on each job host. Make sure `~/.ssh/config` exists (an empty file is fine).
 3. Link Heavy from this checkout, add your hosts, and run a job. `~/.local/bin` must be on your `PATH`.
 
@@ -125,6 +126,8 @@ python3 "$heavy_src/dashboard/factory/server.py"
 ```
 
 Open `http://127.0.0.1:43002/`. It reads your fleet from `~/.config/compute/system.json`. The **Factory** tab displays the live PR gate and merge batch flow shown in the GIF above. Tab 3, **Time river**, plots every finished job on a timeline (host, start, end, and result) from `~/.local/share/compute-router/jobs.log`, where `heavy` appends one line per job.
+
+On a machine where Heavy has not run a job yet, the page stays empty and the server says so at start. To see a sample fleet with jobs at each station, run `sh examples/demo/dashboard.sh` and open `http://127.0.0.1:43003/`. It serves a recorded answer (`CIF_REPLAY` mode) and reads no live data.
 
 ## Tests
 

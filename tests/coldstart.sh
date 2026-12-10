@@ -1,0 +1,106 @@
+#!/bin/sh
+# Each first-contact command of tests/coldstart-cmds.tsv runs in an empty home on a fresh copy of this checkout.
+# Without bubblewrap the commands share the passwd home, so that mode runs only on a fresh CI runner.
+# Usage: sh tests/coldstart.sh [OUT_DIR]
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+cmds="$root/tests/coldstart-cmds.tsv"
+out=${1:-${TMPDIR:-/tmp}/heavy-coldstart}
+mkdir -p "$out"
+out=$(cd "$out" && pwd -P)
+min_ok=9
+
+if command -v bwrap >/dev/null 2>&1; then
+  mode=bwrap
+elif [ -n "${CI-}" ]; then
+  mode=home
+else
+  printf '%s\n' 'coldstart: install bubblewrap (bwrap). Without it the commands would share your passwd home, so this mode runs only in CI.' >&2
+  exit 2
+fi
+
+box=$(mktemp -d "${TMPDIR:-/tmp}/coldstart.XXXXXX")
+trap 'rm -rf "$box"' EXIT
+mkdir -p "$box/home/stranger" "$box/tmp" "$box/src"
+cp -R "$root" "$box/src/heavy"
+printf 'stranger:x:%s:%s:stranger:/home/stranger:/bin/sh\n' "$(id -u)" "$(id -g)" > "$box/passwd"
+host_path=$PATH
+
+sandbox() {
+  if [ "$mode" = bwrap ]; then
+    bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+      --ro-bind "$box/passwd" /etc/passwd --proc /proc --dev /dev --tmpfs /tmp \
+      --bind "$box/home/stranger" /home/stranger --bind "$box/src/heavy" /home/stranger/heavy \
+      --setenv HOME /home/stranger --setenv PATH /home/stranger/.local/bin:/usr/bin:/bin --setenv TERM dumb \
+      --unsetenv TMPDIR --unshare-net --unshare-pid --die-with-parent --chdir /home/stranger/heavy \
+      timeout 60 sh -c "$1"
+  else
+    (cd "$box/src/heavy" && env -i HOME="$box/home/stranger" TMPDIR="$box/tmp" TERM=dumb \
+      PATH="$box/home/stranger/.local/bin:$host_path" perl -e 'alarm 60; exec @ARGV' sh -c "$1")
+  fi
+}
+
+now() {
+  python3 -c 'import time; print("%.2f" % time.time())'
+}
+
+run() {
+  log="$out/$1.out"
+  start=$(now)
+  code=0
+  sandbox "$2" > "$log" 2>&1 < /dev/null || code=$?
+  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$code" "$(awk -v a="$start" -v b="$(now)" 'BEGIN { printf "%.2f", b - a }')" \
+    "$(wc -l < "$log" | tr -d ' ')" "$(wc -c < "$log" | tr -d ' ')" >> "$out/scoreboard.tsv"
+}
+
+printf 'label\texit\tseconds\tlines\tbytes\n' > "$out/scoreboard.tsv"
+tab=$(printf '\t')
+while IFS="$tab" read -r label cmd; do
+  [ -n "$label" ] || continue
+  run "$label" "$cmd"
+done < "$cmds"
+run check-batch-paths 'sh examples/demo/batch.sh > "$HOME/batch.out" 2>&1 &&
+  sh examples/demo/batch.sh --proof "$HOME/proof" >> "$HOME/batch.out" 2>&1 && cat "$HOME/batch.out" &&
+  grep -oE "(^| )/[^ ]+" "$HOME/batch.out" | sed "s/^ //" > "$HOME/paths" && test -s "$HOME/paths" &&
+  while read -r p; do test -e "$p" || { echo "missing after exit: $p"; exit 1; }; done < "$HOME/paths"'
+column -t -s "$tab" "$out/scoreboard.tsv"
+
+code() {
+  awk -F'\t' -v label="$1" '$1 == label { print $2 }' "$out/scoreboard.tsv"
+}
+
+fail=0
+check() {
+  name=$1
+  shift
+  if "$@"; then
+    printf 'ok    %s\n' "$name"
+  else
+    printf 'FAIL  %s\n' "$name"
+    fail=1
+  fi
+}
+
+run_lines=$(wc -l < "$out/01-demo-run.out" | tr -d ' ')
+json_lines=$(grep -cE '^[[:space:]]*([][{}]|"[^"]*":)' "$out/01-demo-run.out" || true)
+dash_errors=$(grep -ciE 'error|errno|traceback|no such file|gh_token|denied' "$out/15-factory.out" || true)
+passed=$(awk -F'\t' 'NR > 1 && $1 ~ /^[0-9]/ && $2 == 0' "$out/scoreboard.tsv" | wc -l | tr -d ' ')
+total=$(grep -c . "$cmds")
+
+check 'heavy --version exits 0' [ "$(code 08-heavy-version)" = 0 ]
+check 'ciq/ciq.py --help exits 0' [ "$(code 16-ciq-help)" = 0 ]
+check "examples/demo/run.sh exits 0" [ "$(code 01-demo-run)" = 0 ]
+check "examples/demo/run.sh prints 12 lines or fewer ($run_lines)" [ "$run_lines" -le 12 ]
+check "examples/demo/run.sh prints no raw JSON lines ($json_lines)" [ "$json_lines" -eq 0 ]
+check 'examples/demo/batch.sh exits 0' [ "$(code 02-demo-batch)" = 0 ]
+check 'every path that examples/demo/batch.sh prints exists after it exits' [ "$(code check-batch-paths)" = 0 ]
+check 'dashboard/factory/server.py answers HTTP 200' grep -q '^200 ' "$out/15-factory.out"
+check "dashboard/factory/server.py starts with no error lines ($dash_errors)" [ "$dash_errors" -eq 0 ]
+check "first-contact commands that exit 0: $passed of $total (at least $min_ok)" [ "$passed" -ge "$min_ok" ]
+if [ "$fail" != 0 ]; then
+  for label in 01-demo-run 02-demo-batch 08-heavy-version 15-factory 16-ciq-help check-batch-paths; do
+    printf '\n== %s (exit %s)\n' "$label" "$(code "$label")"
+    tail -n 20 "$out/$label.out"
+  done
+fi
+exit "$fail"
