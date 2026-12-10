@@ -263,10 +263,13 @@ class LocalOnlyHost(Onboard):
         local_only, nothing = onboard.no_hosts.LOCAL_ONLY, onboard.no_hosts.NOTHING
 
         def started(args, state):
-            with mock.patch.object(onboard.no_hosts.os, "execvpe") as run, contextlib.redirect_stdout(io.StringIO()), \
+            with mock.patch.object(onboard.no_hosts.os, "execvpe") as run, \
+                    mock.patch.object(onboard.no_hosts.subprocess, "Popen") as child, \
+                    mock.patch.object(onboard.no_hosts.signal, "signal"), contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(io.StringIO()):
+                child.return_value.wait.return_value = 0
                 onboard.no_hosts.main(args, state)
-            return [call.args[1] for call in run.call_args_list]
+            return [call.args[1] for call in run.call_args_list] + [call.args[0] for call in child.call_args_list]
         for state in (local_only, nothing):
             for word in sorted(own | {"help", "__grant-hold"}):
                 with self.subTest(state=state, word=word):

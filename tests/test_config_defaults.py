@@ -8,6 +8,7 @@ import json
 import os
 import pty
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -167,24 +168,34 @@ class MinimalFleet(unittest.TestCase):
         self.assertFalse(got["queue_optional"])
         self.assertEqual(got["host"], "box")
 
-    def test_without_any_config_a_command_runs_here_after_one_notice_line_on_stderr(self):
-        notice = ("[heavy] no host added: `heavy <cmd>` runs here directly as your user, with no SSH; "
-                  "`heavy host add` sets up hosts and ends this notice\n")
+    def test_without_any_config_a_command_runs_here_and_then_one_notice_line_on_stderr_names_it(self):
+        notice = "[heavy] `%s` ran here directly as your user, with no SSH (no host added: `heavy host add`)\n"
         ran = self.run_here("cli", "-e", "GREETING=hello", "sh", "-c", 'echo "$GREETING"; exit 3', code=3)
-        self.assertEqual((ran.stdout, ran.stderr), ("hello\n", "\n" + notice))
+        self.assertEqual((ran.stdout, ran.stderr), ("hello\n", notice % """sh -c 'echo "$GREETING"; exit 3'"""))
+        merged = subprocess.run([sys.executable, self.script, self.tree, self.home, "cli", "echo out; echo err >&2"],
+                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        self.assertEqual(merged.stdout, "out\nerr\n" + notice % "echo out; echo err >&2")
         screen, terminal = pty.openpty()
         self.addCleanup(os.close, screen)
         self.addCleanup(os.close, terminal)
         subprocess.run([sys.executable, self.script, self.tree, self.home, "cli", "echo", "hello"], env=self.env,
                        stdout=subprocess.PIPE, stderr=terminal, timeout=120, check=True)
-        self.assertEqual(os.read(screen, 4096).decode().splitlines(), [notice.rstrip()])
+        self.assertEqual(os.read(screen, 4096).decode().splitlines(), [(notice % "echo hello").rstrip()])
         for options in (["-q"], ["--quiet"], ["--local"]):
             ran = self.run_here("cli", *options, "echo", "hello")
             self.assertEqual((ran.stdout, ran.stderr), ("hello\n", ""))
         missing = self.run_here("cli", "no-such-command-here", code=127)
-        self.assertEqual((missing.stdout, missing.stderr.splitlines()), ("", [
-            "", notice.rstrip(), "[heavy] cannot run no-such-command-here: No such file or directory (`heavy help` lists "
-            "heavy's own commands)"]))
+        self.assertEqual((missing.stdout, missing.stderr), ("", "[heavy] cannot run no-such-command-here: No such file "
+                                                                "or directory (`heavy help` lists heavy's own commands)\n"))
+        self.assertEqual(self.run_here("cli", "sh", "-c", "kill -TERM $$", code=-signal.SIGTERM).stderr, "")
+        stopped = subprocess.Popen([sys.executable, self.script, self.tree, self.home, "cli", "echo ready; sleep 60"],
+                                   env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(stopped.stdout.readline(), "ready\n")
+        stopped.terminate()
+        self.assertEqual((stopped.wait(timeout=30), stopped.stdout.read(), stopped.stderr.read()),
+                         (-signal.SIGTERM, "", ""))
+        stopped.stdout.close()
+        stopped.stderr.close()
         self.assertFalse(os.listdir(self.live))
         self.run_here("cli", "host", "add")
         ran = self.run_here("cli", "echo", "hello")

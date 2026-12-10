@@ -137,10 +137,8 @@ class ReadmeQuickStartTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(os.path.realpath(os.path.join(self.home, ".local/bin/heavy")),
                          os.path.realpath(os.path.join(self.tree, "router", "heavy.py")))
-        self.assertEqual(result.stderr.splitlines()[0], "")
-        notice = result.stderr.splitlines()[1:]
-        self.assertEqual(len(notice), 1)
-        self.assertTrue(notice[0].startswith("[heavy] no host added: "), notice)
+        self.assertEqual(result.stderr.splitlines(), [
+            "[heavy] `make test` ran here directly as your user, with no SSH (no host added: `heavy host add`)"])
         out = result.stdout.splitlines()
         self.assertEqual(out[0], "toy tests ok")
         self.assertRegex(out[-3], r"^gate green: 1 check passed in ")
@@ -149,9 +147,10 @@ class ReadmeQuickStartTest(unittest.TestCase):
             self.assertEqual(json.load(stream)["gate"]["checks"][0]["run"], ["make", "test"])
         self.assertFalse(os.path.exists(os.path.join(self.home, ".config", "compute")))
         shown = re.search(r"## Before you add a machine\n.*?```text\n(.*?)\n```", self.readme, re.S).group(1)
-        self.assertEqual(shown.splitlines()[:4], ["$ heavy make test", notice[0], "toy tests ok", "$ heavy gate"])
+        shown = [line for line in shown.splitlines() if not line.startswith("[heavy] ")]
+        self.assertEqual(shown[:3], ["$ heavy make test", "toy tests ok", "$ heavy gate"])
         ran = [line for line in out if line.startswith(("[1/1]", "toy ", "gate "))][1:]
-        self.assertEqual(shown.splitlines()[4:], [re.sub(r"in \d+\.\d s", "in 0.0 s", line) for line in ran])
+        self.assertEqual(shown[3:], [re.sub(r"in \d+\.\d s", "in 0.0 s", line) for line in ran])
 
     def test_add_machines_adds_two_hosts_and_places_a_job(self):
         result = self.sh(block(self.readme, "## Add machines (5 minutes)"))
