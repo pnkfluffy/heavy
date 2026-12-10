@@ -123,17 +123,24 @@ class Gate(Tree):
         self.assertRegex(lines[1], r"^E-GATE /gate/smoke: ")
         self.assertFalse(self.made("ran"))
 
-    def test_a_check_past_its_seconds_is_stopped_with_all_that_it_started_and_fails(self):
-        self.project(check("slow", "echo started; (trap '' TERM; sleep 3; touch survived) & wait", seconds=1),
+    def test_a_check_past_the_limit_is_stopped_with_all_that_it_started_and_fails(self):
+        self.project(check("slow", "echo started; (trap '' TERM; sleep 3; touch survived) & wait"),
                      check("after", "echo after"))
-        lines = self.gate(code=1)
+        lines = self.gate("--limit", "1", code=1)
         self.assertEqual(lines[2], "started")
-        self.assertRegex(lines[3], r"^\[1/2\] slow: FAILED: stopped at its limit of 1 s \(gate\.checks\.seconds ")
-        self.assertIn(".ci/factory.json", lines[3])
+        self.assertRegex(lines[3], r"^\[1/2\] slow: FAILED: stopped at the limit after 1 s \(`heavy gate --limit ")
         self.assertIn("after", lines)
         self.assertRegex(lines[-1], r"^gate red: 1 of 2 checks failed .*: slow$")
         time.sleep(3.5)
         self.assertFalse(self.made("survived"))
+
+    def test_a_check_that_passes_over_its_planned_seconds_is_not_stopped_and_says_so(self):
+        self.project(check("slow", "sleep 1.2; echo finished", seconds=1))
+        lines = self.gate(code=0)
+        self.assertIn("finished", lines)
+        self.assertRegex(lines[3], r"^\[1/1\] slow: passed in 1\.\d s, over its planned 1 s \(gate\.checks\.seconds ")
+        self.assertIn(".ci/factory.json", lines[3])
+        self.assertRegex(lines[4], r"^gate green: 1 check passed ")
 
     def test_a_command_that_is_not_installed_fails_its_check_with_exit_127(self):
         self.project({"id": "tool", "run": ["no-such-tool-of-the-gate-test"]})
@@ -151,7 +158,7 @@ class Gate(Tree):
 
     def test_help_is_a_short_usage_with_the_exit_codes(self):
         lines = self.gate("--help")
-        self.assertIn("usage: heavy gate [--tree DIR]", lines)
+        self.assertIn("usage: heavy gate [--tree DIR] [--limit SECONDS]", lines)
         self.assertRegex(lines[-2], r"^exit codes: 0 gate green, 1 gate red, 2 no check ran")
         self.assertLessEqual(len(lines), 20)
 

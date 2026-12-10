@@ -1,13 +1,15 @@
 """heavy gate: run the gate of a repository on this machine, now.
 
-usage: heavy gate [--tree DIR]
+usage: heavy gate [--tree DIR] [--limit SECONDS]
 
-  --tree DIR   the repository (default: the Git top level of the current folder, else the current folder)
+  --tree DIR        the repository (default: the Git top level of the current folder, else the current folder)
+  --limit SECONDS   stop a check that runs longer (default 3600, the shortest limit of the PR gate)
 
 Runs every check of gate.checks in DIR/.ci/factory.json, in file order, one after the other: the command of each
 check as written, at the top of DIR, in the work tree as it is (uncommitted changes included), as you. No SSH, no
 GitHub, no host, no queue and no sandbox. Every check runs, also after one failed, as in the PR gate. A check that
-runs past its `seconds` (60 when absent) is stopped and fails. Nothing is installed: toolchain.install does not run.
+runs past the limit is stopped and fails. A check that passes but takes longer than its planned `seconds` (60 when
+absent) says so. Nothing is installed: toolchain.install does not run.
 
 The PR gate does more, and this command does none of it: it tests the merge of a pull request with its base branch
 in a clean copy on an SSH host, runs only the checks whose `when` matches the diff, runs a failed check once more,
@@ -28,6 +30,7 @@ from typing import NamedTuple
 GH_TOOLS = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "gh-tools")
 CONFIG = ".ci/factory.json"
 TERM_GRACE_S = 5
+LIMIT_S = 3600
 
 
 class Step(NamedTuple):
@@ -45,11 +48,13 @@ class Result(NamedTuple):
 
     def line(self):
         if self.timed_out:
-            return ("FAILED: stopped at its limit of %d s (gate.checks.seconds of this check in %s sets it)"
-                    % (self.step.seconds, CONFIG))
+            return "FAILED: stopped at the limit after %.0f s (`heavy gate --limit SECONDS` sets it)" % self.seconds
         if self.code:
             return "FAILED (%s) in %.1f s" % ("exit %d" % self.code if self.code > 0 else "signal %d" % -self.code,
                                               self.seconds)
+        if self.seconds > self.step.seconds:
+            return ("passed in %.1f s, over its planned %d s (gate.checks.seconds of this check in %s)"
+                    % (self.seconds, self.step.seconds, CONFIG))
         return "passed in %.1f s" % self.seconds
 
 
@@ -83,7 +88,7 @@ def stop(child):
     return child.wait()
 
 
-def run(step, root):
+def run(step, root, limit):
     """The step's output goes straight to this command's stdout, stderr included, so a log keeps its order."""
     started = time.monotonic()
     try:
@@ -93,7 +98,7 @@ def run(step, root):
         say("cannot run %s: %s" % (step.argv[0], error.strerror))
         return Result(step, 127, 0.0, False)
     try:
-        code, timed_out = child.wait(step.seconds), False
+        code, timed_out = child.wait(limit), False
     except subprocess.TimeoutExpired:
         code, timed_out = stop(child), True
     finally:
@@ -122,8 +127,10 @@ def read(root):
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(prog="heavy gate", usage="heavy gate [--tree DIR]", add_help=False)
+    parser = argparse.ArgumentParser(prog="heavy gate", usage="heavy gate [--tree DIR] [--limit SECONDS]",
+                                     add_help=False)
     parser.add_argument("--tree")
+    parser.add_argument("--limit", type=int, default=LIMIT_S)
     parser.add_argument("-h", "--help", action="store_true")
     args = parser.parse_args(argv)
     if args.help:
@@ -158,7 +165,7 @@ def main(argv):
     for index, step in enumerate(steps, 1):
         label = "[%d/%d] %s:" % (index, len(steps), step.id)
         say("%s %s" % (label, shlex.join(step.argv)))
-        results.append(run(step, root))
+        results.append(run(step, root, args.limit))
         say("%s %s" % (label, results[-1].line()))
     failed = [result.step.id for result in results if result.code or result.timed_out]
     took = sum(result.seconds for result in results)
