@@ -177,7 +177,7 @@ check 'hooks.sh with an unknown tool exits 2' [ "$(code check-hooks-unknown)" = 
 check 'the README quick start commands exit 0' [ "$(code check-readme-try)" = 0 ]
 check 'the README commands for your own repository link heavy, run make test, gate and preview the PR gate' sh -c \
   '[ "$1" = 0 ] && [ "$(grep -cx "toy tests ok" "$2")" = 3 ] && [ "$(grep -c "^gate green: 1 check passed" "$2")" = 2 ] &&
-  grep -q "^would post: ci-cd/gate success on " "$2"' sh \
+  grep -q "^once it is on [a-z]*, this result would post: ci-cd/gate success on " "$2"' sh \
   "$(code check-readme-own-repo)" "$out/check-readme-own-repo.out"
 check 'dashboard/factory/server.py --port PORT is in --help and serves there' [ "$(code check-dashboard-port)" = 0 ]
 local_only_added() {

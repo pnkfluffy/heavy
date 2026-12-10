@@ -38,7 +38,7 @@ With no host added, `heavy <cmd>` runs here directly as your user, the same as t
 
 **That dashboard:** `python3 dashboard/factory/server.py --sample`, then open `http://127.0.0.1:43002/`.
 
-**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,106 Python tests on x86_64 Ubuntu and on arm64 macOS. The suite also passes on ARM64 Linux (aarch64, as on a Raspberry Pi 5): Heavy is Python standard library and POSIX `sh`, with nothing to compile. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
+**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,127 Python tests on x86_64 Ubuntu and on arm64 macOS. The suite also passes on ARM64 Linux (aarch64, as on a Raspberry Pi 5): Heavy is Python standard library and POSIX `sh`, with nothing to compile. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
 
 ## What Heavy does
 
@@ -96,6 +96,8 @@ gate green: 2 checks passed in 0.0 s
 would post: ci-cd/gate success on f111a460b3c3: "PR N: test pass, web pass. Skipped docs (not run for this diff)"
 next: the PR gate itself runs on a host added over SSH and needs a GitHub repository and `gh`: `heavy host add`, then `heavy project add` in this checkout
 ```
+
+The PR gate reads `.ci/factory.json` at the base branch. When the base has none yet, as after the 4 lines of [Your own repo](#your-own-repo-2-minutes), or has one that the PR gate refuses, the PR gate posts nothing for the pull request. The preview still runs the checks, from the file in `HEAD` or else in your work tree, and says so: `would post: nothing yet: ...`, then the status that this result would post once the file is on the base. A check whose `needs` names another operating system is named and left out. As in the PR gate, a check runs again after its first failure and after its first timeout.
 
 ### Wire your own repo
 

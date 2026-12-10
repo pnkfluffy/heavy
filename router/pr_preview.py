@@ -9,13 +9,17 @@ usage: heavy gate --pr-preview [--base REF] [--tree DIR] [--limit SECONDS]
 
 The pull request is the commit HEAD. As the PR gate does, this merges HEAD into the base in a clean copy (the files
 of the merge only: no uncommitted change, no ignored file such as node_modules), reads gate.checks of
-.ci/factory.json at the base (else in HEAD, for the pull request that adds it, else in your work tree), selects the
-checks whose `when` matches the diff of the merge with the PR gate's own code (every check when HEAD is the base), runs a check again after its first failure and after its first timeout (3 runs at
+.ci/factory.json, selects the checks whose `when` matches the diff of the merge with the PR gate's own code (every
+check when HEAD is the base), runs a check again after its first failure and after its first timeout (3 runs at
 most, as in the PR gate), and prints the ci-cd/gate status it would post. The checks run here, directly as your
 user, one after the other. Nothing is posted: no GitHub, no token, no SSH host, and no network call of its own. The
 clean copy is removed at the end, also after Ctrl-C, or one line names it if it cannot be.
 
-A check whose `needs` names another operating system does not run here: one line names it, and the PR gate runs it on a
+The PR gate reads the file at the base. With a version 1 file there, the pull request that brings version 2 gates
+itself by its own file, under the label "bootstrap". With no file at the base, or one that it refuses, the PR gate
+posts nothing for the pull request: the preview still runs the file in HEAD, else the one in your work tree, says
+that nothing would post, and prints the status that this result would post once the file is on the base. A check
+whose `needs` names another operating system does not run here: one line names it, and the PR gate runs it on a
 host of that system. The status names the base by its branch, also for --base COMMIT or a detached HEAD at a
 branch's tip; at a commit with no branch, the first line says which name stands in for it.
 
@@ -99,29 +103,46 @@ def load(tree, folder, branch):
 
 
 def gate_side(repo, root, copy, head, base, branch):
-    """(side, where its file is, label suffix, problem): the file at the base, as the PR gate reads it; else the one
-    in HEAD, as the PR gate reads the pull request that brings the first file; else the one in the work tree."""
-    folder, refused = os.path.basename(root), None
-    tried = ((base, ("at " + branch, ", as the PR gate reads it"), ""),
-             (head, ("in HEAD", ", as the PR gate reads the pull request that adds it"), BOOTSTRAP))
-    for at, where, suffix in tried[:1 if head == base else 2]:
+    """(side, where its file is, status label, problem, why the PR gate posts nothing or None). The PR gate reads the
+    file at the base; a base with a version 1 file reads the one in HEAD (the bootstrap); with no file or a refused
+    one at the base it posts nothing, and the preview runs the file in HEAD, else the one in your work tree."""
+    folder = os.path.basename(root)
+
+    def at(commit):
         try:
-            side, problem = load(GitTree(repo, at), folder, branch)
+            return load(GitTree(repo, commit), folder, branch)
         except (TreeError, ValueError) as error:
-            side, problem = None, gate_project.config.problem("E-TREE", "/", str(error))
+            return None, gate_project.config.problem("E-TREE", "/", str(error))
+
+    label = "PR N" if head != base else branch
+    side, problem = at(base)
+    if problem is None:
+        return side, ("at " + branch, ", as the PR gate reads it"), label, None, None
+    if head != base and problem["message"] == gate_project.VERSION_1:
+        found, _ = at(head)
+        if found is None:
+            return None, ("at " + branch, ""), label, problem, None
+        return found, ("in HEAD", ", as the PR gate reads the pull request that brings version 2"), \
+            label + BOOTSTRAP, None, None
+    refused = None if problem["code"] == "E-MISSING" else (("at " + branch, ""), problem)
+    silent = ("%s has none" % branch if refused is None
+              else "refuses the one there (%s %s: %s)" % (problem["code"], problem["at"], problem["message"]))
+    if head != base:
+        side, problem = at(head)
         if problem is None:
-            return side, where, suffix, None
+            return side, ("in HEAD", ""), label, None, silent
         if problem["code"] != "E-MISSING":
-            refused = refused or (where, problem)
+            refused = refused or (("in HEAD", ""), problem)
     if refused:
-        return None, refused[0], "", refused[1]
+        return None, refused[0], label, refused[1], None
     where = ("in your work tree", "; it is not committed, and the PR gate reads only commits")
     if not os.path.isfile(os.path.join(root, CONFIG)):
-        return None, where, "", gate_project.config.problem("E-MISSING", "/", "%s is not in %s" % (CONFIG, root))
+        problem = gate_project.config.problem("E-MISSING", "/", "%s is not in %s" % (CONFIG, root))
+        return None, where, label, problem, None
     os.makedirs(os.path.join(copy, ".ci"), exist_ok=True)
     shutil.copyfile(os.path.join(root, CONFIG), os.path.join(copy, CONFIG))
     side, problem = load(FolderTree(copy), folder, branch)
-    return side, where, BOOTSTRAP, problem
+    return side, where, label, problem, silent
 
 
 def reason(check, paths):
@@ -214,7 +235,7 @@ def preview(root, work, head, base, branch, limit):
         tree = merged.stdout.split()[0]
         say("merge: %s in a clean copy: no conflict" % short)
     unpack(repo, tree, copy)
-    side, where, suffix, problem = gate_side(repo, root, copy, head, base, branch)
+    side, where, label, problem, silent = gate_side(repo, root, copy, head, base, branch)
     if problem and problem["code"] == "E-MISSING":
         say("heavy gate --pr-preview: no check ran: no %s at %s, in HEAD or in %s" % (CONFIG, branch, root))
         say("next: `heavy project add -- <your test command>` writes a starter file")
@@ -222,10 +243,13 @@ def preview(root, work, head, base, branch, limit):
     if problem:
         say("heavy gate --pr-preview: no check ran: the PR gate refuses %s %s" % (CONFIG, where[0]))
         say("%s %s: %s" % (problem["code"], problem["at"], problem["message"]))
+        if head != base and problem["message"] == gate_project.VERSION_1:
+            say('would post: %s failure on %s: "%s", as HEAD brings no valid version 2 file'
+                % (CONTEXT, head[:12], problem["message"]))
         return 2
     checks = side.cfg["gate"]["checks"]
     say("gate: %s of %s %s%s" % (count(len(checks)), CONFIG, *where))
-    chosen, label = (None, branch) if head == base else (select(repo, side, base, tree), "PR N" + suffix)
+    chosen = None if head == base else select(repo, side, base, tree)
     steps, away = [], []
     for check in checks:
         suite = side.suites[check["id"]]
@@ -270,7 +294,12 @@ def preview(root, work, head, base, branch, limit):
                                                          ", ".join(failed)))
     else:
         say("gate green: %s passed in %.1f s" % (count(len(results)), sum(took)))
-    say('would post: %s %s on %s: "%s"' % (CONTEXT, state, head[:12], detail))
+    if silent is None:
+        say('would post: %s %s on %s: "%s"' % (CONTEXT, state, head[:12], detail))
+    else:
+        say("would post: nothing yet: the PR gate reads %s from %s, and %s" % (CONFIG, branch, silent))
+        say('once it is on %s, this result would post: %s %s on %s: "%s"' % (
+            branch, CONTEXT, state, head[:12] if head != base else "the new tip of " + branch, detail))
     if failed:
         return 1
     say("next: the PR gate itself runs on a host added over SSH and needs a GitHub repository and `gh`: "

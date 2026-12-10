@@ -141,7 +141,7 @@ class OneBranch(Preview):
                                    "(`git status` lists them)")
         self.assertRegex(lines[-3], r"^gate green: ")
 
-    def test_after_project_add_with_nothing_committed_the_work_tree_file_runs_and_says_so(self):
+    def test_after_project_add_with_nothing_committed_the_work_tree_file_runs_and_says_nothing_would_post(self):
         self.write("Makefile", "test:\n\t@echo toy tests ok\n")
         self.commit()
         subprocess.run(self.command("project", "add", "--", "make", "test"), cwd=self.repo, env=self.env, check=True,
@@ -151,7 +151,12 @@ class OneBranch(Preview):
         self.assertEqual(lines[3], "gate: 1 check of .ci/factory.json in your work tree; it is not committed, and the "
                                    "PR gate reads only commits")
         self.assertIn("toy tests ok", lines)
-        self.assertRegex(lines[-3], r"^gate green: 1 check passed")
+        self.assertRegex(lines[-4], r"^gate green: 1 check passed")
+        self.assertEqual(lines[-3:-1], ["would post: nothing yet: the PR gate reads .ci/factory.json from main, and "
+                                        "main has none",
+                                        'once it is on main, this result would post: ci-cd/gate success on the new '
+                                        'tip of main: "main: test pass"'])
+        self.assertNotIn("bootstrap", "\n".join(lines))
 
     def test_a_timeout_then_a_pass_posts_pass_as_the_pr_gate_does(self):
         mark = os.path.join(self.work, "timed-out")
@@ -307,6 +312,56 @@ class OneBranch(Preview):
         self.assertTrue(lines[0].startswith("PR gate preview: a pull request of HEAD into trunk, "), lines[0])
         self.assertTrue(lines[-2].endswith('"trunk: unit pass"'), lines[-2])
 
+
+class States(Preview):
+    """What the PR gate posts depends on the file at the base; the preview runs the checks in each state and says."""
+
+    def branch(self, at_base, in_head):
+        self.write("Makefile", "test:\n\t@echo toy tests ok\n")
+        if at_base is not None:
+            self.write(".ci/factory.json", json.dumps(at_base))
+        self.commit("base")
+        self.git("checkout", "-q", "-b", "feature")
+        if in_head is None:
+            self.project({"id": "test", "run": ["make", "test"]})
+        else:
+            self.write(".ci/factory.json", json.dumps(in_head))
+        return self.commit("feature")
+
+    def test_with_no_file_at_the_base_the_pr_gate_posts_nothing_and_the_preview_says_so(self):
+        head = self.branch(None, None)
+        lines = self.preview()
+        self.assertIn("gate: 1 check of .ci/factory.json in HEAD", lines)
+        self.assertIn("toy tests ok", lines)
+        self.assertEqual(lines[-3:-1], ["would post: nothing yet: the PR gate reads .ci/factory.json from main, and "
+                                        "main has none",
+                                        'once it is on main, this result would post: ci-cd/gate success on %s: '
+                                        '"PR N: test pass"' % head[:12]])
+        self.assertNotIn("bootstrap", "\n".join(lines))
+
+    def test_with_a_refused_file_at_the_base_the_pr_gate_posts_nothing_and_the_preview_says_why(self):
+        head = self.branch({"version": 2, "project": "toy", "type": "direct", "gate": {"checks": []}}, None)
+        lines = self.preview()
+        self.assertTrue(lines[-3].startswith("would post: nothing yet: the PR gate reads .ci/factory.json from "
+                                             "main, and refuses the one there (E-"), lines[-3])
+        self.assertEqual(lines[-2], 'once it is on main, this result would post: ci-cd/gate success on %s: '
+                                    '"PR N: test pass"' % head[:12])
+        self.assertNotIn("bootstrap", "\n".join(lines))
+
+    def test_with_version_1_at_the_base_the_version_2_file_in_head_gates_itself_as_a_bootstrap(self):
+        head = self.branch({"version": 1}, None)
+        lines = self.preview()
+        self.assertIn("gate: 1 check of .ci/factory.json in HEAD, as the PR gate reads the pull request that brings "
+                      "version 2", lines)
+        self.assertEqual(lines[-2], 'would post: ci-cd/gate success on %s: "PR N (bootstrap: base has version 1): '
+                                    'test pass"' % head[:12])
+
+    def test_with_version_1_at_the_base_and_no_valid_file_in_head_the_pr_gate_posts_a_failure(self):
+        head = self.branch({"version": 1}, {"version": 1, "changed": True})
+        lines = self.preview(code=2)
+        self.assertEqual(lines[-1], 'would post: ci-cd/gate failure on %s: "project config is version 1: rebase on '
+                                    'main", as HEAD brings no valid version 2 file' % head[:12])
+        self.assertNotIn("toy tests ok", lines)
 
 class TwoBranches(Preview):
     def setUp(self):

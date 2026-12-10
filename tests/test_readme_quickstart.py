@@ -159,8 +159,11 @@ class ReadmeQuickStartTest(unittest.TestCase):
         preview = out.index("PR gate preview: a pull request of HEAD into main, checked on this machine with no GitHub "
                             "and no SSH host; nothing is posted")
         self.assertRegex(out[preview - 3], r"^gate green: 1 check passed in ")
-        self.assertRegex(out[-3], r"^gate green: 1 check passed in ")
-        self.assertTrue(out[-2].startswith('would post: ci-cd/gate success on '), out)
+        self.assertRegex(out[-4], r"^gate green: 1 check passed in ")
+        self.assertEqual(out[-3], "would post: nothing yet: the PR gate reads .ci/factory.json from main, and main has "
+                                  "none")
+        self.assertTrue(out[-2].startswith('once it is on main, this result would post: ci-cd/gate success on the new '
+                                           'tip of main: "main: test pass"'), out)
         out = out[3:preview]
         app = os.path.join(self.home, "code", "myapp")
         with open(os.path.join(app, ".ci", "factory.json"), encoding="utf-8") as stream:
