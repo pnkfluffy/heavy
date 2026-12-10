@@ -10,7 +10,7 @@ Heavy runs your tests, builds and agent jobs on machines you own, two at home or
 
 ### Quick start
 
-**Needs only Git, Python 3.10 or later and a POSIX shell.** No SSH, cloud or account. Only the PR gate needs GitHub and `gh`.
+**Needs only Git, Python 3.10 or later and a POSIX shell.** No SSH, cloud or account. The PR gate uses GitHub and `gh`; jobs do not.
 
 ```sh
 git clone https://github.com/pnkfluffy/heavy.git && cd heavy
@@ -44,7 +44,7 @@ sh examples/demo/batch.sh
 
 ### 1. Offline demo (1 minute)
 
-Both demos run on this machine, from the checkout.
+Both demos run on this machine.
 
 The first validates the sample project, plans the gate, and runs its checks. The second plants a red merge, bisects it, and reverts it.
 
