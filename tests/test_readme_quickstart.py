@@ -1,10 +1,11 @@
-"""README steps 3 and 4 as a stranger runs them: their commands and those of "Gate a GitHub PR", in a copy of this tree
+"""README "Run your own command" and "Add machines and gate PRs" as a stranger runs them: their commands and those of
+"Gate a GitHub PR", in a copy of this tree
 with no config/site.json, config/routing.json or config/system.json and a passwd home with no ~/.config/compute.
 
 `heavy` on the PATH is a stand-in that runs router/heavy.py with the passwd home of the test, a stand-in ssh that
 answers the host checks of `heavy host add`, and jobs placed with probes on this machine. `heavy <cmd>` runs as
-`heavy where <cmd>`: the test places the job and starts nothing. gh, node and git push are stand-ins; the lines that
-run the gate service (`pr_gate.py run`) or set up Git credentials are left out.
+`heavy where <cmd>`: the test places the job and starts nothing. gh, node and git push are stand-ins; the line that
+sets up Git credentials is left out.
 """
 import json
 import os
@@ -18,7 +19,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 README = os.path.join(ROOT, "README.md")
 LOCAL_CONFIG = ("config/site.json", "config/routing.json", "config/system.json")
-SKIPPED = ("gh auth ", "git push", 'python3 "$heavy_src/gh-tools/pr_gate.py" run')
+SKIPPED = ("gh auth ", "git push")
 HEAVY = r'''#!/usr/bin/env python3
 import os, pwd, subprocess, sys
 from unittest import mock
@@ -121,16 +122,16 @@ class ReadmeQuickStartTest(unittest.TestCase):
         with open(os.path.join(self.home, ".config", "compute", "system.json"), encoding="utf-8") as stream:
             return json.load(stream)
 
-    def test_step_3_adds_this_machine_and_places_a_job(self):
-        result = self.sh(block(self.readme, "### 3. Add this machine"))
+    def test_run_your_own_command_adds_this_machine_and_places_a_job(self):
+        result = self.sh(block(self.readme, "### Run your own command"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.system(), {"version": 1, "hosts": {"local": {"ssh": "localhost", "os": "linux"}}})
         self.assertRegex(result.stdout.splitlines()[-1], r"^local \(")
         self.assertTrue(os.path.islink(os.path.join(self.home, ".local/bin/heavy")))
 
-    def test_steps_3_and_4_add_two_hosts_and_place_a_job(self):
-        result = self.sh(block(self.readme, "### 3. Add this machine")
-                         + block(self.readme, "### 4. Add another machine"))
+    def test_both_steps_add_two_hosts_and_place_a_job(self):
+        result = self.sh(block(self.readme, "### Run your own command")
+                         + block(self.readme, "### Add machines and gate PRs"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.system(), {"version": 1, "hosts": {
             "local": {"ssh": "localhost", "os": "linux"}, "mini": {"ssh": "me@mini.local", "os": "darwin"}}})
@@ -138,7 +139,8 @@ class ReadmeQuickStartTest(unittest.TestCase):
         self.assertTrue(os.path.islink(os.path.join(self.home, ".local/bin/heavy")))
 
     def test_the_gate_section_enrolls_the_repository_with_a_valid_starter(self):
-        result = self.sh(block(self.readme, "### 3. Add this machine") + block(self.readme, "### 4. Add another machine")
+        result = self.sh(block(self.readme, "### Run your own command")
+                         + block(self.readme, "### Add machines and gate PRs")
                          + block(self.readme, "#### Gate a GitHub PR"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         system = self.system()
