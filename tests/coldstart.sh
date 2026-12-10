@@ -67,7 +67,7 @@ sed -n '/^\*\*Try in 30 seconds/,/^```$/p' "$root/README.md" | grep -v -e '^\*\*
   > "$box/src/heavy/try.sh"
 run check-readme-try 'test "$(grep -c . try.sh)" = 3 && sh -eu try.sh'
 run check-dashboard-port 'python3 dashboard/factory/server.py --help | grep -e "--port PORT" || exit 1
-  python3 dashboard/factory/server.py --port 43009 > "$HOME/port.log" 2>&1 & pid=$!; sleep 4;
+  python3 -c "import faulthandler,runpy,sys; faulthandler.dump_traceback_later(12, repeat=False); sys.argv=[\"s\",\"--port\",\"43009\"]; runpy.run_path(\"dashboard/factory/server.py\", run_name=\"__main__\")" > "$HOME/port.log" 2>&1 & pid=$!; sleep 4;
   python3 -c "import urllib.request as u; print(u.urlopen(\"http://127.0.0.1:43009/\", timeout=30).status)"; rc=$?;
   kill $pid; cat "$HOME/port.log"; exit $rc'
 column -t -s "$tab" "$out/scoreboard.tsv"
