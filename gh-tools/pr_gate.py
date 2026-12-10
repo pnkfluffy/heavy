@@ -27,8 +27,8 @@ import gate_order
 import gate_project
 import gate_tests
 import gate_trust
-from gate_state import (Busy, PRBase, STATUS_LIMIT, Store, VERDICTS, View, commit_state, forget, github_state,
-                        legacy_base_ref, shown_row, status_detail, suite_trees, trees_of, worst_verdict)
+from gate_state import (Busy, PRBase, STATUS_LIMIT, Store, VERDICTS, View, attempts, commit_state, forget,
+                        github_state, legacy_base_ref, shown_row, status_detail, suite_trees, trees_of, worst_verdict)
 import itertools
 import json
 import math
@@ -63,7 +63,6 @@ HEAVY_QUEUE_STATE = HOME / '.local/share/compute-router/queue-state'
 SUITE_DEADLINE_FLOOR_S = 3600    # replay: the slowest passing Heavy run in 30 h took 3394 s
 SUITE_QUEUE_LIMIT_S = 7200      # allow capacity to recover before retrying with no host
 SUITE_TERM_GRACE_S = 30
-MAX_ATTEMPTS = 3
 ERROR_REUSE_S = 900       # a suite error is reused this long; later gates of the same tree try again
 INFRA_EXITS = {75, 98}     # Heavy: 75 refusal or no host, 98 infrastructure failure
 TARGET_WORKERS = 64      # a gate thread only waits for its suites and posts; every open PR gets one at once
@@ -71,7 +70,6 @@ SUITE_WORKERS = 32
 # Every suite of every repository: the gate lane (never placed on this host), one more run after a failure (a timing
 # test can fail on a loaded host; a real failure fails twice) and after an infrastructure error.
 PLACEMENT = ('--lane', 'gate', '--no-install', '--retry-infra', '1', '--kind', 'test')
-FAIL_RETRIES = 1
 DRAIN_POLL_S = 1
 REPAIR_S = 300      # GitHub's ci-cd/gate of a live commit is read again after this delay
 
@@ -590,28 +588,18 @@ class Gate:
         if known and (known.get('verdict') in ('pass', 'fail')
                       or time.time() - known.get('epoch', 0) < ERROR_REUSE_S):
             return known
-        attempts, result, failed, timeouts = 0, None, [], 0
-        while attempts < MAX_ATTEMPTS:
-            attempts += 1
-            result = self.heavy(suite, inputs, attempts, pr_number, stop=stop)
-            if result['verdict'] == 'stopped':
-                return result
-            result['attempts'] = attempts
+
+        def note(attempt, result):
             if result['verdict'] == 'timeout':
-                timeouts += 1
-                if timeouts > 1:
-                    break
-                log(f'{key[:20]} attempt {attempts}: {result["reason"]}; running it once more')
-                continue
-            if result['verdict'] == 'fail' and len(failed) < FAIL_RETRIES:
-                failed.append(result['log'])
-                log(f'{key[:20]} attempt {attempts} failed; running it once more')
-                continue
-            if result['verdict'] not in ('no_host', 'error'):
-                break
-            log(f'{key[:20]} attempt {attempts}: {result["reason"]}')
-        if failed:
-            result['failed_first'] = failed
+                log(f'{key[:20]} attempt {attempt}: {result["reason"]}; running it once more')
+            elif result['verdict'] == 'fail':
+                log(f'{key[:20]} attempt {attempt} failed; running it once more')
+            else:
+                log(f'{key[:20]} attempt {attempt}: {result["reason"]}')
+
+        result = attempts(lambda attempt: self.heavy(suite, inputs, attempt, pr_number, stop=stop), note)
+        if result['verdict'] == 'stopped':
+            return result
         result['epoch'] = time.time()
         self.store.set_suite(key, result)
         return result

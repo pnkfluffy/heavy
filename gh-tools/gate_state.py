@@ -10,6 +10,8 @@ from typing import NamedTuple, Optional
 
 
 STATUS_LIMIT = 140
+MAX_ATTEMPTS = 3
+FAIL_RETRIES = 1
 VERDICTS = ('fail', 'timeout', 'error', 'no_host', 'pass')      # suite verdicts, the worst first
 SHOWN = ('failure', 'error', 'pending', 'success')     # commit states, the worst first
 
@@ -20,6 +22,32 @@ def worst_verdict(rows):
     if not verdicts or any(verdict not in VERDICTS for verdict in verdicts):
         return 'error'
     return min(verdicts, key=VERDICTS.index)
+
+
+def attempts(attempt, note):
+    """The runs of one suite, as the PR gate makes them: attempt(n) runs attempt n and returns its result row; a
+    first failure and a first timeout run once more (up to MAX_ATTEMPTS), and so do no_host and error. note(n, row)
+    hears each attempt that is followed by another. The last row gets `attempts`, and `failed_first` after a
+    failure; a `stopped` row returns at once."""
+    count, result, failed, timeouts = 0, None, [], 0
+    while count < MAX_ATTEMPTS:
+        count += 1
+        result = attempt(count)
+        if result['verdict'] == 'stopped':
+            return result
+        result['attempts'] = count
+        if result['verdict'] == 'timeout':
+            timeouts += 1
+            if timeouts > 1:
+                break
+        elif result['verdict'] == 'fail' and len(failed) < FAIL_RETRIES:
+            failed.append(result['log'])
+        elif result['verdict'] not in ('no_host', 'error'):
+            break
+        note(count, result)
+    if failed:
+        result['failed_first'] = failed
+    return result
 
 
 def commit_state(worst):
