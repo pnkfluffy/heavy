@@ -29,8 +29,8 @@ Run line 1 in the Heavy checkout, where the demos ran. It installs `heavy` as a 
 
 ```sh
 mkdir -p ~/.local/bin && ln -sf "$PWD/router/heavy.py" ~/.local/bin/heavy && export PATH="$HOME/.local/bin:$PATH"
-cd ~/code/myapp && heavy make test             # your test command runs here, now
-heavy project add -- make test && heavy gate   # writes .ci/factory.json, runs that gate
+cd ~/code/myapp && heavy make test                                # runs here, now
+cd ~/code/myapp && heavy project add -- make test && heavy gate   # writes .ci/factory.json, runs it
 ```
 
 With no host added, `heavy <cmd>` runs here directly as your user, the same as typing the command yourself ([details](#before-you-add-a-machine)).
@@ -108,11 +108,10 @@ laptop$ heavy make test
 ```
 
 ```sh
-heavy host add                       # this machine, as the host "local"
-heavy host add mini me@mini.local    # the second machine
-cd ~/code/myapp
-heavy where make test                # names the host Heavy picks, runs nothing
-heavy make test                      # runs there, the output streams back
+heavy host add                              # this machine, host "local"
+heavy host add mini me@mini.local           # the second machine
+cd ~/code/myapp && heavy where make test    # names the pick, runs nothing
+cd ~/code/myapp && heavy make test          # runs there, streams the output back
 ```
 
 Any address that SSH reaches works: a `.local` name on the LAN, an IP address, or a VPN or tailnet name. The other machine needs an SSH server, Git, rsync 3.1 or later and `/usr/bin/python3`, and SSH to it must work with no prompt. Turn on its SSH server with System Settings > General > Sharing > Remote Login on macOS, or `sudo apt install openssh-server` on Ubuntu, and add your public key to its `~/.ssh/authorized_keys`. `~/.ssh/config` must exist here; an empty file is fine.
