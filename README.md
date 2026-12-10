@@ -13,11 +13,12 @@ Heavy runs your tests, builds and agent jobs on machines you own, two at home or
 **Needs only Git, Python 3.10 or later and a POSIX shell.** No SSH, cloud or account.
 
 ```sh
-git clone https://github.com/pnkfluffy/heavy.git && cd heavy && sh examples/demo/run.sh
+git clone https://github.com/pnkfluffy/heavy.git && cd heavy &&
+sh examples/demo/run.sh
 sh examples/demo/batch.sh
 ```
 
-**1 min:** `sh examples/demo/run.sh` prints `gate passed`. **2 min:** [run and gate your own repo](#your-own-repo-2-minutes), no setup. **5 min:** [add a second machine](#add-machines-5-minutes).
+**1 min:** `run.sh` prints `gate passed`, `batch.sh` prints `batch passed`. **2 min:** [gate your own repo](#your-own-repo-2-minutes), no setup. **5 min:** [add a machine](#add-machines-5-minutes).
 
 <img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" height="360" alt="The Heavy dashboard: a broken merge is caught, bisected and reverted">
 

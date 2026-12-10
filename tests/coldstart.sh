@@ -63,11 +63,10 @@ run check-batch-paths 'sh examples/demo/batch.sh > "$HOME/batch.out" 2>&1 &&
   sh examples/demo/batch.sh --proof "$HOME/proof" >> "$HOME/batch.out" 2>&1 && cat "$HOME/batch.out" &&
   grep -oE "(^| )/[^ ]+" "$HOME/batch.out" | sed "s/^ //" > "$HOME/paths" && test -s "$HOME/paths" &&
   while read -r p; do test -e "$p" || { echo "missing after exit: $p"; exit 1; }; done < "$HOME/paths"'
-awk '/^```sh$/ { inside = 1; next } /^```/ { if (inside && found) exit; inside = 0; next }
-  inside { sub(/^git clone [^ ]+ && cd heavy && /, ""); sub(/^ +/, "") }
-  inside && !/^git clone / && !/^cd heavy$/ { print; if ($0 == "sh examples/demo/run.sh") found = 1 }' \
-  "$root/README.md" > "$box/src/heavy/try.sh"
-run check-readme-try 'cat try.sh && grep -qx "sh examples/demo/run.sh" try.sh && sh -eu try.sh'
+awk '/^```sh$/ { inside = 1; next } inside && /^```/ { exit } inside' "$root/README.md" > "$box/src/heavy/quick.sh"
+run check-readme-try 'cat quick.sh && case "$(sed -n 1p quick.sh)" in "git clone "*" && cd heavy &&") ;; *) exit 1 ;; esac &&
+  [ "$(sed -n 2p quick.sh)" = "sh examples/demo/run.sh" ] && ! grep -q "^[[:space:]]" quick.sh &&
+  sed 1d quick.sh > try.sh && ! grep -q ".\{33\}" try.sh && sh -eu try.sh'
 awk '/^### Your own repo / { found = 1 } found && /^```sh$/ { inside = 1; next } inside && /^```/ { exit } inside' \
   "$root/README.md" > "$box/src/heavy/own.sh"
 run check-readme-own-repo 'mkdir -p "$HOME/code/myapp" && git init -q "$HOME/code/myapp" &&
@@ -173,7 +172,7 @@ check 'hooks.sh with no tool prints what it is and how to call it, and exits 0' 
   '[ "$1" = 0 ] && grep -q "post-merge batch" "$2" && grep -q "^usage: " "$2"' sh \
   "$(code 18-hooks-usage)" "$out/18-hooks-usage.out"
 check 'hooks.sh with an unknown tool exits 2' [ "$(code check-hooks-unknown)" = 0 ]
-check 'the README quick start commands exit 0' [ "$(code check-readme-try)" = 0 ]
+check 'the README quick start clones on a line that ends in &&, then runs flush-left lines of 32 characters or fewer that exit 0' [ "$(code check-readme-try)" = 0 ]
 check 'the README commands for your own repository link heavy, run make test here and print gate green' sh -c \
   '[ "$1" = 0 ] && [ "$(grep -cx "toy tests ok" "$2")" = 2 ] && grep -q "^gate green: 1 check passed" "$2"' sh \
   "$(code check-readme-own-repo)" "$out/check-readme-own-repo.out"

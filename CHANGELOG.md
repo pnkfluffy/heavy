@@ -26,7 +26,8 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 
 ### Changed
 
-- The README Quick start is one line that clones Heavy and runs the first demo, then one line for the batch demo.
+- The README Quick start clones Heavy on a line that ends in `&&`, then runs each demo on its own short line, so
+  the demo commands fit a 390 px phone screen. The clone line scrolls there.
 - The README says that a run with no host, or on a local-only host, runs here directly as your user, the same as
   typing the command yourself. It states the CI platforms (x86_64 Ubuntu, arm64 macOS) and that the suite also
   passes on ARM64 Linux (GitHub's `ubuntu-24.04-arm` runner; not in the per-PR matrix).
