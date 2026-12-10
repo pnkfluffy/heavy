@@ -1,15 +1,10 @@
 # Changelog
 
-Heavy is v0 and has no tagged release yet. `main` is the only channel. Config and interfaces can still change.
-This file lists what changed on `main`, newest first. Numbers link to pull requests.
+Heavy is v0. `v0.1.0` (2026-12-08) is the only tag, and `main` is ahead of it. The README Quick start clones
+`main`. Config and interfaces can still change. This file lists what changed, newest first. Numbers link to pull
+requests.
 
 ## Unreleased
-
-### Changed
-
-- The logo files were renamed to `assets/logo/heavy-*`, so the file names match the project name.
-
-## 2026-12-10
 
 ### Added
 
@@ -21,6 +16,10 @@ This file lists what changed on `main`, newest first. Numbers link to pull reque
 
 ### Changed
 
+- With no machine added, `heavy <cmd>` names `heavy --local <cmd>` as the first next step (it still exits 1). The
+  README states the GitHub scope, the test count, how jobs run in parallel, the install step, and how Heavy runs
+  your commands.
+- The logo files were renamed to `assets/logo/heavy-*`, so the file names match the project name.
 - `python3 ciq/ciq.py status` on a machine where no queue has ever run exits 0 and says how to start one (was 1).
   A queue folder with no live socket still exits 1. ([#9](https://github.com/pnkfluffy/heavy/pull/9))
 - `sh examples/demo/hooks.sh` with no argument prints its usage and exits 0 (was 2).
@@ -33,7 +32,7 @@ This file lists what changed on `main`, newest first. Numbers link to pull reque
 - The first five minutes work on an empty machine: `heavy --version`, `ciq.py --help`, both demos and the
   dashboard run with no config. ([#3](https://github.com/pnkfluffy/heavy/pull/3))
 
-## 2026-12-08
+## v0.1.0 (2026-12-08)
 
 ### Added
 

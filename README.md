@@ -6,7 +6,7 @@
 
 ## CI for machines you already own.
 
-Heavy runs your tests, builds and agent jobs on your homelab or small fleet, over plain SSH. No cloud runners needed.
+Heavy runs your tests, builds and agent jobs on your machines or your team's rack, over plain SSH. No cloud runners needed.
 
 ### Quick start
 
@@ -24,21 +24,21 @@ Look for `gate passed`, then `batch passed`.
 
 *A broken merge caught in the post-merge batch, bisected automatically, and reverted while new PRs keep landing.*
 
-**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can still change. Apache-2.0, so change any part of it to fit your fleet.
+**GitHub is optional.** `heavy <cmd>` and the demos work with any Git host. The PR gate uses GitHub and `gh`.
 
-**Platforms.** Linux and macOS, tested in CI on every PR. Windows through WSL2 and Linux on ARM64 are not in CI; Heavy is Python standard library plus POSIX `sh`, with nothing to compile.
+**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Each PR runs 2,066 Python tests on Linux and on macOS. [CHANGELOG.md](CHANGELOG.md) lists changes since tag `v0.1.0`. Apache-2.0.
 
-**Cost.** GitHub lists its hosted runners at $0.006 per minute for Linux 2-core and $0.062 for macOS ([pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing), December 2026). Heavy adds no per-minute charge: a job on your own machine costs its power.
+**Other platforms.** Windows through WSL2 and Linux on ARM64 are not in CI; Heavy is Python standard library plus POSIX `sh`, with nothing to compile.
 
 ## What Heavy does
 
 - **Runs each job on your least busy machine.** `heavy npm test` picks a host from live CPU, memory and disk, syncs the work tree over SSH and rsync, and streams the output back.
-- **Gates PRs fast, runs full suites after merge.** A short gate lands the PR; the post-merge batch runs the long suites.
-- **Finds and reverts a bad merge.** When the batch is red, Heavy bisects it and reverts the culprit.
-- **Fits any repository.** Coding agents that open dozens of PRs a day are one use. The PR gate uses GitHub and `gh`; `heavy <cmd>` and the demos do not.
-- **Keeps you in control.** Jobs use your own SSH keys, and `heavy host add` never accepts a host key for you. See [SECURITY.md](SECURITY.md).
+- **Runs jobs in parallel across hosts.** A host takes jobs until its memory or disk limit. Heavy does not cache build outputs between jobs.
+- **Gates PRs fast, reverts a bad merge.** A short gate checks all open PRs at once. The post-merge batch runs the long suites, bisects a red one and reverts the culprit.
+- **Adds no per-minute charge.** GitHub lists hosted runners at $0.006 (Linux 2-core) and $0.062 (macOS) a minute ([pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing), December 2026).
+- **Keeps you in control.** Jobs use your own SSH keys, and Heavy never accepts a host key for you. See [what runs where](#how-heavy-runs-your-commands) and [SECURITY.md](SECURITY.md).
 
-**Next steps.** [Live dashboard replay](#2-live-dashboard-replay-2-minutes) (2 minutes). [Add your own machine](#3-add-your-own-machine-5-minutes) (5 minutes) with `heavy host add`.
+**Install.** Clone, symlink `router/heavy.py` into your `PATH`, then [add your own machine](#3-add-your-own-machine-5-minutes).
 
 ## Quick start in detail
 
@@ -66,7 +66,7 @@ python3 pipeline/cli.py validate --tree ~/code/myapp
 python3 pipeline/cli.py plan gate --tree ~/code/myapp
 ```
 
-`heavy project add -- CMD` (below) writes this file for you. For a post-merge batch with bisect and revert, set `"type": "batch"` and add `batch.suites`. [examples/demo/.ci/factory.json](examples/demo/.ci/factory.json) is a full example, and the [config schema](pipeline/engine/schema/factory.v2.schema.json) describes every key. Run `python3 pipeline/cli.py batch --help` to run a batch on your own repository.
+`heavy project add -- CMD` (below) writes this file for you. With no machine added yet, it leaves out `"project"`, and `validate` and `plan` reject that file. Run the command it prints next instead, `heavy --local CMD`. Before you link `heavy` (step 3.3), `python3 router/heavy.py --local CMD` does the same. For a post-merge batch with bisect and revert, set `"type": "batch"` and add `batch.suites`. [examples/demo/.ci/factory.json](examples/demo/.ci/factory.json) is a full example, and the [config schema](pipeline/engine/schema/factory.v2.schema.json) describes every key. Run `python3 pipeline/cli.py batch --help` to run a batch on your own repository.
 
 ### 2. Live dashboard replay (2 minutes)
 
@@ -78,7 +78,7 @@ Open `http://127.0.0.1:43003/`. You see a sample fleet with jobs at each station
 
 ### 3. Add your own machine (5 minutes)
 
-This step runs `heavy <cmd>` on this machine, a home LAN, or both, and gates GitHub PRs.
+This step runs `heavy <cmd>` on this machine, a home LAN, or both, and gates GitHub PRs. Every host needs an SSH server, this machine too. With none, `heavy --local <cmd>` still runs a command here.
 
 Plain LAN SSH works directly with `user@<host>.local` or `user@<LAN IP>`. Tailscale or WireGuard is optional; you only need a VPN when your machines sit on different networks (for example, a laptop you take outside).
 
@@ -189,6 +189,26 @@ Install Node.js 22 or later to include the watcher tests. The script skips them 
 - **Node.js projects:** Heavy manages Node.js for projects with `.node-version`, `.nvmrc`, `package.json` `engines.node`, or a project config that sets `node`. On a cache miss, the runner downloads Node from `nodejs.org` with `curl`. Set `install.node_cache_only: true` in routing config to require a preloaded runtime instead.
 - **Shell-only projects:** Only need SSH and the job's own commands. The queue, dashboards, provider adapters, and notifier adapters are optional. [tests/test_core_boundary.py](tests/test_core_boundary.py) checks this dependency boundary.
 
+## How Heavy runs your commands
+
+- **Where.** `heavy <cmd>` copies your work tree to one host and runs the command there. A host is a machine in `hosts` of `~/.config/compute/system.json`. This machine can be a host too, at `localhost`.
+- **As whom.** The job runs as the SSH login user of that host. It can do anything that user can.
+- **No sandbox.** Heavy puts no container or namespace around a job. Use a separate, unprivileged user for jobs on each host. A job that can reach the Docker socket has root on that host.
+- **Transport and keys.** Heavy calls the system `ssh` client in batch mode, with your own keys and `~/.ssh/config`, and copies files with rsync over SSH. It never accepts a host key for you.
+- **What is not copied.** By default Heavy never syncs `.env` files, `*.pem`, `id_rsa*` and the other names in `sync.never_sync_globs` of [config/defaults.json](config/defaults.json). Its proof records keep the names of `-e` variables and a digest, never the values.
+- **The PR gate.** It runs a PR head only when base and head are in the enrolled GitHub repository (no forks), and the author and the account that pushed the head are both in `pushers`.
+- **Callers are trusted.** Give `heavy` only to people and agents who may run code on every job host. [SECURITY.md](SECURITY.md) has the full model.
+
+## Terms
+
+- **CI:** running a project's checks automatically on each change.
+- **Gate:** the short checks that run on a PR before it merges. The result is the `ci-cd/gate` status on the PR.
+- **Batch:** the long suites, run after merge on the branch tip for everything that landed since the last green commit.
+- **Bisect:** the search through those landings for the one that turned a suite red.
+- **Revert:** a commit that undoes the culprit. It lands only if every batch suite passes on it.
+- **Host:** a machine that Heavy runs jobs on over SSH.
+- **Caller:** the machine and process that runs `heavy <cmd>` and sends the job.
+
 ## Architecture
 
 ```mermaid
@@ -244,7 +264,7 @@ A routing or site file reads the `system.json` in its own directory.
 
 ## Security
 
-`heavy` runs the commands its caller gives it on your hosts. Read [SECURITY.md](SECURITY.md) before giving anyone access.
+`heavy` runs the commands its caller gives it on your hosts. [How Heavy runs your commands](#how-heavy-runs-your-commands) is the short version, and [Terms](#terms) explains the words. Read [SECURITY.md](SECURITY.md) before giving anyone access.
 
 ## Contributing
 
