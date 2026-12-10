@@ -12810,7 +12810,7 @@ def cli():
         print(json.dumps(runner_spec(sys.argv[2])))
         sys.exit(0)
     if state != no_hosts.FLEET:
-        code = no_hosts.main(sys.argv[1:], state)
+        code = no_hosts.main(sys.argv[1:], state, ensure_cache)
         if code is not None:
             return code
     watchdog_fd = where_watchdog() if sys.argv[1:2] == ["where"] else None

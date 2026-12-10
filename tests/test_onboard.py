@@ -265,7 +265,7 @@ class LocalOnlyHost(Onboard):
         def started(args, state):
             with mock.patch.object(onboard.no_hosts.os, "execvpe") as run, contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(io.StringIO()):
-                onboard.no_hosts.main(args, state)
+                onboard.no_hosts.main(args, state, lambda: os.path.dirname(self.system))
             return [call.args[1] for call in run.call_args_list]
         for state in (local_only, nothing):
             for word in sorted(own | {"help", "__grant-hold"}):

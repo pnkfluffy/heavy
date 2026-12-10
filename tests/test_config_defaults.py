@@ -77,6 +77,7 @@ class MinimalFleet(unittest.TestCase):
         with open(self.script, "w", encoding="utf-8") as stream:
             stream.write(RUN)
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("COMPUTE_")}
+        self.env["HEAVY_STATE_DIR"] = os.path.join(self.home, ".cache", "heavy")
 
     def write(self, data, folder=None, name="system.json"):
         with open(os.path.join(folder or os.path.join(self.tree, "config"), name), "w", encoding="utf-8") as stream:
@@ -167,28 +168,44 @@ class MinimalFleet(unittest.TestCase):
         self.assertFalse(got["queue_optional"])
         self.assertEqual(got["host"], "box")
 
-    def test_without_any_config_a_command_runs_here_after_one_notice_line_on_stderr(self):
-        notice = ("[heavy] no host added: `heavy <cmd>` runs here directly as your user, with no SSH; "
-                  "`heavy host add` sets up hosts and ends this notice\n")
-        ran = self.run_here("cli", "-e", "GREETING=hello", "sh", "-c", 'echo "$GREETING"; exit 3', code=3)
-        self.assertEqual((ran.stdout, ran.stderr), ("hello\n", "\n" + notice))
+    def test_without_any_config_a_command_runs_here_and_only_the_first_run_prints_a_notice_on_stderr(self):
+        notice = ("[heavy] no host added: `heavy <cmd>` runs here directly as your user, with no SSH. "
+                  "`heavy host add` adds machines. This notice shows once.\n")
+        for options in (["-q"], ["--quiet"], ["--local"]):
+            ran = self.run_here("cli", *options, "echo", "hello")
+            self.assertEqual((ran.stdout, ran.stderr), ("hello\n", ""))
+        for stderr in ("\n" + notice, ""):
+            ran = self.run_here("cli", "-e", "GREETING=hello", "sh", "-c", 'echo "$GREETING"; exit 3', code=3)
+            self.assertEqual((ran.stdout, ran.stderr), ("hello\n", stderr))
+        missing = self.run_here("cli", "no-such-command-here", code=127)
+        self.assertEqual((missing.stdout, missing.stderr), ("", "[heavy] cannot run no-such-command-here: No such file "
+                                                            "or directory (`heavy help` lists heavy's own commands)\n"))
+        self.assertFalse(os.listdir(self.live))
+        self.env["HEAVY_STATE_DIR"] = os.path.join(self.home, "terminal-state")
         screen, terminal = pty.openpty()
         self.addCleanup(os.close, screen)
         self.addCleanup(os.close, terminal)
         subprocess.run([sys.executable, self.script, self.tree, self.home, "cli", "echo", "hello"], env=self.env,
                        stdout=subprocess.PIPE, stderr=terminal, timeout=120, check=True)
         self.assertEqual(os.read(screen, 4096).decode().splitlines(), [notice.rstrip()])
-        for options in (["-q"], ["--quiet"], ["--local"]):
-            ran = self.run_here("cli", *options, "echo", "hello")
-            self.assertEqual((ran.stdout, ran.stderr), ("hello\n", ""))
-        missing = self.run_here("cli", "no-such-command-here", code=127)
-        self.assertEqual((missing.stdout, missing.stderr.splitlines()), ("", [
-            "", notice.rstrip(), "[heavy] cannot run no-such-command-here: No such file or directory (`heavy help` lists "
-            "heavy's own commands)"]))
-        self.assertFalse(os.listdir(self.live))
         self.run_here("cli", "host", "add")
         ran = self.run_here("cli", "echo", "hello")
         self.assertEqual((ran.stdout, ran.stderr), ("hello\n", ""))
+
+    def test_without_any_config_the_notice_shows_on_every_run_when_the_state_folder_cannot_record_it(self):
+        self.env["HEAVY_STATE_DIR"] = os.path.join(self.script, "state")
+        for _ in range(2):
+            ran = self.run_here("cli", "sh", "-c", "echo hello; exit 3", code=3)
+            self.assertEqual(ran.stdout, "hello\n")
+            self.assertIn("This notice shows once.", ran.stderr)
+
+    def test_without_any_config_two_first_runs_at_once_print_the_notice_once(self):
+        runs = [subprocess.Popen([sys.executable, self.script, self.tree, self.home, "cli", "echo", "hello"],
+                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for _ in range(2)]
+        outputs = [run.communicate(timeout=120) for run in runs]
+        self.assertEqual([(run.returncode, out) for run, (out, _) in zip(runs, outputs)], [(0, "hello\n")] * 2)
+        self.assertEqual(sum(err.count("This notice shows once.") for _, err in outputs), 1)
 
     def test_without_any_config_a_word_that_needs_a_fleet_says_why_it_stopped_and_what_to_run_next(self):
         result = self.run_here("cli", "log", code=1)
