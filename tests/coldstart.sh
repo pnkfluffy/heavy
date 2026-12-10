@@ -8,7 +8,7 @@ cmds="$root/tests/coldstart-cmds.tsv"
 out=${1:-${TMPDIR:-/tmp}/heavy-coldstart}
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
-min_ok=9
+min_ok=13
 
 if command -v bwrap >/dev/null 2>&1; then
   mode=bwrap
@@ -63,6 +63,13 @@ run check-batch-paths 'sh examples/demo/batch.sh > "$HOME/batch.out" 2>&1 &&
   sh examples/demo/batch.sh --proof "$HOME/proof" >> "$HOME/batch.out" 2>&1 && cat "$HOME/batch.out" &&
   grep -oE "(^| )/[^ ]+" "$HOME/batch.out" | sed "s/^ //" > "$HOME/paths" && test -s "$HOME/paths" &&
   while read -r p; do test -e "$p" || { echo "missing after exit: $p"; exit 1; }; done < "$HOME/paths"'
+sed -n '/^\*\*Try in 30 seconds/,/^```$/p' "$root/README.md" | grep -v -e '^\*\*' -e '^```' -e '^git clone ' \
+  > "$box/src/heavy/try.sh"
+run check-readme-try 'test "$(grep -c . try.sh)" = 3 && sh -eu try.sh'
+run check-dashboard-port 'python3 dashboard/factory/server.py --help | grep -e "--port PORT" &&
+  python3 dashboard/factory/server.py --port 43009 & pid=$!; sleep 3;
+  python3 -c "import urllib.request as u; print(u.urlopen(\"http://127.0.0.1:43009/\", timeout=5).status)"; rc=$?;
+  kill $pid; exit $rc'
 column -t -s "$tab" "$out/scoreboard.tsv"
 
 code() {
@@ -83,7 +90,8 @@ check() {
 
 run_lines=$(wc -l < "$out/01-demo-run.out" | tr -d ' ')
 json_lines=$(grep -cE '^[[:space:]]*([][{}]|"[^"]*":)' "$out/01-demo-run.out" || true)
-dash_errors=$(grep -ciE 'error|errno|traceback|no such file|gh_token|denied' "$out/15-factory.out" || true)
+dash_errors=$(grep -iE -e 'error|errno|traceback|no such file|gh_token|denied' -e '^[0-9]{2}:[0-9]{2}:[0-9]{2} ' \
+  "$out/15-factory.out" | grep -cv '^[0-9:]* listening on ' || true)
 passed=$(awk -F'\t' 'NR > 1 && $1 ~ /^[0-9]/ && $2 == 0' "$out/scoreboard.tsv" | wc -l | tr -d ' ')
 total=$(grep -c . "$cmds")
 
@@ -92,9 +100,11 @@ check 'ciq/ciq.py --help exits 0' [ "$(code 16-ciq-help)" = 0 ]
 check "examples/demo/run.sh exits 0" [ "$(code 01-demo-run)" = 0 ]
 check "examples/demo/run.sh prints 12 lines or fewer ($run_lines)" [ "$run_lines" -le 12 ]
 check "examples/demo/run.sh prints no raw JSON lines ($json_lines)" [ "$json_lines" -eq 0 ]
+check 'the README "Try in 30 seconds" commands exit 0' [ "$(code check-readme-try)" = 0 ]
 check 'examples/demo/batch.sh exits 0' [ "$(code 02-demo-batch)" = 0 ]
 check 'every path that examples/demo/batch.sh prints exists after it exits' [ "$(code check-batch-paths)" = 0 ]
 check 'dashboard/factory/server.py answers HTTP 200' grep -q '^200 ' "$out/15-factory.out"
+check 'dashboard/factory/server.py --port PORT is in --help and serves there' [ "$(code check-dashboard-port)" = 0 ]
 check "dashboard/factory/server.py starts with no error lines ($dash_errors)" [ "$dash_errors" -eq 0 ]
 check "first-contact commands that exit 0: $passed of $total (at least $min_ok)" [ "$passed" -ge "$min_ok" ]
 if [ "$fail" != 0 ]; then

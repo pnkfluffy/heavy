@@ -10957,9 +10957,6 @@ def _main():
         return config_show.main(sys.modules[__name__], args[1:])
     if args[:1] == ["seed-marker"]:
         return cmd_seed_marker(args[1:])
-    if args and args[0] in ("-h", "--help", "help"):
-        print(__doc__)
-        return 0
     cfg = load_cfg()
     refresh_copy_hygiene(cfg)
     refresh_seed_marker_policy(cfg)
@@ -12738,9 +12735,39 @@ def version_line():
     return " ".join(["heavy"] + [word[:12] for word in words])
 
 
+FIRST_STEPS = """heavy runs your commands on the least busy of your machines. Start on this machine; add more over SSH.
+
+usage: heavy [options] <cmd>
+
+Start here:
+  heavy --local <cmd>                    run <cmd> on this machine now; needs no setup
+  heavy host add [NAME USER@ADDR]        add a machine for jobs (default: this machine, over SSH to localhost)
+  heavy <cmd>                            run <cmd> on the least busy machine you added
+  heavy where <cmd>                      show which machine heavy would pick; run nothing
+  heavy project add -- <cmd>             write .ci/factory.json for this Git repository, with <cmd> as its check
+
+Demos and dashboard (in %s):
+  sh examples/demo/run.sh                demo: check a pull request of a sample repository; no SSH or GitHub
+  sh examples/demo/batch.sh              demo: find a broken merge by bisect and revert it
+  python3 dashboard/factory/server.py    the dashboard at http://127.0.0.1:43002/ (--port PORT)
+
+More: heavy status (load and jobs on each machine), heavy help all (every command and option), heavy --version"""
+
+
+def configured():
+    path = site_routing_path()
+    return os.path.isfile(path) or site_config.system().sibling(path) is not None
+
+
 def cli():
     if sys.argv[1:] == ["--version"]:
         print(version_line())
+        return 0
+    if sys.argv[1:] == ["help", "all"]:
+        print(__doc__)
+        return 0
+    if sys.argv[1:2] in ([], ["-h"], ["--help"], ["help"]):
+        print(FIRST_STEPS % os.path.dirname(os.path.dirname(HEAVY_SOURCE)))
         return 0
     if sys.argv[1:3] in (["host", "add"], ["project", "add"]):   # the system file of a new fleet: no config read
         import onboard
@@ -12750,11 +12777,17 @@ def cli():
             sys.exit("usage: heavy runner-spec HOST")
         print(json.dumps(runner_spec(sys.argv[2])))
         sys.exit(0)
+    if not configured():
+        import no_hosts
+        code = no_hosts.main(sys.argv[1:])
+        if code is not None:
+            return code
     watchdog_fd = where_watchdog() if sys.argv[1:2] == ["where"] else None
     try:
         return main()
     except site_config.system().NoConfig as error:
-        raise SystemExit("[heavy] " + error.strerror)
+        import no_hosts
+        raise SystemExit("[heavy] %s\n[heavy] %s" % (error.strerror, no_hosts.NEXT % "<cmd>"))
     finally:
         if watchdog_fd is not None:
             os.close(watchdog_fd)

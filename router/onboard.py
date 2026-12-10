@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -125,7 +126,8 @@ def host_add(args):
     fixes += filter(None, [local_rsync_fix()])
     if fixes:
         print("\n".join(fixes))
-        raise Refused("%s not added: fix the lines above, then run this command again" % name)
+        raise Refused("%s not added: fix the lines above, then run this command again (until then, "
+                      "`heavy --local <cmd>` runs commands on this machine with no host)" % name)
     row = {"ssh": target, "os": kind}
     if args.offers:
         row["offers"] = [offer.strip() for offer in args.offers.split(",") if offer.strip()]
@@ -255,13 +257,43 @@ def gh_login():
     return login
 
 
+def write_starter(cli, root, name, args):
+    path = os.path.join(root, STARTER)
+    for rel in (STARTER, ".node-version"):
+        no_links(root, rel)
+    if os.path.exists(path) and not args.replace:
+        print("kept %s (it exists; --replace writes the starter)" % path)
+        return False
+    text, extra = starter(cli, root, name, args.command, git(root, "symbolic-ref", "--short", "HEAD") or "main")
+    for rel, body in {**extra, STARTER: text}.items():
+        os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+        with open(os.path.join(root, rel), "w", encoding="utf-8") as stream:
+            stream.write(body)
+        print("wrote %s" % os.path.join(root, rel))
+    return True
+
+
+def starter_only(args, root):
+    try:
+        repo = args.repo or origin_repo(root)
+    except Refused:
+        repo = "local/" + os.path.basename(root)
+    write_starter(load_cli(), root, project_name(root, repo), args)
+    print("next: `heavy --local %s` runs the check on this machine" % shlex.join(args.command))
+    print("to gate pull requests: `heavy host add`, then `heavy project add` again in this checkout")
+    return 0
+
+
 def project_add(args):
-    if not os.path.isfile(SYSTEM):
-        raise Refused("no %s: run `heavy host add` first" % SYSTEM)
-    read_system()
+    if not os.path.isfile(SYSTEM) and not args.command:
+        raise Refused("no %s: run `heavy host add` first, or `heavy project add -- CMD` to write only %s"
+                      % (SYSTEM, STARTER))
     root = git(os.getcwd(), "rev-parse", "--show-toplevel")
     if root is None:
         raise Refused("run heavy project add in a Git checkout of the project")
+    if not os.path.isfile(SYSTEM):
+        return starter_only(args, root)
+    read_system()
     site = os.path.join(os.path.dirname(SYSTEM), site_config.NAME)
     used = system().sibling(gate_site())
     if used is None or os.path.realpath(used) != os.path.realpath(SYSTEM):
@@ -270,20 +302,8 @@ def project_add(args):
     repo = args.repo or origin_repo(root)
     name = project_name(root, repo)
     cli = load_cli()
-    if args.command:
-        path = os.path.join(root, STARTER)
-        for rel in (STARTER, ".node-version"):
-            no_links(root, rel)
-        if os.path.exists(path) and not args.replace:
-            print("kept %s (it exists; --replace writes the starter)" % path)
-        else:
-            text, extra = starter(cli, root, name, args.command, git(root, "symbolic-ref", "--short", "HEAD") or "main")
-            for rel, body in {**extra, STARTER: text}.items():
-                os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
-                with open(os.path.join(root, rel), "w", encoding="utf-8") as stream:
-                    stream.write(body)
-                print("wrote %s" % os.path.join(root, rel))
-            print("commit and push them: the gate reads %s at the tip of the base branch" % STARTER)
+    if args.command and write_starter(cli, root, name, args):
+        print("commit and push them: the gate reads %s at the tip of the base branch" % STARTER)
     code = cli.main(["enroll", repo, "--site", site, "--project", name, "--tree", root]
                     + (["--replace"] if args.replace else []))
     if code:

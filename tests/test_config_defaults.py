@@ -166,11 +166,35 @@ class MinimalFleet(unittest.TestCase):
         self.assertFalse(got["queue_optional"])
         self.assertEqual(got["host"], "box")
 
-    def test_without_any_config_heavy_says_what_to_do_in_one_line(self):
+    def test_without_any_config_heavy_says_what_to_do_in_two_lines(self):
         result = self.run_here("cli", "sh", "-c", "true", code=1)
         self.assertEqual(result.stdout, "")
-        self.assertRegex(result.stderr, r"^\[heavy\] no Heavy config: [^\n]*heavy host add[^\n]*\n$")
+        self.assertRegex(result.stderr, r"^\[heavy\] no Heavy config: [^\n]*\n\[heavy\] [^\n]*heavy --local "
+                                        r"[^\n]*heavy host add\n$")
         self.assertIn("usage", self.run_here("cli", "--help").stdout.lower())
+
+    def test_without_any_config_local_status_and_where_work(self):
+        ran = self.run_here("cli", "--local", "-e", "GREETING=hello", "sh", "-c", 'echo "$GREETING"; exit 3', code=3)
+        self.assertEqual(ran.stdout, "hello\n")
+        self.assertIn("heavy host add", ran.stderr)
+        self.assertEqual(self.run_here("cli", "--local", "-q", "true").stderr, "")
+        for words in (["status"], ["where", "npm", "test"]):
+            lines = self.run_here("cli", *words).stdout.splitlines()
+            self.assertEqual(len(lines), 2, lines)
+            self.assertIn("heavy host add", lines[1])
+        self.assertIn("heavy --local npm test", lines[1])
+        self.assertFalse(os.path.exists(os.path.join(self.live, "system.json")))
+
+    def test_help_puts_first_steps_first_and_keeps_the_full_reference(self):
+        short = self.run_here("cli", "--help").stdout
+        self.assertEqual(short, self.run_here("cli").stdout)
+        for words in ("heavy --local <cmd>", "heavy host add", "heavy project add", "examples/demo/run.sh",
+                      "--port", "heavy help all"):
+            self.assertIn(words, short)
+        self.assertNotIn("mini", short)
+        full = self.run_here("cli", "help", "all").stdout
+        for flag in ("--single-attempt", "--remote-ref", "--proof", "gate-capacity"):
+            self.assertIn(flag, full)
 
     def test_the_gate_reads_the_system_publisher_and_no_example_project(self):
         self.write(minimal("box", pushers=["octo", "cat"], gate_publisher="cat",

@@ -74,7 +74,6 @@ WEB_EVERY, WEB_DAYS = 60, 7
 KIT_PER_LOOP = 2
 KIT_RUNS = 60
 REVERT_RECHECK = 300
-PORT = listen_port()
 REPLAY = [p for p in os.environ.get("CIF_REPLAY", "").split(",") if p]
 
 QUEUE_EVERY, QUEUE_LIMIT = 5, 10
@@ -1797,9 +1796,12 @@ def readers_when_heavy_runs():
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default=config.listen_host(), help="address to bind")
-    host = parser.parse_args(argv).host
+    parser = argparse.ArgumentParser(description="The Heavy dashboard: hosts, jobs and pull-request checks in a browser.")
+    parser.add_argument("--host", default=config.listen_host(), help="address to bind (default: %(default)s)")
+    parser.add_argument("--port", type=int, default=listen_port(), help="port to listen on (default: %(default)s, "
+                        "or the PORT environment variable)")
+    args = parser.parse_args(argv)
+    host, port = args.host, args.port
     if REPLAY:
         start(replay_loop)
     else:
@@ -1807,12 +1809,14 @@ def main(argv=None):
         load_state()
         river.warm_start(RIVER, river_history, time.time(), log)
         start(build_loop, *(READERS if heavy_ran() else (readers_when_heavy_runs,)))
-    srv = ThreadingHTTPServer((host, PORT), H)
+    srv = ThreadingHTTPServer((host, port), H)
     srv.daemon_threads = True
-    log("listening on %s:%d" % (host, PORT))
+    log("listening on %s:%d" % (host, port))
+    print("open http://%s:%d/ in a browser (--port PORT changes the port)" % (host, port), flush=True)
     if not REPLAY and not heavy_ran():
-        log("no Heavy state on this machine yet: the page fills in after heavy runs its first job")
-        log("to see a sample fleet now: sh %s" % os.path.relpath(os.path.join(HERE, "..", "..", "examples", "demo", "dashboard.sh")))
+        print("no jobs on this machine yet: the page fills in after heavy runs its first job", flush=True)
+        print("to see a sample fleet now: sh %s" % os.path.relpath(os.path.join(HERE, "..", "..", "examples", "demo",
+                                                                            "dashboard.sh")), flush=True)
     srv.serve_forever()
 
 
