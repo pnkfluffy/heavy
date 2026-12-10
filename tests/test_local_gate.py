@@ -206,6 +206,18 @@ class ThroughHeavy(Tree):
     def test_with_no_config_the_short_help_names_heavy_gate(self):
         self.assertRegex(self.heavy(), r"(?m)^  heavy gate  +run the gate checks of this checkout here")
 
+    def test_with_a_fleet_the_short_help_and_help_all_name_heavy_gate(self):
+        with open(os.path.join(self.compute, "system.json"), "w", encoding="utf-8") as stream:
+            json.dump({"version": 1, "hosts": {"box": {"ssh": "box.invalid"}}}, stream)
+        lines = self.heavy("--help").splitlines()
+        self.assertEqual(self.heavy().splitlines(), lines)
+        gate = lines.index("  heavy gate                      run the gate checks of this checkout here, now: no SSH, "
+                           "no GitHub")
+        self.assertTrue(lines[gate - 1].startswith("  heavy project add -- npm test "), lines[gate - 1])
+        self.assertEqual(lines[gate + 1:gate + 3], ["", "More: heavy help all (every command and option), heavy "
+                                                        "--version"])
+        self.assertRegex(self.heavy("help", "all"), r"(?m)^       heavy gate \[--tree DIR\] \[--limit SECONDS\]  run ")
+
 
 if __name__ == "__main__":
     unittest.main()
