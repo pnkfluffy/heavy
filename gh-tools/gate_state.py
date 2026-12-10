@@ -22,6 +22,36 @@ def worst_verdict(rows):
     return min(verdicts, key=VERDICTS.index)
 
 
+def commit_state(worst):
+    """The ci-cd/gate state of the worst suite verdict."""
+    return {'pass': 'success', 'fail': 'failure', 'no_host': 'pending'}.get(worst, 'error')
+
+
+def status_detail(label, results, every):
+    """The ci-cd/gate description of {suite: result row}: the first of the full, the brief and the deadline form
+    that fits the status limit. Suites of `every` with no result are named as skipped for this diff."""
+    parts, brief_parts, deadline_parts = [], [], []
+    for suite, row in results.items():
+        part = f'{suite} {row["verdict"]}'
+        if row['verdict'] in ('timeout', 'no_host'):
+            part = f'{suite} {row["reason"]}'
+            deadline_parts.append(part)
+        brief_parts.append(part)
+        if row.get('verdict') == 'pass' and row.get('failed_first'):
+            part += ' on retry'
+        if row.get('verdict') != 'pass':
+            part += f' (log {Path(row.get("log") or "?").name})'
+        parts.append(part)
+    skipped = ''
+    if names := ', '.join(sorted(every - results.keys())):
+        skipped = f'. Skipped {names} (not run for this diff)'
+    for report in (parts, brief_parts, deadline_parts or [f'{suite} {row["verdict"]}' for suite, row in results.items()]):
+        detail = f'{label}: ' + ', '.join(report) + skipped
+        if len(detail) <= STATUS_LIMIT:
+            break
+    return detail
+
+
 def github_state(row):
     """A head that is `rechecking` on a new base keeps showing its success."""
     return 'success' if row['state'] == 'rechecking' else row['state']
