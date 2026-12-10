@@ -1,10 +1,10 @@
 #!/usr/bin/python3
-"""ciq: the one queue for the Mac minis and the overflow providers (overflow.py).
+"""ciq: one shared job queue for your Heavy hosts and the overflow providers (overflow.py).
 
 Every heavy client holds one connection for the life of its job. The connection is the lease:
 when the client dies, the kernel closes it and the queue forgets the job at once. The queue keeps
 waiting jobs in the configured lane order with age promotion and answers two
-questions for a client: "may I take this mini now?" and "may I go to an overflow provider now?".
+questions for a client: "may I take this host now?" and "may I go to an overflow provider now?".
 
     ciq.py serve              run the queue (launchd)
     ciq.py status [--json]    print the live table
@@ -15,8 +15,9 @@ questions for a client: "may I take this mini now?" and "may I go to an overflow
     ciq.py export --out FILE [--live]     the state that a move to another host carries
     ciq.py import FILE [--dry-run] [--policy-merge FILE] [--rehearsal]
     ciq.py move-check FILE [--wait S]     after the move: is every job of the export known to the new queue?
+    ciq.py --help             print this help
 
-Python 3.9, standard library only.
+Python 3.10 or later, standard library only.
 """
 import asyncio
 import collections
@@ -3391,6 +3392,9 @@ def main(argv):
             print("policy.json cannot be used (%s); the queue keeps its last good policy" % error, file=sys.stderr)
             return 1
         print("mode=%s" % merged["mode"])
+        return 0
+    if command in ("-h", "--help", "help"):
+        print(__doc__)
         return 0
     print(__doc__)
     return 2

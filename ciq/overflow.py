@@ -9,7 +9,7 @@ provider and no account name: names in texts and ids come from the config.
 
 The rule (everything above the section "plugin loading (I/O)") does no I/O and reads no clock: the caller passes
 `now`. The last section loads the provider plugins (read_plugin); the queue calls it in a worker thread.
-Python 3.9, standard library only.
+Python 3.10 or later, standard library only.
 
 Policy block (policy.json `overflow_providers`):
     order [provider id, ...],
@@ -403,7 +403,7 @@ availability(config, now) -> {"facts": {<sample.fact>: [account, remaining, at] 
 
 Any error (no folder, module or config, bad JSON, an exception, a wrong shape, api != 1, an `error` text) makes the
 provider unavailable: read_plugin() returns its short reason and the queue gives no overflow go (fail closed). read_plugin() runs in
-a worker thread of the queue (Server loop), never on the event loop. Python 3.9, standard library only."""
+a worker thread of the queue (Server loop), never on the event loop. Python 3.10 or later, standard library only."""
 API = 1
 NAME = re.compile(r"[a-z][a-z0-9_]{0,40}\Z")
 HERE = os.path.dirname(os.path.realpath(__file__))

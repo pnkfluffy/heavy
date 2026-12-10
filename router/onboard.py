@@ -329,5 +329,6 @@ def main(argv):
             raise Refused("only heavy project add takes -- CMD")
         return args.func(args)
     except (Refused, ValueError, OSError, RuntimeError, TypeError, AttributeError) as error:
+        sys.stdout.flush()
         print("[heavy] %s" % error, file=sys.stderr)
         return 1
