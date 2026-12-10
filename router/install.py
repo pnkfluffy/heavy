@@ -7,8 +7,8 @@ usage: heavy install [--force] [--no-profile]
 
 Links ~/.local/bin/heavy to router/heavy.py of this Heavy checkout (the one you ran, through any path), and makes
 ~/.local/bin when it is missing. ~ is the home of your account in the passwd file, as for every file of Heavy, not
-$HOME. A link to router/heavy.py of another Heavy checkout is replaced. A file or another link stays unless you give
---force.
+$HOME. A link to router/heavy.py or bin/heavy of another Heavy checkout is replaced. A file or another link stays
+unless you give --force.
 
 When ~/.local/bin is not on your PATH, it adds one line, marked "added by heavy install", at the end of the start
 file of your login shell (the shell of your account in the passwd file), and prints the command that gives this
@@ -39,8 +39,10 @@ OWN_SYNTAX = {"fish": (".config/fish/config.fish", "set -gx PATH %s $PATH"),
               "tcsh": (".tcshrc", "setenv PATH %s:$PATH")}
 
 
-def heavy_link(target):
-    return os.path.basename(target) == "heavy.py" and os.path.basename(os.path.dirname(target)) == "router"
+def heavy_link(path):
+    """Whether the link at path goes to a Heavy checkout: to its router/heavy.py, or through its bin/heavy."""
+    return any(os.path.basename(target) == "heavy.py" and os.path.basename(os.path.dirname(target)) == "router"
+               for target in (os.readlink(path), os.path.realpath(path)))
 
 
 def profile(home, shell, platform):
@@ -60,7 +62,7 @@ def link(path, force):
         target = os.readlink(path)
         if os.path.realpath(path) == HEAVY:
             return "%s already links to %s: nothing changed" % (path, HEAVY)
-        if not heavy_link(target) and not force:
+        if not heavy_link(path) and not force:
             return None
         before = " (it linked to %s)" % target
     elif os.path.lexists(path):

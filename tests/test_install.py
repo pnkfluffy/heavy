@@ -84,6 +84,16 @@ class Install(unittest.TestCase):
         os.symlink(old, self.link)
         self.assertEqual(self.install()[0], "linked %s -> %s (it linked to %s)" % (self.link, HEAVY, old))
         self.assertEqual(os.readlink(self.link), HEAVY)
+        os.unlink(self.link)
+        other = os.path.join(self.work, "other-heavy")
+        os.makedirs(os.path.join(other, "router"))
+        os.makedirs(os.path.join(other, "bin"))
+        open(os.path.join(other, "router", "heavy.py"), "w").close()
+        os.symlink("../router/heavy.py", os.path.join(other, "bin", "heavy"))
+        os.symlink(os.path.join(other, "bin", "heavy"), self.link)
+        self.assertEqual(self.install()[0], "linked %s -> %s (it linked to %s)"
+                         % (self.link, HEAVY, os.path.join(other, "bin", "heavy")))
+        self.assertEqual(os.readlink(self.link), HEAVY)
 
     def test_off_path_it_adds_one_marked_line_to_the_start_file_of_each_login_shell_once(self):
         for shell, platform, start, before in (("/bin/zsh", "darwin", ".zshrc", None),
