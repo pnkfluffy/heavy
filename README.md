@@ -133,13 +133,13 @@ To enable a post-merge batch with bisect and revert, set `"type": "batch"` and `
 
 Three environment variables change the gate's defaults: `PR_GATE_HEAVY` (the Heavy executable, default `~/.local/bin/heavy` in the account home), `PR_GATE_GH` (the GitHub CLI, default `gh`), and `PR_GATE_REPO` (the enrolled `owner/repo` of a manual tick, default the repository of the site's `deploy.origin`, else the first enrolled one).
 
-#### Two machines: code on one, run CI on the other
+#### Two devices: code on one, run CI on the other
 
-Machine A is where you write code. Machine B is an always-on Mac mini or Linux box.
+Device A is where you write code. Device B is an always-on Mac mini or Linux box.
 
-- **On Machine A**, add Machine B with `heavy host add machineb me@machineb.local`. `heavy <cmd>` then syncs the work tree to Machine B over SSH, runs the command there, and streams the output back.
-- **On Machine B**, run both steps above and `heavy project add`, then start `pr_gate.py run`. PR gates then keep running when Machine A sleeps.
-- When jobs from Machine A and gates share Machine B, add [`ciq`](#share-the-fleet-between-many-agents-optional-ciq) on Machine B.
+- **On Device A**, add Device B with `heavy host add deviceb me@deviceb.local`. `heavy <cmd>` then syncs the work tree to Device B over SSH, runs the command there, and streams the output back.
+- **On Device B**, run both steps above and `heavy project add`, then start `pr_gate.py run`. PR gates then keep running when Device A sleeps.
+- When jobs from Device A and gates share Device B, add [`ciq`](#share-the-fleet-between-many-agents-optional-ciq) on Device B.
 
 ### Share the fleet between many agents (optional `ciq`)
 
