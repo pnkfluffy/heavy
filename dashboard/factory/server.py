@@ -26,6 +26,7 @@ import json
 import os
 import re
 import socket
+import socketserver
 import sqlite3
 import statistics as st
 import subprocess
@@ -1795,6 +1796,14 @@ def readers_when_heavy_runs():
     start(*READERS)
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="The Heavy dashboard: hosts, jobs and pull-request checks in a browser.")
     parser.add_argument("--host", default=config.listen_host(), help="address to bind (default: %(default)s)")
@@ -1809,8 +1818,7 @@ def main(argv=None):
         load_state()
         river.warm_start(RIVER, river_history, time.time(), log)
         start(build_loop, *(READERS if heavy_ran() else (readers_when_heavy_runs,)))
-    srv = ThreadingHTTPServer((host, port), H)
-    srv.daemon_threads = True
+    srv = Server((host, port), H)
     log("listening on %s:%d" % (host, port))
     print("open http://%s:%d/ in a browser (--port PORT changes the port)" % (host, port), flush=True)
     if not REPLAY and not heavy_ran():
