@@ -1797,9 +1797,12 @@ def readers_when_heavy_runs():
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default=config.listen_host(), help="address to bind")
-    host = parser.parse_args(argv).host
+    parser = argparse.ArgumentParser(description="Serve the Heavy Factory dashboard at http://HOST:PORT/.")
+    parser.add_argument("--host", default=config.listen_host(), help="address to bind (default: %(default)s)")
+    parser.add_argument("--port", type=int, default=PORT,
+                        help="port to listen on (default: %(default)s; the PORT environment variable changes it)")
+    args = parser.parse_args(argv)
+    host, port = args.host, args.port
     if REPLAY:
         start(replay_loop)
     else:
@@ -1807,12 +1810,12 @@ def main(argv=None):
         load_state()
         river.warm_start(RIVER, river_history, time.time(), log)
         start(build_loop, *(READERS if heavy_ran() else (readers_when_heavy_runs,)))
-    srv = ThreadingHTTPServer((host, PORT), H)
+    srv = ThreadingHTTPServer((host, port), H)
     srv.daemon_threads = True
-    log("listening on %s:%d" % (host, PORT))
+    log("listening on http://%s:%d/" % (host, port))
     if not REPLAY and not heavy_ran():
-        log("no Heavy state on this machine yet: the page fills in after heavy runs its first job")
-        log("to see a sample fleet now: sh %s" % os.path.relpath(os.path.join(HERE, "..", "..", "examples", "demo", "dashboard.sh")))
+        print("  The page is empty until heavy runs its first job on this machine.")
+        print("  To see a sample fleet now: sh %s" % os.path.relpath(os.path.join(HERE, "..", "..", "examples", "demo", "dashboard.sh")), flush=True)
     srv.serve_forever()
 
 
