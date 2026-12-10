@@ -6,19 +6,19 @@
 
 # Heavy
 
-Heavy runs your CI on machines you already own, over plain SSH and rsync. It sends each job to the least busy host, gates every PR with fast checks, runs the full suites after merge, and bisects and reverts a bad merge by itself. I built it for repositories where coding agents open dozens of PRs a day.
+Heavy is CI for machines you already own. I built it for repositories where coding agents open dozens of PRs a day.
 
 ```sh
 git clone https://github.com/pnkfluffy/heavy.git && cd heavy
 ```
 
-| Try it | Run this in the checkout |
+| What Heavy replaces | 60-second demo, then your own machine |
 |---|---|
-| **1 min** · offline demo: gate, bisect, revert | `sh examples/demo/run.sh` |
-| **2 min** · live dashboard replay | `sh examples/demo/dashboard.sh` and open http://127.0.0.1:43003/ |
-| **5 min** · add your own machine | `heavy host add` ([setup](#3-add-your-own-machine-5-minutes)) |
+| **Rented CI runners.** Jobs run on the least busy machine you own, over SSH and rsync. | **1 min** · offline demo: gate, bisect, revert<br>`sh examples/demo/run.sh` |
+| **Full suites before every merge.** A fast gate lands the PR; full suites run after merge. | **2 min** · live dashboard replay<br>`sh examples/demo/dashboard.sh` and open http://127.0.0.1:43003/ |
+| **Hunting a bad merge by hand.** Heavy bisects the batch and reverts the culprit. | **5 min** · add your own machine<br>`heavy host add` ([setup](#3-add-your-own-machine-5-minutes)) |
 
-Rows 1 and 2 need only Git, Python 3.10 or later and a POSIX shell. Row 3 also needs an SSH server on this machine and rsync 3.1 or later. The PR gate also needs `gh`.
+The demos need only Git, Python 3.10 or later and a POSIX shell. Adding your own machine also needs an SSH server on it and rsync 3.1 or later. The PR gate also needs `gh`.
 
 <img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" width="640" alt="Heavy dashboard catching a broken merge in the post-merge batch, bisecting the culprit, and reverting it while new PRs keep landing">
 
