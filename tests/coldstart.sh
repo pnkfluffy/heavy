@@ -66,8 +66,8 @@ run check-batch-paths 'sh examples/demo/batch.sh > "$HOME/batch.out" 2>&1 &&
 sed -n '/^\*\*Try in 30 seconds/,/^```$/p' "$root/README.md" | grep -v -e '^\*\*' -e '^```' -e '^git clone ' \
   > "$box/src/heavy/try.sh"
 run check-readme-try 'test "$(grep -c . try.sh)" = 3 && sh -eu try.sh'
-run check-dashboard-port 'python3 dashboard/factory/server.py --help | grep -e "--port PORT" &&
-  python3 dashboard/factory/server.py --port 43009 & pid=$!; sleep 3;
+run check-dashboard-port 'python3 dashboard/factory/server.py --help | grep -e "--port PORT" || exit 1
+  python3 dashboard/factory/server.py --port 43009 & pid=$!; sleep 4;
   python3 -c "import urllib.request as u; print(u.urlopen(\"http://127.0.0.1:43009/\", timeout=5).status)"; rc=$?;
   kill $pid; exit $rc'
 column -t -s "$tab" "$out/scoreboard.tsv"
@@ -108,7 +108,8 @@ check 'dashboard/factory/server.py --port PORT is in --help and serves there' [ 
 check "dashboard/factory/server.py starts with no error lines ($dash_errors)" [ "$dash_errors" -eq 0 ]
 check "first-contact commands that exit 0: $passed of $total (at least $min_ok)" [ "$passed" -ge "$min_ok" ]
 if [ "$fail" != 0 ]; then
-  for label in 01-demo-run 02-demo-batch 08-heavy-version 15-factory 16-ciq-help check-batch-paths; do
+  for label in 01-demo-run 02-demo-batch 08-heavy-version 15-factory 16-ciq-help check-batch-paths check-readme-try \
+    check-dashboard-port; do
     printf '\n== %s (exit %s)\n' "$label" "$(code "$label")"
     tail -n 20 "$out/$label.out"
   done
