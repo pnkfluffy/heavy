@@ -141,10 +141,7 @@ def main(argv):
     args = parser.parse_args(argv)
     if args.base and not args.pr_preview:
         parser.error("--base goes with --pr-preview")
-    if args.pr_preview:
-        import pr_preview
-        return pr_preview.main(args)
-    if args.help:
+    if args.help and not args.pr_preview:
         print(__doc__.strip())
         return 0
     if args.tree == "":
@@ -157,6 +154,10 @@ def main(argv):
     if limit < 1:
         print("heavy gate: --limit needs a whole number of seconds above 0, not %r" % args.limit, file=sys.stderr)
         return 2
+    if args.pr_preview:
+        import pr_preview
+        args.limit = limit
+        return pr_preview.main(args)
     root = os.path.abspath(args.tree) if args.tree else top(os.getcwd())
     path = os.path.join(root, CONFIG)
     plan, problems = read(root)

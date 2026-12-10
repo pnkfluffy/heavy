@@ -201,6 +201,18 @@ class OneBranch(Preview):
                                  ".ci/factory.json at main holds a NUL byte, which no command can take")
                 self.assertFalse(self.made("first-ran"))
 
+    def test_a_limit_that_is_not_a_whole_number_above_zero_stops_before_the_preview(self):
+        self.project(check("unit", self.mark("ran")))
+        self.commit()
+        for limit in ("x", "0", "1.5"):
+            with self.subTest(limit=limit):
+                run = subprocess.run(self.command("gate", "--pr-preview", "--limit", limit), cwd=self.repo,
+                                     env=self.env, capture_output=True, text=True)
+                self.assertEqual((run.returncode, run.stdout, run.stderr), (2, "", "heavy gate: --limit needs a whole "
+                                 "number of seconds above 0, not %r\n" % limit))
+        self.assertRegex(self.preview("--limit", " 7 ")[-3], r"^gate green: 1 check passed")
+        self.assertTrue(self.made("ran"))
+
     def test_help_and_the_short_help_of_a_machine_with_no_config_name_it_and_heavy_install(self):
         run = subprocess.run(self.command("gate", "--pr-preview", "--help"), env=self.env, capture_output=True,
                              text=True)
