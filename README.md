@@ -6,7 +6,7 @@
 
 ## CI for machines you already own.
 
-Heavy runs your tests, builds and agent jobs on your own machines, two at home or a team's rack, over plain SSH. No cloud runners needed.
+Heavy runs your tests, builds and agent jobs on machines you own, two at home or a team's rack, over plain SSH. No cloud needed.
 
 ### Quick start
 
