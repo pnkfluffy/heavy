@@ -1789,8 +1789,9 @@ def start(*loops):
 
 
 def heavy_ran():
-    """True once this home has Heavy state to read: heavy's job log or the ciq socket."""
-    return os.path.exists(HEAVY_LOG) or os.path.exists(CIQ_SOCK)
+    """True once this home has Heavy state to read: heavy's job log, the jobs.log.1 that a rotation renames it to
+    until the next job starts a new one, or the ciq socket."""
+    return any(os.path.exists(path) for path in (HEAVY_LOG, HEAVY_LOG + ".1", CIQ_SOCK))
 
 
 def empty_fleet():
