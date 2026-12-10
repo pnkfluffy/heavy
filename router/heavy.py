@@ -10938,6 +10938,9 @@ def finish_failed_placement(rec, why, registration):
     return 98
 
 
+BROWSER_PROGRAMS = ("pw", "browser")
+
+
 def cmd_help(args):
     print(__doc__ if args[1:2] == ["all"] else QUICK_HELP)
     return 0
@@ -11043,7 +11046,7 @@ def _main():
                        (("COMPUTE_STRICT_HOST", strict_host), ("COMPUTE_AVOID_HOSTS", bool(avoid_hosts)))
                        if present}
     darwin_flags = {"COMPUTE_OS=darwin"} if os_filter == "darwin" else set()
-    if prog in ("pw", "browser"):
+    if prog in BROWSER_PROGRAMS:
         forced_class = "browser"
     while args and args[0].startswith("-"):
         a = args.pop(0)
@@ -12811,7 +12814,7 @@ def cli():
         sys.exit(0)
     if not configured():
         import no_hosts
-        code = no_hosts.main(sys.argv[1:], own_command)
+        code = no_hosts.main(sys.argv[1:], own_command, os.path.basename(sys.argv[0]) in BROWSER_PROGRAMS)
         if code is not None:
             return code
     watchdog_fd = where_watchdog() if sys.argv[1:2] == ["where"] else None

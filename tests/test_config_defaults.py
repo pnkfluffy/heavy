@@ -38,8 +38,8 @@ import heavy
 heavy.INSTALLED_CONFIG = os.path.join(fleet_config.LIVE_DIR, "routing.json")
 heavy.CONFIG = os.environ.get("COMPUTE_ROUTING_CONFIG") or heavy.INSTALLED_CONFIG
 heavy.CHECKOUT_CONFIG = os.path.join(tree, "config", "routing.json")
-if what == "cli":
-    sys.argv = ["heavy", *up]
+if what in ("cli", "pw"):
+    sys.argv = ["heavy" if what == "cli" else what, *up]
     sys.exit(heavy.cli())
 cls, up = up[0], up[1:]
 cfg = heavy.load_cfg()
@@ -218,10 +218,11 @@ class MinimalFleet(unittest.TestCase):
 
     def test_without_any_config_an_option_that_needs_a_host_stops_and_runs_nothing(self):
         marks = self.fake_commands("job")
-        for option in (["--host", "box"], ["--lane", "gate"], ["--class", "browser"], ["--strict-host"],
-                       ["--os", "darwin"], ["--local", "--host", "box"]):
-            with self.subTest(option=option):
-                result = self.run_here("cli", *option, "job", code=1)
+        for program, option in (("cli", ["--host", "box"]), ("cli", ["--lane", "gate"]), ("cli", ["--class", "browser"]),
+                                ("cli", ["--strict-host"]), ("cli", ["--os", "darwin"]),
+                                ("cli", ["--local", "--host", "box"]), ("pw", [])):
+            with self.subTest(program=program, option=option):
+                result = self.run_here(program, *option, "job", code=1)
                 self.assertEqual(result.stdout, "")
                 stopped, next_step = result.stderr.splitlines()
                 self.assertRegex(stopped, r"^\[heavy\] stopped: no machine added yet \(.*system\.json is missing\)$")
@@ -229,6 +230,8 @@ class MinimalFleet(unittest.TestCase):
                 self.assertIn("try the offline demo: sh ", next_step)
                 self.assertTrue(next_step.endswith("examples/demo/run.sh"), next_step)
         self.assertEqual(os.listdir(marks), [])
+        self.assertIn("running here", self.run_here("pw", "--local", "job").stderr)
+        self.assertEqual(os.listdir(marks), ["job"])
         self.assertIn("heavy demo", self.run_here("cli").stdout)
         self.assertIn("--single-attempt", self.run_here("cli", "help", "all").stdout)
 
