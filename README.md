@@ -4,40 +4,35 @@
   <img src="assets/logo/anvil-lockup-light-512.png" alt="Heavy" width="192" height="60">
 </picture>
 
-# Heavy
-
-Heavy is CI for machines you already own. I built it for repositories where coding agents open dozens of PRs a day.
-
-```sh
-git clone https://github.com/pnkfluffy/heavy.git && cd heavy
-```
-
-| What Heavy replaces | 60-second demo, then your own machine |
-|---|---|
-| **Rented CI runners.** Jobs run on the least busy machine you own, over SSH and rsync. | **1 min** · offline demo: gate, bisect, revert<br>`sh examples/demo/run.sh` |
-| **Full suites before every merge.** A fast gate lands the PR; full suites run after merge. | **2 min** · live dashboard replay<br>`sh examples/demo/dashboard.sh` and open http://127.0.0.1:43003/ |
-| **Hunting a bad merge by hand.** Heavy bisects the batch and reverts the culprit. | **5 min** · add your own machine<br>`heavy host add` ([setup](#3-add-your-own-machine-5-minutes)) |
-
-The demos need only Git, Python 3.10 or later and a POSIX shell. Adding your own machine also needs an SSH server on it and rsync 3.1 or later. The PR gate also needs `gh`.
-
-<img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" width="640" alt="Heavy dashboard catching a broken merge in the post-merge batch, bisecting the culprit, and reverting it while new PRs keep landing">
-
-*A broken merge caught in the post-merge batch, bisected automatically, and reverted while new PRs keep landing.*
-
-**Status: v0.** I built Heavy for my own machines and maintain it for that setup. Config and interfaces can still change, and there is no support promise. Bug reports and general fixes are welcome; an agent reviews and merges them. Heavy is Apache-2.0, so change any part of it to fit your fleet.
+**Heavy runs your tests, builds, and agent jobs on machines you already own.** It is CI without rented runners: a PR gate, a post-merge batch that bisects and reverts a bad merge, and `heavy <cmd>` to run any job on your least busy machine, all over plain SSH and rsync. For example, it keeps merges moving when coding agents open dozens of PRs a day.
 
 ## Quick start
 
-### 1. Offline demo (1 minute)
-
-The demos run on this machine without SSH, a GitHub account, or a queue. Run them from the checkout:
+You need Git, Python 3.10 or later, and a POSIX shell. The demos run offline on this machine, with no SSH or GitHub account.
 
 ```sh
+git clone https://github.com/pnkfluffy/heavy.git && cd heavy
 sh examples/demo/run.sh
 sh examples/demo/batch.sh
 ```
 
-The first demo validates the sample project, plans the gate, and runs its checks. Each step prints one line. Look for `gate passed` and `batch passed`. Add `--json` to see the raw plans. The second demo plants a red merge, bisects it, reverts it, and runs a handback hook. Look for `hook: event=reverted` and `batch passed`. Add `--proof DIR` to keep its proof report in `DIR`. After you link `heavy` (step 3.3), `heavy demo` runs the first demo from any folder.
+<img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" height="360" alt="Heavy dashboard catching a broken merge in the post-merge batch, bisecting the culprit, and reverting it while new PRs keep landing">
+
+*The dashboard: a broken merge is caught in the post-merge batch, bisected, and reverted while new PRs keep landing.*
+
+**Status: v0.** I built Heavy for my own machines and maintain it for that setup. Config and interfaces can still change, and there is no support promise. Bug reports and general fixes are welcome. Heavy is Apache-2.0, so change any part of it to fit your machines.
+
+**Platforms.** CI tests every PR on Linux and macOS. On Windows, use WSL2. WSL2 and Linux ARM64 are not in CI, but the CLI and demos are Python standard library plus POSIX `sh`, with nothing to compile.
+
+- **Runner fees on machines you already own:** $0 a month. You pay only for the power they draw.
+- **Rented runners:** GitHub-hosted runners cost $0.006 per minute on Linux 2-core x64 and $0.062 on macOS ([GitHub pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing), checked 10 December 2026).
+- **Example:** 50 PRs a day × 10 minutes of checks × 30 days = 15,000 minutes, or $90 a month on Linux and $930 on macOS for a private repository, before the minutes your plan includes.
+
+## Step by step
+
+### 1. Offline demo (1 minute)
+
+The Quick start commands run on this machine without SSH, a GitHub account, or a queue. The first demo validates the sample project, plans the gate, and runs its checks. Each step prints one line. Look for `gate passed` and `batch passed`. Add `--json` to see the raw plans. The second demo plants a red merge, bisects it, reverts it, and runs a handback hook. Look for `hook: event=reverted` and `batch passed`. Add `--proof DIR` to keep its proof report in `DIR`. After you link `heavy` (step 3.3), `heavy demo` runs the first demo from any folder.
 
 #### Wire your own repo
 
