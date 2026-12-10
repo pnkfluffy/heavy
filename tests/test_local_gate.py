@@ -192,13 +192,19 @@ class Gate(Tree):
     def test_an_empty_tree_or_a_limit_that_is_not_a_whole_number_above_zero_stops_with_one_line(self):
         self.project(check("unit", "touch ran"))
         cases = {("--tree", ""): "heavy gate: --tree needs a folder, not an empty value"}
-        for limit in ("0", "-5", "x", "1.5", ""):
+        for limit in ("0", "-5", "x", "1.5", "", "\u00b2", "1e3"):
             cases[("--limit", limit)] = "heavy gate: --limit needs a whole number of seconds above 0, not %r" % limit
         for argv, said in cases.items():
             with self.subTest(argv=argv):
                 run = self.ran([sys.executable, "-c", GATE, ROUTER, *argv], 2, None)
                 self.assertEqual((run.stdout, run.stderr), ("", said + "\n"))
         self.assertFalse(self.made("ran"))
+
+    def test_a_limit_that_int_reads_as_a_whole_number_above_zero_is_taken(self):
+        self.project(check("unit", "true"))
+        for limit in ("1_0", "+5", " 7 "):
+            with self.subTest(limit=limit):
+                self.assertRegex(self.gate("--limit", limit)[-3], r"^gate green: 1 check passed")
 
 
 class ThroughHeavy(Tree):

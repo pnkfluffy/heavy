@@ -144,7 +144,10 @@ def main(argv):
     if args.tree == "":
         print("heavy gate: --tree needs a folder, not an empty value", file=sys.stderr)
         return 2
-    limit = int(args.limit) if args.limit.strip().isdigit() else 0
+    try:
+        limit = int(args.limit)
+    except ValueError:
+        limit = 0
     if limit < 1:
         print("heavy gate: --limit needs a whole number of seconds above 0, not %r" % args.limit, file=sys.stderr)
         return 2
