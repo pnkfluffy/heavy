@@ -53,11 +53,19 @@ say("3. Plan the batch: %d suite (%s) runs after each merge, with a %d s limit."
     % (len(batch["suites"]), names(batch["suites"]), batch["suites"][0]["timeoutSeconds"]))
 with open(demo + "/.ci/factory.json", encoding="utf-8") as stream:
     config = json.load(stream)
-for step, commands in (("4. Run the gate", config["gate"]["checks"]), ("5. Run the batch", config["batch"]["suites"])):
+
+
+def run(step, commands):
     for command in commands:
         say("%s on this machine: %s" % (step, " ".join(command["run"])))
         sys.stdout.flush()
         subprocess.run(command["run"], check=True, cwd=demo)
-say("Done: Heavy checked, planned and ran both stages here, with no SSH, GitHub account or queue.")
+
+
+run("4. Run the gate", config["gate"]["checks"])
+if not raw:
+    subprocess.run([sys.executable, "examples/demo/preview.py", demo], check=True)
+run("5. Run the batch", config["batch"]["suites"])
+say("Done: Heavy checked, planned and ran both stages here. Nothing was posted and nothing left this machine.")
 say("Next: sh examples/demo/batch.sh  (a bad merge is caught, bisected and reverted)")
 PY

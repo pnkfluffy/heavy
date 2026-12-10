@@ -126,6 +126,9 @@ check 'ciq/ciq.py --help exits 0' [ "$(code 16-ciq-help)" = 0 ]
 check "examples/demo/run.sh exits 0" [ "$(code 01-demo-run)" = 0 ]
 check "examples/demo/run.sh prints 12 lines or fewer ($run_lines)" [ "$run_lines" -le 12 ]
 check "examples/demo/run.sh prints no raw JSON lines ($json_lines)" [ "$json_lines" -eq 0 ]
+check 'after gate passed, examples/demo/run.sh shows the ci-cd/gate status and the host of 2 that would run the check' \
+  sh -c 'grep -A2 -x "gate passed" "$1" | grep -q "the PR gate would post: ci-cd/gate success" &&
+    grep -A2 -x "gate passed" "$1" | grep -q "would run on mini-b\.$"' sh "$out/01-demo-run.out"
 check 'examples/demo/batch.sh exits 0' [ "$(code 02-demo-batch)" = 0 ]
 check 'every path that examples/demo/batch.sh prints exists after it exits' [ "$(code check-batch-paths)" = 0 ]
 check 'dashboard/factory/server.py answers HTTP 200' grep -q '^200 ' "$out/15-factory.out"
