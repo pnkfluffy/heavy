@@ -36,6 +36,9 @@ class InlinePool:
             future.set_exception(error)
         return future
 
+    def shutdown(self):
+        pass
+
 
 class GateInvariantTest(unittest.TestCase):
     setUp = base.PrGateTest.setUp
