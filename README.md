@@ -15,10 +15,9 @@ Heavy runs your tests, builds and agent jobs on machines you own, two at home or
 ```sh
 git clone https://github.com/pnkfluffy/heavy.git && cd heavy &&
 sh examples/demo/run.sh
-sh examples/demo/batch.sh
 ```
 
-**1 min:** `run.sh` prints `gate passed`, `batch.sh` prints `batch passed`. **2 min:** [gate your own repo](#your-own-repo-2-minutes), no setup. **5 min:** [add a machine](#add-machines-5-minutes).
+**1 min:** `gate passed`, then try `sh examples/demo/batch.sh`. **2 min:** [gate your own repo](#your-own-repo-2-minutes), no setup. **5 min:** [add a machine](#add-machines-5-minutes).
 
 <img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" height="360" alt="The Heavy dashboard: a broken merge is caught, bisected and reverted">
 
