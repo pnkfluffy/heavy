@@ -12783,15 +12783,16 @@ def cli():
         return 0
     import no_hosts
     state = no_hosts.state(os.path.dirname(INSTALLED_CONFIG), configured())
-    if sys.argv[1:3] in (["host", "add"], ["project", "add"]):   # the system file of a new fleet: no config read
+    args = sys.argv[2:] if sys.argv[1:2] in (["-q"], ["--quiet"]) else sys.argv[1:]
+    if args[:1] in (["host"], ["project"]):              # the system file of a new fleet: no config read
         import onboard
-        return onboard.main(sys.argv[1:], state)
-    if sys.argv[1:2] == ["demo"]:
+        return onboard.main(args, state)
+    if args[:1] == ["demo"]:
         import onboard
-        os.execv("/bin/sh", ["sh", onboard.DEMO, *sys.argv[2:]])
-    if sys.argv[1:2] == ["gate"]:
+        os.execv("/bin/sh", ["sh", onboard.DEMO, *args[1:]])
+    if args[:1] == ["gate"]:
         import local_gate
-        return local_gate.main(sys.argv[2:])
+        return local_gate.main(args[1:])
     if sys.argv[1:2] == ["runner-spec"]:
         if len(sys.argv) != 3:
             sys.exit("usage: heavy runner-spec HOST")

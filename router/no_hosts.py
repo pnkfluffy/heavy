@@ -22,7 +22,7 @@ import sys
 NOTHING, LOCAL_ONLY, FLEET = "nothing added", "local-only", "fleet"
 RECORD = "local-only.json"
 OWN_WORDS = ("status", "where", "help", "log", "mirrors", "gate-capacity", "long-report", "config-check", "config",
-             "seed-marker")
+             "seed-marker", "host", "project", "demo", "gate")
 ISOLATION = "runs here as you, with no SSH and no sandbox"
 TEXT = {
     NOTHING: {"status": "no host added: `heavy <cmd>` " + ISOLATION,

@@ -215,6 +215,23 @@ class ThroughHeavy(Tree):
             json.dump({"version": 1, "hosts": {"box": {"ssh": "box.invalid"}}}, stream)
         green("fleet")
 
+    def test_with_no_config_heavy_words_after_quiet_and_a_bare_noun_never_run_a_program_of_that_name(self):
+        tools = os.path.join(self.work, "bin")
+        os.makedirs(tools)
+        for name in ("host", "gate", "demo"):
+            with open(os.path.join(tools, name), "w", encoding="utf-8") as stream:
+                stream.write("#!/bin/sh\necho a command named %s ran\n" % name)
+            os.chmod(os.path.join(tools, name), 0o755)
+        self.env["PATH"] = tools + os.pathsep + self.env["PATH"]
+        host = self.ran([sys.executable, "-c", HEAVY, self.home, ROUTER, "host"], 2, None)
+        self.assertEqual(host.stdout, "")
+        self.assertTrue(host.stderr.startswith("usage: heavy host "), host.stderr)
+        gate = self.heavy("-q", "gate", "--tree", DEMO)
+        self.assertRegex(gate, r"(?m)^gate green: 1 check passed")
+        demo = self.heavy("--quiet", "demo")
+        self.assertRegex(demo, r"(?m)^Done: Heavy checked, planned and ran both stages here")
+        self.assertNotIn("a command named", host.stderr + gate + demo)
+
     def test_after_project_add_writes_the_starter_heavy_gate_runs_it(self):
         subprocess.run(["git", "init", "-q", self.work], check=True)
         added = self.heavy("project", "add", "--", "sh", "-c", "echo toy tests ok")
