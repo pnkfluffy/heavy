@@ -132,9 +132,7 @@ mini (compute class, heavy kind, 2 cpus: measured idle 7.00 cores)
 
 `busy%` is the largest of CPU use, memory use and load. `caller-copy` is a job copy on this machine, without SSH. The last line is the pick.
 
-**This machine.** `heavy host add` alone checks this machine over SSH at `localhost`. If a check fails and no Heavy config exists, this machine becomes a **local-only host** (exit 0), where `heavy <cmd>` runs directly as your user, with no SSH; with a config, it exits 1. Run it again to list each failed check. Any host added over SSH ends local-only mode.
-
-`heavy host add` makes one `ssh -o BatchMode=yes` call. For a named host, it prints a `fix:` line for each failed check and writes nothing. `--replace` changes the address of a name. Heavy syncs the work tree into `~/compute-router.noindex` on the picked host and copies back the results you request.
+**This machine.** `heavy host add` alone checks this machine over SSH at `localhost`. If a check fails and no Heavy config exists, this machine becomes a **local-only host** (exit 0) that runs jobs with no SSH, until you add a host over SSH. Run it again to list the failed checks. For a named host, each failed check prints a `fix:` line and nothing is written. Heavy syncs the work tree into `~/compute-router.noindex` on the picked host.
 
 ### Gate a GitHub PR
 
@@ -149,9 +147,9 @@ git push
 gh auth setup-git
 ```
 
-`heavy project add` reads the repository from `origin` (or takes `OWNER/REPO`), gets its ID and default branch from `gh`, and writes them to `projects` in `~/.config/compute/system.json`, with your `gh` login as `pushers` and `gate_publisher` if none is set. With `-- CMD`, it writes a starter `.ci/factory.json` if none exists, plus the lock-file install step and a `.node-version` for a Node command. Commit them: the gate reads `.ci/factory.json` from the PR's base branch.
+`heavy project add` reads the repository from `origin` (or takes `OWNER/REPO`) and writes its ID, default branch and your `gh` login (as `pushers` and `gate_publisher`) to `~/.config/compute/system.json`. Commit `.ci/factory.json`: the gate reads it from the PR's base branch.
 
-Then start the gate in the Heavy checkout with `python3 gh-tools/pr_gate.py run`. It checks open PRs every 60 seconds and posts the `ci-cd/gate` status. `pr_gate.py tick --pr N` makes one pass, and `pr_gate.py status N` shows the recorded status. `gh auth setup-git` lets Git fetch private repositories. `systemd/cr-pr-gate.service` is an example unit for the loop. The gate runs a PR only under the rules of [PR gate trust](SECURITY.md#pr-gate-trust). In v0, you start a post-merge batch by hand there, with `python3 pipeline/cli.py batch --repo ~/code/myapp`. `PR_GATE_HEAVY` (default `~/.local/bin/heavy`), `PR_GATE_GH` and `PR_GATE_REPO` override the `heavy` and `gh` paths and the repository of a manual tick.
+Then start the gate in the Heavy checkout with `python3 gh-tools/pr_gate.py run`. It checks open PRs every 60 seconds and posts the `ci-cd/gate` status. `pr_gate.py tick --pr N` makes one pass, and `pr_gate.py status N` shows the recorded status. `gh auth setup-git` lets Git fetch private repositories. `systemd/cr-pr-gate.service` is an example unit for the loop. The gate runs a PR only under the rules of [PR gate trust](SECURITY.md#pr-gate-trust). In v0, you start a post-merge batch by hand there, with `python3 pipeline/cli.py batch --repo ~/code/myapp`.
 
 ### Two devices: code on one, run CI on the other
 
@@ -186,7 +184,7 @@ This line starts the server, prints `200`, and stops it:
 python3 dashboard/factory/server.py --sample & sleep 4; python3 -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:43002/').status)"; kill $!
 ```
 
-`--port PORT` (or `PORT`) and `--host ADDR` (or `CIF_BIND`) listen elsewhere. The **Factory** tab shows the flow of the GIF above. The **Time river** tab plots every finished job from `~/.local/share/compute-router/jobs.log`.
+`--port` and `--host` listen elsewhere. The **Factory** tab shows the flow of the GIF above. The **Time river** tab plots every finished job from `~/.local/share/compute-router/jobs.log`.
 
 ## What Heavy does not do
 
@@ -211,7 +209,7 @@ This assumes a job takes as long on your machine as on a GitHub runner. Time one
 
 ## Tests
 
-`sh tests/run.sh` runs the suite with Python 3.10 or later. CI runs it on every PR, in about 6 minutes on the Ubuntu runner and 12 on the macOS runner. With Node.js 22 or later it also runs the watcher tests.
+`sh tests/run.sh` runs the suite with Python 3.10 or later, in about 6 minutes on CI's Ubuntu runner and 12 on macOS. With Node.js 22 or later it also runs the watcher tests.
 
 ## What it needs
 
@@ -238,33 +236,14 @@ flowchart LR
 
 ## Configuration
 
-Fleet configuration lives in `~/.config/compute/` under the passwd home:
+Fleet configuration lives in `~/.config/compute/` under the passwd home. `heavy config show` prints the effective routing config.
 
-- `system.json`: the fleet settings. `heavy host add` and `heavy project add` fill `hosts`, `projects`, `pushers` and `gate_publisher`. Larger fleets also set the primary host, plugs, and release hosts (`deploy: true`). Schema: `config/system.schema.json`. Four-host template: `config/system.example.json`.
+- `system.json`: the fleet settings. `heavy host add` and `heavy project add` fill `hosts`, `projects`, `pushers` and `gate_publisher`. Schema: `config/system.schema.json`. Four-host template: `config/system.example.json`.
 - `routing.json` (optional): lanes, admission thresholds, cleanup caps, and provider settings. An omitted key uses its default (`config/defaults.json`, else the code default). Template: `config/routing.example.json`.
 - `site.json` (optional): site-specific values. Without it, Heavy uses the neutral values of `config/site.example.json` with the keys of `system.json`.
 - `.ci/factory.json`: lives in each repository and defines its gate checks.
-- `ciq/deploy.conf`: the repository and branch accepted by the queue deploy script. Template: `ciq/deploy.conf.example`.
 
-### Config lookup order
-
-A routing or site file reads the `system.json` in its own directory.
-
-- **Routing config:** installed `~/.config/compute/routing.json` (or `system.json` there alone), then `COMPUTE_ROUTING_CONFIG`, then `config/routing.json` in the checkout. When an installed file exists, Heavy ignores the environment variable.
-- **Site config:** `COMPUTE_SITE_CONFIG`, then `config/site.json` in the checkout, then `~/.config/compute/site.json`.
-
-### Alerts and agent hooks (optional)
-
-- **Alerts:** `router/mini_watch.py` reports a host down, drive and Docker incidents, and a stalled watcher through `router/notify.py`. `site.json` `notify.adapter` picks `stdout`, `webhook` (with `url`), `argv` (a command template of `{channel}`, `{target}` and `{text}`), or your own module with `send()` and `check_target()`. `routing.json` `mini_alerts` holds its settings and target.
-- **Agent hooks:** An agent system running jobs plugs in through `site.json` `agent_hooks.module` (`router/agent_hooks.py`) and `agent_env` (its environment variable names). Without them, the router has less context for failed-output cleanup.
-- **Gate credentials:** The pre-merge gate uses the `gh` login and Git credentials from `site.json` `paths.gate_home` (default: passwd home). `gate_publisher` in `system.json` must match that login: `deploy.py` and the merge batch count only `ci-cd/gate` statuses posted by that account.
-
-### Caller state and output files
-
-- `~/.cache/heavy/` (under the passwd home, mode 0700): probe, gate and busy caches, slot locks, and queue markers. `heavy` refuses it if it is a symlink or another user's folder. `HEAVY_STATE_DIR` overrides it.
-- `~/.local/share/compute-router/`: job log, proof records ([Security](#security)), and staging.
-- An environment path outside the work tree (such as `E2E_REPORT_DIR=/abs/path`) becomes a scratch folder on the host. Heavy copies it back only if it is under the start directory, your private `$TMPDIR`, `~/.local/share/compute-router/output/` (or `HEAVY_OUTPUT_DIR`), or a `sync.env_output_roots` folder.
-- A snapshot folder without `.git` can seed from its source work tree's Git objects: `heavy seed-marker DIR --worktree WT [--commit SHA]` writes `DIR/.heavy-seed.json`. Any folder without its own marker gets a full copy.
+[docs/configuration.md](docs/configuration.md) has the lookup order, alerts, agent hooks, gate credentials, caller state and environment variables.
 
 ### Outside runners (optional)
 
