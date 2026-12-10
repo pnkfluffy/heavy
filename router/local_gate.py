@@ -79,11 +79,8 @@ def stop(child):
     when an interrupt in the grace ends this command."""
     try:
         os.killpg(child.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return child.wait()
-    try:
         child.wait(TERM_GRACE_S)
-    except subprocess.TimeoutExpired:
+    except (ProcessLookupError, subprocess.TimeoutExpired):
         pass
     finally:
         try:

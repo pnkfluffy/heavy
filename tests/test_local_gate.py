@@ -134,9 +134,9 @@ class Gate(Tree):
         time.sleep(3.5)
         self.assertFalse(self.made("survived"))
 
-    def test_a_second_interrupt_in_the_grace_kills_a_check_that_ignores_term_before_the_gate_exits(self):
+    def interrupted(self, script, *interrupts):
         self.project(check("stubborn", "trap '' TERM; echo $$ > pid; sleep 30"))
-        gate = subprocess.Popen([sys.executable, "-c", GATE, ROUTER], cwd=self.work, env=self.env,
+        gate = subprocess.Popen([sys.executable, "-c", script, ROUTER], cwd=self.work, env=self.env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(gate.communicate)
         self.addCleanup(gate.kill)
@@ -146,12 +146,20 @@ class Gate(Tree):
             self.assertLess(time.monotonic(), deadline, "the check never started")
             time.sleep(0.05)
         check_pid = open(pid_file).read().strip()
-        gate.send_signal(signal.SIGINT)
-        time.sleep(0.5)
-        gate.send_signal(signal.SIGINT)
+        for pause in interrupts:
+            gate.send_signal(signal.SIGINT)
+            time.sleep(pause)
         self.assertEqual(gate.wait(3), 130)
         state = subprocess.run(["ps", "-o", "stat=", "-p", check_pid], capture_output=True, text=True).stdout
         self.assertIn(state.strip()[:1], ("", "Z"), "the check is still alive: %s" % state)
+
+    def test_a_second_interrupt_in_the_grace_kills_a_check_that_ignores_term_before_the_gate_exits(self):
+        self.interrupted(GATE, 0.5, 0)
+
+    def test_a_second_interrupt_just_after_the_term_still_kills_the_check_before_the_gate_exits(self):
+        self.interrupted(GATE.replace("import local_gate;", "import local_gate, os, signal; term = os.killpg; "
+                                      "os.killpg = lambda pid, number: (term(pid, number), number == signal.SIGTERM "
+                                      "and signal.raise_signal(signal.SIGINT));"), 0)
 
     def test_a_nul_byte_in_a_check_runs_no_check_and_one_line_names_the_check(self):
         for bad in ({"run": ["touch", "ran\0"]}, {"run": ["touch", "ran"], "env": {"A": "x\0"}}):
