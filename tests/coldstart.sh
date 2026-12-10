@@ -84,6 +84,13 @@ check() {
 run_lines=$(wc -l < "$out/01-demo-run.out" | tr -d ' ')
 json_lines=$(grep -cE '^[[:space:]]*([][{}]|"[^"]*":)' "$out/01-demo-run.out" || true)
 dash_errors=$(grep -ciE 'error|errno|traceback|no such file|gh_token|denied' "$out/15-factory.out" || true)
+dash_logs=$(grep -E '^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] ' "$out/15-factory.out" | grep -vc 'listening on' || true)
+guided() {
+  for label in "$@"; do
+    [ "$(wc -l < "$out/$label.out" | tr -d ' ')" -eq 2 ] && grep -q 'examples/demo/run.sh' "$out/$label.out" &&
+      grep -q 'heavy host add' "$out/$label.out" || return 1
+  done
+}
 passed=$(awk -F'\t' 'NR > 1 && $1 ~ /^[0-9]/ && $2 == 0' "$out/scoreboard.tsv" | wc -l | tr -d ' ')
 total=$(grep -c . "$cmds")
 
@@ -96,9 +103,19 @@ check 'examples/demo/batch.sh exits 0' [ "$(code 02-demo-batch)" = 0 ]
 check 'every path that examples/demo/batch.sh prints exists after it exits' [ "$(code check-batch-paths)" = 0 ]
 check 'dashboard/factory/server.py answers HTTP 200' grep -q '^200 ' "$out/15-factory.out"
 check "dashboard/factory/server.py starts with no error lines ($dash_errors)" [ "$dash_errors" -eq 0 ]
+check "dashboard/factory/server.py logs nothing but its address at start ($dash_logs)" [ "$dash_logs" -eq 0 ]
+check 'dashboard/factory/server.py --help names --port' grep -q -- '--port' "$out/20-factory-help.out"
+check 'heavy with no command prints the short help and exits 0' sh -c '[ "$1" = 0 ] && grep -q "heavy demo" "$2"' sh \
+  "$(code 06-heavy-noargs)" "$out/06-heavy-noargs.out"
+check 'heavy demo runs the offline demo' sh -c '[ "$1" = 0 ] && grep -q "gate passed" "$2"' sh \
+  "$(code 19-heavy-demo)" "$out/19-heavy-demo.out"
+check 'with no machine, status, where, echo, --local and project add stop in 2 lines that name the next command' \
+  guided 09-heavy-status 10-heavy-where 12-heavy-echo 13-heavy-local-echo 14-project-add
+check 'a failed heavy host add names the offline demo' grep -q 'examples/demo/run.sh' "$out/11-host-add.out"
 check "first-contact commands that exit 0: $passed of $total (at least $min_ok)" [ "$passed" -ge "$min_ok" ]
 if [ "$fail" != 0 ]; then
-  for label in 01-demo-run 02-demo-batch 08-heavy-version 15-factory 16-ciq-help check-batch-paths; do
+  for label in 01-demo-run 02-demo-batch 06-heavy-noargs 08-heavy-version 09-heavy-status 11-host-add 14-project-add \
+    15-factory 16-ciq-help 19-heavy-demo check-batch-paths; do
     printf '\n== %s (exit %s)\n' "$label" "$(code "$label")"
     tail -n 20 "$out/$label.out"
   done

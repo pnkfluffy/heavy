@@ -16,3 +16,5 @@
 16-ciq-help	python3 ciq/ciq.py --help
 17-ciq-status	python3 ciq/ciq.py status
 18-hooks-usage	sh examples/demo/hooks.sh
+19-heavy-demo	heavy demo
+20-factory-help	python3 dashboard/factory/server.py --help
