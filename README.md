@@ -1,7 +1,7 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo/anvil-lockup-dark-512.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/logo/anvil-lockup-light-512.png">
-  <img src="assets/logo/anvil-lockup-light-512.png" alt="Heavy" width="256" height="80">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo/heavy-lockup-dark-512.png">
+  <source media="(prefers-color-scheme: light)" srcset="assets/logo/heavy-lockup-light-512.png">
+  <img src="assets/logo/heavy-lockup-light-512.png" alt="Heavy" width="256" height="80">
 </picture>
 
 ## CI for machines you already own.
