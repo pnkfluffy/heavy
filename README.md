@@ -14,9 +14,9 @@ git clone https://github.com/pnkfluffy/heavy.git && cd heavy
 
 | Try it | Run this in the checkout |
 |---|---|
-| **1 min** · offline demo: gate, bisect and revert on a sample repo | `sh examples/demo/run.sh` |
-| **2 min** · live dashboard replay of a sample fleet | `sh examples/demo/dashboard.sh`, then open http://127.0.0.1:43003/ |
-| **5 min** · add your own machine and run `heavy npm test` on it | `heavy host add` ([setup](#3-add-your-own-machine-5-minutes)) |
+| **1 min** · offline demo: gate, bisect, revert | `sh examples/demo/run.sh` |
+| **2 min** · live dashboard replay | `sh examples/demo/dashboard.sh` and open http://127.0.0.1:43003/ |
+| **5 min** · add your own machine | `heavy host add` ([setup](#3-add-your-own-machine-5-minutes)) |
 
 Rows 1 and 2 need only Git, Python 3.10 or later and a POSIX shell. Row 3 also needs an SSH server on this machine and rsync 3.1 or later. The PR gate also needs `gh`.
 
