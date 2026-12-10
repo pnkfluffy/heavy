@@ -34,7 +34,7 @@ cd ~/code/myapp && heavy project add -- make test && heavy gate   # writes .ci/f
 cd ~/code/myapp && heavy gate --pr-preview                        # the PR gate, previewed here; posts nothing
 ```
 
-With no host added, `heavy <cmd>` runs here directly as your user, the same as typing the command yourself ([details](#before-you-add-a-machine)).
+With no host added, `heavy <cmd>` runs here directly as your user, the same as typing the command yourself. The first run says so once, on stderr ([details](#before-you-add-a-machine)).
 
 **That dashboard:** `python3 dashboard/factory/server.py --sample`, then open `http://127.0.0.1:43002/`.
 
@@ -61,7 +61,7 @@ A `make test` that prints `toy tests ok` gives:
 
 ```text
 $ heavy make test
-[heavy] no host added: `heavy <cmd>` runs here directly as your user, with no SSH; `heavy host add` sets up hosts and ends this notice
+[heavy] no host added: `heavy <cmd>` runs here directly as your user, with no SSH. `heavy host add` adds machines. This notice shows once.
 toy tests ok
 $ heavy gate
 [1/1] test: make test
@@ -70,7 +70,7 @@ toy tests ok
 gate green: 1 check passed in 0.0 s
 ```
 
-- **`heavy <cmd>`** needs no host, SSH, GitHub or config file, and exits with the command's code. The `[heavy]` line goes to stderr, and `-q` leaves it out. Until you add a host, Heavy adds nothing to the command. After that, the same line runs on your least busy machine.
+- **`heavy <cmd>`** needs no host, SSH, GitHub or config file, and exits with the command's code. The `[heavy]` line goes to stderr, and `-q` leaves it out. Later runs print only what the command prints, and `heavy status` and `heavy where` still say where a command runs. Until you add a host, Heavy adds nothing to the command. After that, the same line runs on your least busy machine.
 - **`heavy project add -- <cmd>`** needs a Git repository. It writes `.ci/factory.json`, a gate with that command as its one check, and keeps a file that exists.
 - **`heavy gate`** runs every check of `gate.checks` in the work tree as it is. It exits 0 for `gate green` and 1 for `gate red`. The lines above leave out its header line and the 2 lines after `gate green` that name the next step. `heavy gate --pr-preview` previews the PR gate, as below. `heavy gate --help` has the rest.
 
