@@ -182,6 +182,17 @@ class Gate(Tree):
         self.assertRegex(lines[-2], r"^exit codes: 0 gate green, 1 gate red, 2 no check ran")
         self.assertLessEqual(len(lines), 20)
 
+    def test_an_empty_tree_or_a_limit_that_is_not_a_whole_number_above_zero_stops_with_one_line(self):
+        self.project(check("unit", "touch ran"))
+        cases = {("--tree", ""): "heavy gate: --tree needs a folder, not an empty value"}
+        for limit in ("0", "-5", "x", "1.5", ""):
+            cases[("--limit", limit)] = "heavy gate: --limit needs a whole number of seconds above 0, not %r" % limit
+        for argv, said in cases.items():
+            with self.subTest(argv=argv):
+                run = self.ran([sys.executable, "-c", GATE, ROUTER, *argv], 2, None)
+                self.assertEqual((run.stdout, run.stderr), ("", said + "\n"))
+        self.assertFalse(self.made("ran"))
+
 
 class ThroughHeavy(Tree):
     def setUp(self):
@@ -231,6 +242,15 @@ class ThroughHeavy(Tree):
         demo = self.heavy("--quiet", "demo")
         self.assertRegex(demo, r"(?m)^Done: Heavy checked, planned and ran both stages here")
         self.assertNotIn("a command named", host.stderr + gate + demo)
+
+    def test_a_nul_byte_in_an_argument_is_refused_with_one_line_and_runs_nothing(self):
+        script = HEAVY.replace("*sys.argv[3:]", '*(arg.replace("<NUL>", chr(0)) for arg in sys.argv[3:])')
+        for argv in (["touch", "ran<NUL>"], ["--local", "touch", "ran<NUL>"], ["-q", "to<NUL>uch", "ran"]):
+            with self.subTest(argv=argv):
+                run = self.ran([sys.executable, "-c", script, self.home, ROUTER, *argv], 2, None)
+                self.assertEqual((run.stdout, run.stderr),
+                                 ("", "[heavy] refused: an argument holds a NUL byte, and no command can take one\n"))
+        self.assertEqual(os.listdir(self.work), ["home"])
 
     def test_after_project_add_writes_the_starter_heavy_gate_runs_it(self):
         subprocess.run(["git", "init", "-q", self.work], check=True)

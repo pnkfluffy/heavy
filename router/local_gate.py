@@ -135,12 +135,19 @@ def main(argv):
     parser = argparse.ArgumentParser(prog="heavy gate", usage="heavy gate [--tree DIR] [--limit SECONDS]",
                                      add_help=False)
     parser.add_argument("--tree")
-    parser.add_argument("--limit", type=int, default=LIMIT_S)
+    parser.add_argument("--limit", default=str(LIMIT_S))
     parser.add_argument("-h", "--help", action="store_true")
     args = parser.parse_args(argv)
     if args.help:
         print(__doc__.strip())
         return 0
+    if args.tree == "":
+        print("heavy gate: --tree needs a folder, not an empty value", file=sys.stderr)
+        return 2
+    limit = int(args.limit) if args.limit.strip().isdigit() else 0
+    if limit < 1:
+        print("heavy gate: --limit needs a whole number of seconds above 0, not %r" % args.limit, file=sys.stderr)
+        return 2
     root = os.path.abspath(args.tree) if args.tree else top(os.getcwd())
     path = os.path.join(root, CONFIG)
     plan, problems = read(root)
@@ -170,7 +177,7 @@ def main(argv):
     for index, step in enumerate(steps, 1):
         label = "[%d/%d] %s:" % (index, len(steps), step.id)
         say("%s %s" % (label, shlex.join(step.argv)))
-        results.append(run(step, root, args.limit))
+        results.append(run(step, root, limit))
         say("%s %s" % (label, results[-1].line()))
     failed = [result.step.id for result in results if result.code or result.timed_out]
     took = sum(result.seconds for result in results)

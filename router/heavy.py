@@ -12778,6 +12778,9 @@ def quick_help():
 
 
 def cli():
+    if any("\0" in arg for arg in sys.argv[1:]):
+        sys.stderr.write("[heavy] refused: an argument holds a NUL byte, and no command can take one\n")
+        return 2
     if sys.argv[1:] == ["--version"]:
         print(version_line())
         return 0
