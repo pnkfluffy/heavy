@@ -132,12 +132,23 @@ class EmptyFleet(Home):
         api = dash.api()
         self.assertEqual((api["fleet"], api["queue"]["ok"]), ("live", False))
 
-    def test_an_installed_fleet_file_is_not_an_empty_fleet(self):
+    def test_an_installed_fleet_file_with_no_job_yet_shows_the_floor_under_one_note(self):
         live = self.home / ".config/compute"
         live.mkdir(parents=True)
-        (live / "routing.json").write_text((ROOT / "config/routing.example.json").read_text())
-        dash = Dashboard(self, self.home)
-        self.assertEqual(dash.api()["fleet"], "live")
+        for name, text in (("system.json", '{"version": 1, "hosts": {"box": {"ssh": "box.invalid"}}}'),
+                           ("routing.json", (ROOT / "config/routing.example.json").read_text())):
+            with self.subTest(name=name):
+                (live / name).write_text(text)
+                dash = Dashboard(self, self.home)
+                page = dash.get("/")[1].decode()
+                self.assertNotIn('id="empty"', page)
+                self.assertIn('<p class="fleet">Empty fleet: Heavy has logged no job on this machine yet (the demos '
+                              'and local-only runs are not logged). Sample fleet: <code>%s</code></p>' % SAMPLE, page)
+                self.assertEqual(dash.api()["fleet"], "new")
+                self.assertEqual(dash.stop().splitlines()[1:], [
+                    "Empty fleet: Heavy has logged no job on this machine yet (the demos and local-only runs are not "
+                    "logged).", "Sample fleet: " + SAMPLE])
+                (live / name).unlink()
 
 
 class SampleIsolation(Home):

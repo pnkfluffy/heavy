@@ -1815,15 +1815,15 @@ def heavy_ran():
 
 
 def fleet_state():
-    """The one place that tells the page's fleets apart. "sample": recorded answers (REPLAY). "empty": no Heavy state
-    to read and no installed routing or system file, so nothing is configured and a missing queue is no error.
-    "live": every other home, where a missing queue answer is an error the page shows."""
+    """The one place that tells the page's fleets apart. "sample": recorded answers (REPLAY). "live": Heavy state to
+    read, where a missing queue answer is an error the page shows. "new": an installed routing or system file and no
+    job logged yet. "empty": neither, so nothing is configured and a missing queue is no error."""
     if REPLAY:
         return "sample"
-    installed = os.path.join(config.fleet_config.LIVE_DIR, "routing.json")
-    if heavy_ran() or config.site_config.system().installed_first(installed):
+    if heavy_ran():
         return "live"
-    return "empty"
+    installed = os.path.join(config.fleet_config.LIVE_DIR, "routing.json")
+    return "new" if config.site_config.system().installed_first(installed) else "empty"
 
 
 def sample_command():
@@ -1831,10 +1831,12 @@ def sample_command():
 
 
 def fleet_line(state):
-    """What the page shows above its tabs' views: the sample's one line, the empty state in place of the views, or
-    nothing for a live fleet."""
+    """What the page shows above its tabs' views: the sample's one line, the one line of a new fleet, the empty state
+    in place of the views, or nothing for a live fleet."""
     if state == "sample":
         return '<p class="fleet">%s</p>' % SAMPLE_NOTE
+    if state == "new":
+        return '<p class="fleet">%s Sample fleet: <code>%s</code></p>' % (EMPTY_NOTE, html.escape(sample_command()))
     if state == "empty":
         return EMPTY_PAGE % html.escape(sample_command())
     return ""
@@ -1880,7 +1882,7 @@ def main(argv=None):
     log("listening on http://%s:%d/" % (host, port))
     if REPLAY:
         print("%s Press Ctrl-C to stop." % SAMPLE_NOTE, flush=True)
-    elif fleet_state() == "empty":
+    elif fleet_state() in ("new", "empty"):
         print(EMPTY_NOTE)
         print("Sample fleet: %s" % sample_command(), flush=True)
     srv.serve_forever()
