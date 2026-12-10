@@ -4,13 +4,13 @@
   <img src="assets/logo/anvil-lockup-light-512.png" alt="Heavy" width="256" height="80">
 </picture>
 
-### CI for machines you already own.
+## CI for machines you already own.
 
 Heavy runs your tests, builds and agent jobs on your homelab or small fleet, over plain SSH. No cloud runners needed.
 
-## Quick start
+### Quick start
 
-**You need only Git, Python 3.10 or later and a POSIX shell.** The demos need no SSH server, no GitHub account and no cloud.
+**Needs only Git, Python 3.10 or later and a POSIX shell.** No SSH, GitHub account or cloud.
 
 ```sh
 git clone https://github.com/pnkfluffy/heavy.git && cd heavy
