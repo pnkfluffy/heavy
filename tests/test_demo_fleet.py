@@ -1,0 +1,33 @@
+"""examples/demo/fleet.sh as a stranger runs it: 2 hosts simulated on this machine, offline, in an empty home."""
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class FleetDemo(unittest.TestCase):
+    def test_two_runs_at_once_pick_the_idle_host_both_times_and_leave_no_file(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as tmp:
+            env = {"HOME": home, "TMPDIR": tmp, "PATH": os.environ["PATH"], "LANG": "C.UTF-8",
+                   "COMPUTE_ROUTING_CONFIG": os.path.join(home, "nowhere.json"), "HEAVY_STATE_DIR": home}
+            runs = [subprocess.Popen(["sh", os.path.join(ROOT, "examples", "demo", "fleet.sh")], cwd=home, env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            for run in runs:
+                out, err = run.communicate(timeout=180)
+                self.assertEqual((run.returncode, err), (0, ""), out)
+                lines = out.splitlines()
+                self.assertLessEqual(len(lines), 25, out)
+                self.assertIn("simulated on this machine. Nothing leaves it", lines[0])
+                self.assertEqual([line.split()[0] for line in lines if re.match(r"mini-[ab] \(", line)],
+                                 ["mini-b", "mini-a"], out)
+                self.assertEqual(re.findall(r"Heavy picks (mini-[ab])", out), ["mini-b", "mini-a"])
+                self.assertIn("  heavy host add mini me@mini.local", lines)
+                self.assertNotRegex(out, r"gate passed|batch passed|[{}]|\d\d:\d\d:\d\d")
+            self.assertEqual((os.listdir(home), os.listdir(tmp)), ([], []))
+
+
+if __name__ == "__main__":
+    unittest.main()

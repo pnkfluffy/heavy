@@ -167,6 +167,9 @@ check 'before heavy host add, a second heavy echo prints only hello' sh -c \
   '[ "$1" = 0 ] && [ "$(cat "$2")" = hello ]' sh "$(code check-echo-again)" "$out/check-echo-again.out"
 check './bin/heavy --version from another folder prints the line of heavy --version' sh -c \
   '[ "$1" = 0 ] && cmp -s "$2" "$3"' sh "$(code check-bin-heavy)" "$out/check-bin-heavy.out" "$out/08-heavy-version.out"
+check 'examples/demo/fleet.sh picks the idle host before and after the load flips, in 25 lines or fewer' sh -c \
+  '[ "$1" = 0 ] && [ "$(wc -l < "$2")" -le 25 ] && [ "$(grep -o "^Heavy picks mini-[ab]" "$2" | tr "\n" " ")" = \
+  "Heavy picks mini-b Heavy picks mini-a " ]' sh "$(code 22-demo-fleet)" "$out/22-demo-fleet.out"
 check 'before heavy host add, heavy -q prints only the output of the command and exits with its code' sh -c \
   '[ "$1" = 0 ] && [ "$(cat "$2")" = quiet ]' sh "$(code check-exit-before-add)" "$out/check-exit-before-add.out"
 check 'with no machine, status, where and project add exit 0 and name heavy host add' \
@@ -211,7 +214,7 @@ check 'after heavy project add writes a starter, heavy gate runs its check here 
 check "first-contact commands that exit 0: $passed of $total (at least $min_ok)" [ "$passed" -ge "$min_ok" ]
 if [ "$fail" != 0 ]; then
   for label in 01-demo-run 02-demo-batch 06-heavy-noargs 08-heavy-version 09-heavy-status check-echo-before-add \
-    check-echo-again check-bin-heavy check-exit-before-add 11-host-add 12-heavy-echo \
+    check-echo-again check-bin-heavy 22-demo-fleet check-exit-before-add 11-host-add 12-heavy-echo \
     13-heavy-local-echo check-host-add-again 14-project-add 21-gate \
     15-factory 16-ciq-help 17-ciq-status 18-hooks-usage 19-heavy-demo check-batch-paths check-readme-try \
     check-readme-own-repo check-dashboard-port check-page-empty check-page-sample check-page-demo check-page-data; do
