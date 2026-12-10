@@ -1,12 +1,26 @@
 # Changelog
 
-Heavy is v0 and has no tagged release yet. `main` is the only channel. Config and interfaces can still change.
-This file lists what changed on `main`, newest first. Numbers link to pull requests.
+Heavy is v0. Config and interfaces can still change. `v0.1.0` is the only tag, and `main` is ahead of it: the
+Quick start clones `main`. This file lists what changed on `main`, newest first. Numbers link to pull requests.
 
 ## Unreleased
 
+### Added
+
+- `heavy host add` with no argument adds this machine even when no SSH server answers here. On a machine with no
+  Heavy config, a failed check now adds this machine as a local-only host and exits 0 (was 1): `heavy <cmd>` then
+  runs the command on this machine as the current user, with no SSH and no sandbox. `heavy host add` again
+  re-checks SSH, and any host added over SSH ends local-only mode. With an existing config, and for a named host,
+  nothing changes.
+- `heavy project add -- <cmd>` on a machine with no Heavy config writes the project name into the starter
+  `.ci/factory.json`, so `pipeline/cli.py validate --tree` and `plan gate --tree` accept the file.
+
 ### Changed
 
+- Before any machine is added, `heavy <cmd>` still exits 1, and its hint now names `heavy --local <cmd>` and
+  `heavy host add`.
+- The README shows the path after the demo on the first screen, and states the GitHub scope, the test count per
+  platform, how jobs run in parallel, how to install, and what runs where.
 - The logo files were renamed to `assets/logo/heavy-*`, so the file names match the project name.
 
 ## 2026-12-10
@@ -33,7 +47,7 @@ This file lists what changed on `main`, newest first. Numbers link to pull reque
 - The first five minutes work on an empty machine: `heavy --version`, `ciq.py --help`, both demos and the
   dashboard run with no config. ([#3](https://github.com/pnkfluffy/heavy/pull/3))
 
-## 2026-12-08
+## v0.1.0 (2026-12-08)
 
 ### Added
 
