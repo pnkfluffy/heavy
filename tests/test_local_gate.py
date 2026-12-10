@@ -153,6 +153,14 @@ class Gate(Tree):
         state = subprocess.run(["ps", "-o", "stat=", "-p", check_pid], capture_output=True, text=True).stdout
         self.assertIn(state.strip()[:1], ("", "Z"), "the check is still alive: %s" % state)
 
+    def test_a_nul_byte_in_a_check_runs_no_check_and_one_line_names_the_check(self):
+        for bad in ({"run": ["touch", "ran\0"]}, {"run": ["touch", "ran"], "env": {"A": "x\0"}}):
+            with self.subTest(bad=bad):
+                self.project(check("first", "touch first"), {"id": "unit", **bad})
+                self.assertEqual(self.gate(code=2), ["heavy gate: no check ran: check unit in %s holds a NUL byte, "
+                                                     "which no command can take" % self.config])
+                self.assertEqual(os.listdir(self.work), [".ci"])
+
     def test_a_check_that_passes_over_its_planned_seconds_is_not_stopped_and_says_so(self):
         self.project(check("slow", "sleep 1.2; echo finished", seconds=1))
         lines = self.gate(code=0)
@@ -263,15 +271,6 @@ class ThroughHeavy(Tree):
                 out, err = run.communicate(timeout=120)
                 self.assertEqual((run.returncode, out), (98, ""), err)
                 self.assertIn("[heavy] WARNING: no job host is reachable (checked: box)", err)
-
-    def test_a_nul_byte_in_an_argument_is_refused_with_one_line_and_runs_nothing(self):
-        script = HEAVY.replace("*sys.argv[3:]", '*(arg.replace("<NUL>", chr(0)) for arg in sys.argv[3:])')
-        for argv in (["touch", "ran<NUL>"], ["--local", "touch", "ran<NUL>"], ["-q", "to<NUL>uch", "ran"]):
-            with self.subTest(argv=argv):
-                run = self.ran([sys.executable, "-c", script, self.home, ROUTER, *argv], 2, None)
-                self.assertEqual((run.stdout, run.stderr),
-                                 ("", "[heavy] refused: an argument holds a NUL byte, and no command can take one\n"))
-        self.assertEqual(os.listdir(self.work), ["home"])
 
     def test_after_project_add_writes_the_starter_heavy_gate_runs_it(self):
         subprocess.run(["git", "init", "-q", self.work], check=True)

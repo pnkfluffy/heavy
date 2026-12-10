@@ -167,6 +167,11 @@ def main(argv):
     if not steps:
         say("heavy gate: no check ran: gate.checks of %s is empty, and this command does not run %s" % (path, tests))
         return 2
+    for step in steps:
+        if "\0" in "".join((*step.argv, *step.env, *step.env.values())):
+            say("heavy gate: no check ran: check %s in %s holds a NUL byte, which no command can take"
+                % (step.id, path))
+            return 2
     say("heavy gate: project %s, %s of %s, on this machine directly as your user in the work tree as it is, with no "
         "SSH or GitHub" % (plan["project"], count(len(steps)), path))
     if len(steps) < len(plan["steps"]):
