@@ -135,19 +135,20 @@ check 'dashboard/factory/server.py --help names --port' grep -q -- '--port' "$ou
 sample='python3 dashboard/factory/server.py --sample'
 empty_page() {
   [ "$(code check-page-empty)" = 0 ] && grep -qx "Sample fleet: $sample" "$out/15-factory.out" &&
-    grep -q "<p class=\"fleet\" id=\"empty\">Empty fleet: .*<code>$sample</code></p>" "$out/check-page-empty.out"
+    grep -q '<section id="empty" aria-labelledby="emptyTitle"><h2 id="emptyTitle">No machines yet</h2>' "$out/check-page-empty.out" &&
+    grep -q "<code id=\"sampleCmd\">$sample</code>" "$out/check-page-empty.out"
 }
 sample_page() {
   for label in "$@"; do
     [ "$(code "$label")" = 0 ] && grep -q 'listening on http://127.0.0.1:43002/' "$out/$label.out" &&
       grep -q '<p class="fleet">Sample fleet: recorded data' "$out/$label.out" && grep -q '"jobs":\[{' "$out/$label.out" &&
-      ! grep -q '<p class="fleet" id="empty"' "$out/$label.out" || return 1
+      ! grep -q '<section id="empty"' "$out/$label.out" || return 1
   done
 }
 live_page() {
-  [ "$(code check-page-data)" = 0 ] && ! grep -q '<p class="fleet"' "$out/check-page-data.out"
+  [ "$(code check-page-data)" = 0 ] && ! grep -q -e '<p class="fleet"' -e '<section id="empty"' "$out/check-page-data.out"
 }
-check 'with no Heavy job logged, the dashboard names the --sample command at start and in one line of its page' empty_page
+check 'with no Heavy job logged, the dashboard names the --sample command at start and in the empty state of its page' empty_page
 check 'server.py --sample and examples/demo/dashboard.sh serve the recorded sample fleet on port 43002 and say so' \
   sample_page check-page-sample check-page-demo
 check 'with a Heavy job log, the dashboard page has no empty or sample line' live_page

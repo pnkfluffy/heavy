@@ -83,6 +83,11 @@ SAMPLE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "examples", "demo"
 SAMPLE_NOTE = "Sample fleet: recorded data, not live data from this machine."
 EMPTY_NOTE = ("Empty fleet: Heavy has logged no job on this machine yet (the demos and local-only runs are not "
               "logged).")
+EMPTY_PAGE = ('<section id="empty" aria-labelledby="emptyTitle"><h2 id="emptyTitle">No machines yet</h2>'
+              '<p>This is normal on a new machine: hosts and jobs show here once Heavy runs a job on a host over SSH.</p>'
+              '<p class="lab">See a recorded sample fleet</p><div class="cmd"><code id="sampleCmd">%s</code>'
+              '<button type="button" id="copySample">Copy</button></div>'
+              '<p class="lab">Add a machine</p><div class="cmd"><code>heavy host add</code></div></section>')
 
 QUEUE_EVERY, QUEUE_LIMIT = 5, 10
 HOSTS_EVERY = 5
@@ -1608,8 +1613,8 @@ def served():
     """The last snapshot plus served_at and build_err, so the page ages a body the build loop could not replace (F1)."""
     with LOCK:
         body, err = S["built"], S.get("build_err")
-    extra = json.dumps({"served_at": time.time(), **({"build_err": err} if err else {}),
-                        **({"empty": True} if empty_fleet() else {})}, separators=(",", ":")).encode()
+    extra = json.dumps({"served_at": time.time(), **({"build_err": err} if err else {}), "fleet": fleet_state()},
+                       separators=(",", ":")).encode()
     return extra if body.strip() == b"{}" else body[:-1] + b"," + extra[1:]
 
 
@@ -1750,7 +1755,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         p = self.path.split("?", 1)[0]
         if p in ("/", "/index.html"):
-            page = PAGE.replace("<!--@FLEET-->", fleet_line(), 1)
+            page = PAGE.replace("<!--@FLEET-->", fleet_line(fleet_state()), 1)
             return self.send(200, page.replace("/*@DATA*/null", served().decode().replace("</", "<\\/")).encode())
         if p == "/factory/api":
             return self.send(200, served(), "application/json")
@@ -1794,22 +1799,29 @@ def heavy_ran():
     return any(os.path.exists(path) for path in (HEAVY_LOG, HEAVY_LOG + ".1", CIQ_SOCK))
 
 
-def empty_fleet():
-    """True when the page has nothing to show: no recorded answer to serve and no Heavy state to read."""
-    return not REPLAY and not heavy_ran()
+def fleet_state():
+    """The one place that tells the page's fleets apart. "sample": recorded answers (REPLAY). "empty": no Heavy state
+    to read and no installed routing or system file, so nothing is configured and a missing queue is no error.
+    "live": every other home, where a missing queue answer is an error the page shows."""
+    if REPLAY:
+        return "sample"
+    installed = os.path.join(config.fleet_config.LIVE_DIR, "routing.json")
+    if heavy_ran() or config.site_config.system().installed_first(installed):
+        return "live"
+    return "empty"
 
 
 def sample_command():
     return "python3 %s --sample" % os.path.relpath(os.path.join(HERE, "server.py"))
 
 
-def fleet_line():
-    """The one line of the page for a fleet that is not live: the sample, or a home where Heavy never ran."""
-    if REPLAY:
+def fleet_line(state):
+    """What the page shows above its tabs' views: the sample's one line, the empty state in place of the views, or
+    nothing for a live fleet."""
+    if state == "sample":
         return '<p class="fleet">%s</p>' % SAMPLE_NOTE
-    if empty_fleet():
-        return '<p class="fleet" id="empty">%s Sample fleet: <code>%s</code></p>' % (
-            EMPTY_NOTE, html.escape(sample_command()))
+    if state == "empty":
+        return EMPTY_PAGE % html.escape(sample_command())
     return ""
 
 
@@ -1855,7 +1867,7 @@ def main(argv=None):
     log("listening on http://%s:%d/" % (host, port))
     if REPLAY:
         print("%s Press Ctrl-C to stop." % SAMPLE_NOTE, flush=True)
-    elif empty_fleet():
+    elif fleet_state() == "empty":
         print(EMPTY_NOTE)
         print("Sample fleet: %s" % sample_command(), flush=True)
     srv.serve_forever()

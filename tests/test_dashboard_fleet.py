@@ -2,6 +2,7 @@
 temporary folder, and the tests read only what it serves and prints."""
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -74,7 +75,13 @@ class Dashboard:
                 return e.code, e.read()
 
     def api(self):
-        return json.loads(self.get("/factory/api")[1])
+        """The first /factory/api answer that has a built snapshot (the build loop's first pass can be pending)."""
+        deadline = time.time() + 30
+        while True:
+            answer = json.loads(self.get("/factory/api")[1])
+            if "stations" in answer or time.time() > deadline:
+                return answer
+            time.sleep(0.3)
 
     def stop(self):
         """Stop the server; its start text."""
@@ -97,6 +104,42 @@ class Home(unittest.TestCase):
             stream.writelines(rows)
 
 
+SAMPLE = "python3 dashboard/factory/server.py --sample"
+
+
+class EmptyFleet(Home):
+    def test_a_new_machine_gets_one_calm_empty_state(self):
+        dash = Dashboard(self, self.home)
+        status, page = dash.get("/")
+        self.assertEqual(status, 200)
+        found = re.search(r'<section id="empty" aria-labelledby="emptyTitle">(.*?)</section>', page.decode())
+        self.assertIsNotNone(found, "no empty state")
+        self.assertEqual(re.findall(r"<(h2|p|code|button)\b[^>]*>([^<]*)<", found.group(1)), [
+            ("h2", "No machines yet"),
+            ("p", "This is normal on a new machine: hosts and jobs show here once Heavy runs a job on a host over SSH."),
+            ("p", "See a recorded sample fleet"), ("code", SAMPLE), ("button", "Copy"),
+            ("p", "Add a machine"), ("code", "heavy host add")])
+        self.assertEqual(dash.api()["fleet"], "empty")
+        out = dash.stop()
+        self.assertIn("Sample fleet: %s\n" % SAMPLE, out)
+        self.assertEqual(re.findall(r"^\d\d:\d\d:\d\d (.*)$", out, re.M),
+                         ["listening on http://127.0.0.1:%d/" % dash.port])
+
+    def test_a_machine_with_a_job_log_shows_a_missing_queue_as_an_error(self):
+        self.write_jobs(job_row("a", time.time() - 100))
+        dash = Dashboard(self, self.home)
+        self.assertFalse(b'id="empty"' in dash.get("/")[1], "the page shows the empty state")
+        api = dash.api()
+        self.assertEqual((api["fleet"], api["queue"]["ok"]), ("live", False))
+
+    def test_an_installed_fleet_file_is_not_an_empty_fleet(self):
+        live = self.home / ".config/compute"
+        live.mkdir(parents=True)
+        (live / "routing.json").write_text((ROOT / "config/routing.example.json").read_text())
+        dash = Dashboard(self, self.home)
+        self.assertEqual(dash.api()["fleet"], "live")
+
+
 class Rotation(Home):
     def test_a_rotated_job_log_keeps_the_page_live(self):
         self.write_jobs(job_row("a", time.time() - 100))
@@ -105,7 +148,7 @@ class Rotation(Home):
         log_rotation.rotate(str(self.jobs), 0)
         self.assertFalse(self.jobs.exists())
         self.assertFalse(b'id="empty"' in dash.get("/")[1], "the page shows the empty state after the rotation")
-        self.assertFalse(dash.api().get("empty"))
+        self.assertEqual(dash.api()["fleet"], "live")
 
 
 if __name__ == "__main__":
