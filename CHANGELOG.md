@@ -30,6 +30,11 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   `heavy host add`.
 - The README shows the path after the demo on the first screen, and states the GitHub scope, the test count per
   platform, how jobs run in parallel, how to install, and what runs where.
+- The README is shorter and follows one path after the demo: `heavy host add` and your own command, then more
+  machines and the PR gate. One line links `heavy` onto your `PATH`. The README names one dashboard command and
+  port, says that `validate` and `plan gate` are dry runs, and lists what Heavy does not do. The two step headings
+  changed, so links to `#3-add-this-machine-2-minutes` and `#4-add-another-machine-and-gate-prs-5-minutes` now open
+  the top of the page.
 - The logo files were renamed to `assets/logo/heavy-*`, so the file names match the project name.
 
 ## 2026-12-10
