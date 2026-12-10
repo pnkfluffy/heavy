@@ -17,6 +17,9 @@ A routing or site file reads the `system.json` in its own directory.
   the environment variable.
 - **Site config:** `COMPUTE_SITE_CONFIG`, then `config/site.json` in the checkout, then `~/.config/compute/site.json`.
 
+Once `system.json` exists, `heavy config show` prints the effective routing config, one leaf per line, and
+`heavy config sources` adds the layer of each. Before that, both exit 1.
+
 ## Alerts and agent hooks (optional)
 
 - **Alerts:** `router/mini_watch.py` reports a host down, drive and Docker incidents, and a stalled watcher through

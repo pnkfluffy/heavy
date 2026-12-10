@@ -114,7 +114,7 @@ cd ~/code/myapp && heavy where make test    # names the pick, runs nothing
 cd ~/code/myapp && heavy make test          # runs there, streams the output back
 ```
 
-Any address that SSH reaches works: a `.local` name, an IP address, or a VPN name. The other machine needs an SSH server, Git, rsync 3.1 or later and `/usr/bin/python3`, and SSH to it must work with no prompt. Turn on Remote Login (macOS: System Settings > General > Sharing) or `sudo apt install openssh-server` (Ubuntu), and add your public key to its `~/.ssh/authorized_keys`. `~/.ssh/config` must exist here, even empty.
+Any SSH address works: a `.local` name, an IP or a VPN name. The other machine needs an SSH server, Git, rsync 3.1 or later and `/usr/bin/python3`, and SSH to it must work with no prompt. Turn on Remote Login (macOS: System Settings > General > Sharing) or `sudo apt install openssh-server` (Ubuntu), and add your public key to its `~/.ssh/authorized_keys`. `~/.ssh/config` must exist here, even empty.
 
 `heavy host add mini me@mini.local` prints:
 
@@ -132,7 +132,7 @@ mini (compute class, heavy kind, 2 cpus: measured idle 7.00 cores)
 
 `busy%` is the largest of CPU use, memory use and load. `caller-copy` is a job copy on this machine, without SSH. The last line is the pick.
 
-**This machine.** `heavy host add` alone checks this machine over SSH at `localhost`. If a check fails and no Heavy config exists, this machine becomes a **local-only host** (exit 0) that runs jobs with no SSH, until you add a host over SSH. Run it again to list the failed checks. For a named host, each failed check prints a `fix:` line and nothing is written. Heavy syncs the work tree into `~/compute-router.noindex` on the picked host.
+**This machine.** `heavy host add` alone checks this machine over SSH at `localhost`. If a check fails with no Heavy config, this machine becomes a **local-only host** (exit 0) that runs jobs with no SSH until you add an SSH host. Run it again to list the failed checks. With a config, or for a named host, each failed check prints a `fix:` line, nothing is written, and it exits 1. Heavy syncs the work tree into `~/compute-router.noindex` on the picked host.
 
 ### Gate a GitHub PR
 
@@ -147,7 +147,7 @@ git push
 gh auth setup-git
 ```
 
-`heavy project add` reads the repository from `origin` (or takes `OWNER/REPO`) and writes its ID, default branch and your `gh` login (as `pushers` and `gate_publisher`) to `~/.config/compute/system.json`. Commit `.ci/factory.json`: the gate reads it from the PR's base branch.
+`heavy project add` reads the repository from `origin` (or takes `OWNER/REPO`) and writes its ID and default branch to `~/.config/compute/system.json`. If `pushers` is empty, your `gh` login becomes `pushers`, and `gate_publisher` too if unset. Commit `.ci/factory.json`: the gate reads it from the PR's base branch.
 
 Then start the gate in the Heavy checkout with `python3 gh-tools/pr_gate.py run`. It checks open PRs every 60 seconds and posts the `ci-cd/gate` status. `pr_gate.py tick --pr N` makes one pass, and `pr_gate.py status N` shows the recorded status. `gh auth setup-git` lets Git fetch private repositories. `systemd/cr-pr-gate.service` is an example unit for the loop. The gate runs a PR only under the rules of [PR gate trust](SECURITY.md#pr-gate-trust). In v0, you start a post-merge batch by hand there, with `python3 pipeline/cli.py batch --repo ~/code/myapp`.
 
@@ -236,14 +236,14 @@ flowchart LR
 
 ## Configuration
 
-Fleet configuration lives in `~/.config/compute/` under the passwd home. `heavy config show` prints the effective routing config.
+Fleet configuration lives in `~/.config/compute/` under the passwd home.
 
 - `system.json`: the fleet settings. `heavy host add` and `heavy project add` fill `hosts`, `projects`, `pushers` and `gate_publisher`. Schema: `config/system.schema.json`. Four-host template: `config/system.example.json`.
 - `routing.json` (optional): lanes, admission thresholds, cleanup caps, and provider settings. An omitted key uses its default (`config/defaults.json`, else the code default). Template: `config/routing.example.json`.
 - `site.json` (optional): site-specific values. Without it, Heavy uses the neutral values of `config/site.example.json` with the keys of `system.json`.
 - `.ci/factory.json`: lives in each repository and defines its gate checks.
 
-[docs/configuration.md](docs/configuration.md) has the lookup order, alerts, agent hooks, gate credentials, caller state and environment variables.
+Larger fleets, the lookup order, `heavy config show`, alerts, agent hooks, gate credentials, caller state and environment variables are in [docs/configuration.md](docs/configuration.md).
 
 ### Outside runners (optional)
 
@@ -265,7 +265,7 @@ Fleet configuration lives in `~/.config/compute/` under the passwd home. `heavy 
 ## Terms
 
 - **CI.** Running a project's checks on each change: in Heavy, the gate before a merge and the batch after it.
-- **Gate (PR gate).** The short check on each eligible pull request before it merges. It posts the `ci-cd/gate` status. `heavy gate` runs its checks on this machine.
+- **Gate (PR gate).** The short check on each eligible pull request before it merges. `heavy gate` runs its checks on this machine.
 - **Batch (post-merge batch).** The long suites, run on the branch tip for every landing since the last green commit.
 - **Bisect.** The search through those landings for the one that turned a test red.
 - **Revert.** A commit that undoes that landing. It lands only if every batch suite passes on it.
