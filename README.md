@@ -71,7 +71,7 @@ gate green: 1 check passed in 0.0 s
 
 - **`heavy <cmd>`** needs no host, SSH, GitHub or config file, and exits with the command's code. The `[heavy]` line goes to stderr, and `-q` leaves it out. Until you add a host, Heavy adds nothing to the command. After that, the same line runs on your least busy machine.
 - **`heavy project add -- <cmd>`** needs a Git repository. It writes `.ci/factory.json`, a gate with that command as its one check, and keeps a file that exists.
-- **`heavy gate`** runs every check of `gate.checks` in the work tree as it is. It exits 0 for `gate green` and 1 for `gate red`. The lines above leave out its header line and the `next:` line after `gate green`. `heavy gate --help` has the rest.
+- **`heavy gate`** runs every check of `gate.checks` in the work tree as it is. It exits 0 for `gate green` and 1 for `gate red`. The lines above leave out its header line and the 2 lines after `gate green` that name the next step. `heavy gate --help` has the rest.
 
 ### Wire your own repo
 
@@ -132,7 +132,7 @@ mini (compute class, heavy kind, 2 cpus: measured idle 7.00 cores)
 
 `busy%` is the largest of CPU use, memory use and load. `caller-copy` is a job copy on this machine, without SSH. The last line is the pick.
 
-**This machine.** `heavy host add` alone checks this machine over SSH at `localhost`. If a check fails, it exits 0 and this machine becomes a **local-only host**, where `heavy <cmd>` runs directly as your user, with no SSH. Run `heavy host add` again to list each failed check. Any host added over SSH ends local-only mode.
+**This machine.** `heavy host add` alone checks this machine over SSH at `localhost`. If a check fails on a machine with no Heavy config, it exits 0 and this machine becomes a **local-only host**, where `heavy <cmd>` runs directly as your user, with no SSH. With a config, it exits 1. Run `heavy host add` again to list each failed check. Any host added over SSH ends local-only mode.
 
 `heavy host add` makes one `ssh -o BatchMode=yes` call. For a named host, it prints a `fix:` line for each failed check and writes nothing. `--replace` changes the address of a name, and `--offers browser` marks a host for browser jobs. Heavy syncs the work tree into `~/compute-router.noindex` on the picked host and copies back the results you request.
 

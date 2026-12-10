@@ -39,17 +39,19 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   `heavy status` and `heavy where` say that a command runs here directly as your user, with no SSH.
 - `heavy gate` is now in the help of a machine that has a Heavy config: one line in `heavy` and `heavy --help`,
   and its usage in `heavy help all`. No other line of those texts changed.
-- The words for a run with no SSH changed in every output: "runs here directly as your user, with no SSH" (was
-  "runs here as you, with no SSH and no sandbox"). `heavy host add`, `heavy status`, `heavy where`, the no-host
-  notice and the first line of `heavy gate` use them. `SECURITY.md` and the README `Security` section still state
-  that Heavy adds no sandbox.
+- `heavy host add`, `heavy status`, `heavy where` and the no-host notice say "runs here directly as your user,
+  with no SSH" (was "runs here as you, with no SSH and no sandbox"). The first line of `heavy gate` says "on this
+  machine directly as your user ..., with no SSH or GitHub" (was "as you ..., with no SSH, GitHub or sandbox").
+  `heavy gate --help` keeps its "no sandbox" sentence. The README still states that Heavy adds no sandbox: in
+  `Security`, in "What Heavy does not do" and in its "Says what runs as whom" point.
 - After `gate green`, and after `heavy project add -- <cmd>` on a machine with no Heavy config, the hint names the
   command that adds another machine, `heavy host add NAME USER@ADDR`.
 - The dashboard page of a machine with no fleet is one plain state: "No machines yet", the `--sample` command with
   a copy button, and `heavy host add`. The red "No queue answer" line and the placeholder hosts show only when the
-  machine has a queue, a job log or an installed config.
+  machine has a queue, a job log or an installed config. With an installed config and no job yet, the page and the
+  start text show the one-line empty-fleet note, as before.
 - `python3 dashboard/factory/server.py --sample` serves recorded data only. It reads no job log, no installed
-  config and no queue of this machine, and the Machines tab says that it is not part of the sample.
+  config and no queue of this machine, runs no command, and the Machines tab says that it is not part of the sample.
 - The dashboard replay port changed: `sh examples/demo/dashboard.sh` now runs `server.py --sample` and listens on
   43002 (was 43003). `--port` or the `PORT` variable changes it.
 - On a machine with no Heavy config and no host added, `heavy <cmd>` now runs the command on this machine as the
@@ -70,11 +72,16 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 
 ### Fixed
 
-- A second Ctrl-C in the 5 s grace of `heavy gate` now kills a check that ignores `SIGTERM`. Exit 130.
-- On a machine with no Heavy config, `heavy host`, `heavy project`, `heavy -q gate` and `heavy -q demo` reach
-  Heavy's own command (was: a program of that name ran). `heavy host` prints its usage and exits 2.
-- `heavy gate --tree ""`, `heavy gate --limit 0` (or a negative or non-number) and a NUL byte in an argument each
+- A second Ctrl-C while `heavy gate` stops a check now kills a check that ignores `SIGTERM`, also when it comes
+  right after the `SIGTERM`. Exit 130.
+- On a machine with no Heavy config or a local-only host, `host`, `project`, `demo` and `gate` reach Heavy's own
+  command also after `-q`, `--quiet` or `-e NAME=VALUE` (was: a program of that name ran). `heavy host` prints its
+  usage and exits 2. With `--local`, the program of that name runs, as before. With a fleet, nothing changed: only
+  `heavy host add`, `heavy project add`, `heavy demo` and `heavy gate` are Heavy's own commands there.
+- `heavy gate --tree ""` and `heavy gate --limit 0` (or a negative number, or a value that is not a whole number)
   stop with one line and exit 2 (was: the current folder, a check started and stopped at once, a traceback).
+- A check whose `run` or `env` in `.ci/factory.json` holds a NUL byte stops `heavy gate` before any check runs, with
+  one line that names the check, and exit 2 (was: a traceback).
 - The dashboard no longer shows the empty-fleet state between a rotation of `jobs.log` and the next job.
 - One test called `communicate()` on a stdin that Heavy had closed. It failed on the system Python 3.12 of Ubuntu
   24.04, and now passes there.
