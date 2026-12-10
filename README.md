@@ -48,8 +48,6 @@ The demos run on this machine without SSH, a GitHub account, or a queue. Run the
 
 The first demo validates the sample project, plans the gate, and runs its checks. Each step prints one line. Look for `gate passed` and `batch passed`. Add `--json` to see the raw plans. The second demo plants a red merge, bisects it, reverts it, and runs a handback hook. Look for `hook: event=reverted` and `batch passed`. Add `--proof DIR` to keep its proof report in `DIR`. After you link `heavy` (step 3.3), `heavy demo` runs the first demo from any folder.
 
-Bug reports and general fixes are welcome; an agent reviews and merges them.
-
 #### Wire your own repo
 
 Heavy reads one file per repository, `.ci/factory.json`. This is the smallest one, a gate with one check:
@@ -247,6 +245,10 @@ A routing or site file reads the `system.json` in its own directory.
 ## Security
 
 `heavy` runs the commands its caller gives it on your hosts. Read [SECURITY.md](SECURITY.md) before giving anyone access.
+
+## Contributing
+
+Bug reports and general fixes are welcome; an agent reviews and merges them.
 
 ## License
 
