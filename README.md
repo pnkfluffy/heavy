@@ -18,7 +18,7 @@ sh examples/demo/run.sh
 sh examples/demo/batch.sh
 ```
 
-**1 min:** `run.sh` prints `gate passed`, `batch.sh` prints `batch passed`. **2 min:** [gate your own repo](#your-own-repo-2-minutes), no setup. **5 min:** [add a machine](#add-machines-5-minutes).
+**1 min:** `gate passed`, the PR status it would post, then `batch passed`. **2 min:** [gate your own repo](#your-own-repo-2-minutes), no setup. **5 min:** [add a machine](#add-machines-5-minutes).
 
 <img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" height="360" alt="The Heavy dashboard: a broken merge is caught, bisected and reverted">
 
