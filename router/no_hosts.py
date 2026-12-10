@@ -22,7 +22,8 @@ import sys
 NOTHING, LOCAL_ONLY, FLEET = "nothing added", "local-only", "fleet"
 RECORD = "local-only.json"
 OWN_WORDS = ("status", "where", "help", "log", "mirrors", "gate-capacity", "long-report", "config-check", "config",
-             "seed-marker", "host", "project", "demo", "gate")
+             "seed-marker")
+HEAVY_WORDS = ("host", "project", "demo", "gate")
 ISOLATION = "runs here directly as your user, with no SSH"
 TEXT = {
     NOTHING: {"status": "no host added: `heavy <cmd>` " + ISOLATION,
@@ -64,10 +65,9 @@ def say(*lines):
     sys.stderr.write("".join("[heavy] %s\n" % line for line in lines))
 
 
-def local_job(args):
-    """(argv, env, silent) of a command that runs here, or None: an option of the fleet router, no command, or one
-    of heavy's own words without --local."""
-    env, local, quiet = dict(os.environ), False, False
+def leading(args):
+    """(rest, env, local, quiet) after the leading options of a run here, or None at any other option."""
+    args, env, local, quiet = list(args), {}, False, False
     while args and args[0].startswith("-"):
         option = args.pop(0)
         if option == "--local":
@@ -79,9 +79,27 @@ def local_job(args):
             env[key] = value
         else:
             return None
+    return args, env, local, quiet
+
+
+def own_command(args):
+    """(argv, env) of heavy's own command after those options and without --local, or None."""
+    parsed = leading(args)
+    if parsed is None or parsed[2] or not parsed[0] or parsed[0][0] not in HEAVY_WORDS:
+        return None
+    return parsed[0], parsed[1]
+
+
+def local_job(args):
+    """(argv, env, silent) of a command that runs here, or None: an option of the fleet router, no command, or one
+    of heavy's own words without --local."""
+    parsed = leading(args)
+    if parsed is None:
+        return None
+    args, env, local, quiet = parsed
     if not args or not local and (args[0] in OWN_WORDS or args[0].startswith("__")):
         return None
-    return args, env, local or quiet
+    return args, {**os.environ, **env}, local or quiet
 
 
 def run_here(args, env):

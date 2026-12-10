@@ -12786,8 +12786,11 @@ def cli():
         return 0
     import no_hosts
     state = no_hosts.state(os.path.dirname(INSTALLED_CONFIG), configured())
-    args = sys.argv[2:] if sys.argv[1:2] in (["-q"], ["--quiet"]) else sys.argv[1:]
-    if args[:1] in (["host"], ["project"]):              # the system file of a new fleet: no config read
+    args, own = sys.argv[1:], state != no_hosts.FLEET and no_hosts.own_command(sys.argv[1:])
+    if own:
+        args = own[0]
+        os.environ.update(own[1])
+    if args[:2] in (["host", "add"], ["project", "add"]) or own and args[0] in ("host", "project"):
         import onboard
         return onboard.main(args, state)
     if args[:1] == ["demo"]:

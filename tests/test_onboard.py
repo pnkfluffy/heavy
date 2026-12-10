@@ -257,7 +257,8 @@ class LocalOnlyHost(Onboard):
 
     def test_with_no_fleet_heavy_runs_a_command_here_but_never_one_of_its_own_words(self):
         with open(os.path.join(ROOT, "router", "heavy.py"), encoding="utf-8") as stream:
-            own = set(re.findall(r'args\[:[12]\] (?:==|in) \(?\["([a-z][a-z-]*)"', stream.read()))
+            found = set(re.findall(r'args\[:[12]\] (?:==|in) \(?\["([a-z][a-z-]*)"', stream.read()))
+        own = found - set(onboard.no_hosts.HEAVY_WORDS)
         self.assertGreaterEqual(own, {"log", "config", "status", "where", "long-report"})
         local_only, nothing = onboard.no_hosts.LOCAL_ONLY, onboard.no_hosts.NOTHING
 

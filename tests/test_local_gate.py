@@ -225,7 +225,7 @@ class ThroughHeavy(Tree):
             json.dump({"version": 1, "hosts": {"box": {"ssh": "box.invalid"}}}, stream)
         green("fleet")
 
-    def test_with_no_config_heavy_words_after_quiet_and_a_bare_noun_never_run_a_program_of_that_name(self):
+    def programs(self):
         tools = os.path.join(self.work, "bin")
         os.makedirs(tools)
         for name in ("host", "gate", "demo"):
@@ -233,14 +233,36 @@ class ThroughHeavy(Tree):
                 stream.write("#!/bin/sh\necho a command named %s ran\n" % name)
             os.chmod(os.path.join(tools, name), 0o755)
         self.env["PATH"] = tools + os.pathsep + self.env["PATH"]
-        host = self.ran([sys.executable, "-c", HEAVY, self.home, ROUTER, "host"], 2, None)
-        self.assertEqual(host.stdout, "")
-        self.assertTrue(host.stderr.startswith("usage: heavy host "), host.stderr)
-        gate = self.heavy("-q", "gate", "--tree", DEMO)
-        self.assertRegex(gate, r"(?m)^gate green: 1 check passed")
-        demo = self.heavy("--quiet", "demo")
-        self.assertRegex(demo, r"(?m)^Done: Heavy checked, planned and ran both stages here")
-        self.assertNotIn("a command named", host.stderr + gate + demo)
+
+    def test_with_no_config_heavy_words_after_its_leading_options_never_run_a_program_of_that_name(self):
+        self.programs()
+        for argv in (["host"], ["host", "x"], ["-e", "A=1", "host", "example.com"]):
+            with self.subTest(argv=argv):
+                host = self.ran([sys.executable, "-c", HEAVY, self.home, ROUTER, *argv], 2, None)
+                self.assertEqual(host.stdout, "")
+                self.assertTrue(host.stderr.startswith("usage: heavy host "), host.stderr)
+        for argv in (["-q", "gate"], ["-q", "-q", "gate"], ["-e", "A=1", "gate"]):
+            with self.subTest(argv=argv):
+                self.assertRegex(self.heavy(*argv, "--tree", DEMO), r"(?m)^gate green: 1 check passed")
+        for argv in (["--quiet", "demo"], ["-q", "-q", "demo"]):
+            with self.subTest(argv=argv):
+                demo = self.heavy(*argv)
+                self.assertRegex(demo, r"(?m)^Done: Heavy checked, planned and ran both stages here")
+                self.assertNotIn("a command named", demo)
+        self.assertEqual(self.heavy("--local", "gate"), "a command named gate ran\n")
+
+    def test_with_a_fleet_a_heavy_word_after_an_option_or_a_bare_noun_goes_to_the_fleet_as_before(self):
+        self.programs()
+        with open(os.path.join(self.compute, "system.json"), "w", encoding="utf-8") as stream:
+            json.dump({"version": 1, "hosts": {"box": {"ssh": "box.invalid"}}}, stream)
+        runs = {argv: subprocess.Popen([sys.executable, "-c", HEAVY, self.home, ROUTER, *argv], cwd=DEMO,
+                                       env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for argv in (("host", "-t", "mx", "example.com"), ("-q", "gate"), ("-e", "A=1", "demo"))}
+        for argv, run in runs.items():
+            with self.subTest(argv=argv):
+                out, err = run.communicate(timeout=120)
+                self.assertEqual((run.returncode, out), (98, ""), err)
+                self.assertIn("[heavy] WARNING: no job host is reachable (checked: box)", err)
 
     def test_a_nul_byte_in_an_argument_is_refused_with_one_line_and_runs_nothing(self):
         script = HEAVY.replace("*sys.argv[3:]", '*(arg.replace("<NUL>", chr(0)) for arg in sys.argv[3:])')
