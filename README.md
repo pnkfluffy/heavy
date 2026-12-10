@@ -10,7 +10,7 @@ Heavy runs your tests, builds and agent jobs on machines you own, two at home or
 
 ### Quick start
 
-**Needs only Git, Python 3.10 or later and a POSIX shell.** No SSH, cloud or account. Later, the PR gate uses GitHub and `gh`.
+**Needs only Git, Python 3.10 or later and a POSIX shell.** No SSH, cloud or account. Only the PR gate needs GitHub and `gh`.
 
 ```sh
 git clone https://github.com/pnkfluffy/heavy.git && cd heavy
@@ -26,7 +26,7 @@ sh examples/demo/batch.sh
 
 **Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can still change. Every PR runs 2,077 Python tests on Linux and again on macOS. Apache-2.0, so change any part of it to fit your fleet.
 
-**Install.** Clone, then link one file onto your `PATH` ([step 3](#3-add-this-machine-2-minutes)). Heavy is Python standard library plus POSIX `sh`, with nothing to build. `main` is ahead of the only tag, `v0.1.0` ([changelog](CHANGELOG.md)).
+**Install.** Clone, then link one file onto your `PATH` ([step 3](#3-add-this-machine-2-minutes)). Heavy is Python standard library plus POSIX `sh`, with nothing to build. WSL2 and ARM64 Linux are not in CI. `main` is ahead of the only tag, `v0.1.0` ([changelog](CHANGELOG.md)).
 
 **Cost.** GitHub lists its hosted runners at $0.006 per minute for Linux 2-core and $0.062 for macOS ([pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing), December 2026). Heavy adds no per-minute charge: a job costs its power.
 
@@ -35,7 +35,7 @@ sh examples/demo/batch.sh
 - **Runs each job on your least busy machine.** `heavy npm test` picks a host from live CPU, memory and disk, syncs the work tree over SSH and rsync, and streams the output back.
 - **Runs many jobs at once.** Jobs run in parallel across hosts, as many per host as its memory and disk limits allow, and the optional queue adds CPU-based admission. Heavy does not cache build outputs between jobs.
 - **Gates PRs fast, then finds and reverts a bad merge.** A short gate lands the PR. The post-merge batch runs the long suites; when it is red, Heavy bisects it and reverts the culprit.
-- **Fits any repository.** `heavy <cmd>` and the demos work in any folder or Git repository, on any Git host. The PR gate uses GitHub and `gh`.
+- **Fits any repository.** `heavy <cmd>` and the demos work in any folder or Git repository, on GitLab or any other Git host.
 - **Keeps you in control.** Jobs use your own SSH keys, and `heavy host add` never accepts a host key for you. See [what runs where](#security).
 
 **Next steps.** [Add this machine](#3-add-this-machine-2-minutes) with no SSH server. SSH is needed only for [other machines and the PR gate](#4-add-another-machine-and-gate-prs-5-minutes).
@@ -44,9 +44,9 @@ sh examples/demo/batch.sh
 
 ### 1. Offline demo (1 minute)
 
-The demos run on this machine, from the checkout, without SSH, a GitHub account, or a queue.
+Both demos run on this machine, from the checkout.
 
-The first demo validates the sample project, plans the gate, and runs its checks. The second plants a red merge, bisects it, and reverts it.
+The first validates the sample project, plans the gate, and runs its checks. The second plants a red merge, bisects it, and reverts it.
 
 #### Wire your own repo
 
@@ -203,7 +203,7 @@ Install Node.js 22 or later to include the watcher tests. The script skips them 
 
 ## What it needs
 
-- **Platforms:** Linux and macOS, tested in CI on every PR. Windows through WSL2 and Linux on ARM64 are not in CI.
+- **Platforms:** Linux and macOS, tested in CI on every PR. Windows through WSL2 and Linux on ARM64 are not in CI. Heavy has nothing to compile.
 - **Caller and job hosts:** SSH, Git, rsync 3.1 or later, and `/usr/bin/python3`. A local-only host needs only `/usr/bin/python3`.
 - **macOS:** Install Homebrew rsync. Heavy checks `/opt/homebrew/bin/rsync` before `/usr/bin/rsync` on the caller, and SSH must find Homebrew rsync on each macOS job host.
 - **GitHub PR gate:** A GitHub repository and the `gh` CLI.
