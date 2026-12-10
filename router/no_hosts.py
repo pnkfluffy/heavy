@@ -3,6 +3,7 @@ import shlex
 import sys
 
 NEXT = "run it on this machine: heavy --local %s    add a host: heavy host add"
+OWN_COMMANDS = ("config", "gate-capacity", "log", "mirrors")
 
 
 def say(*lines):
@@ -23,6 +24,12 @@ def local_job(args):
         else:
             return None
     return (args, env, quiet) if local and args else None
+
+
+def local_command(args):
+    job = local_job(["--local", *args])
+    if job and job[0][0] not in OWN_COMMANDS:
+        return "heavy --local " + shlex.join(args)
 
 
 def run_here(args, env, quiet):

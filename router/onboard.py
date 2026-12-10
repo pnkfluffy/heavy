@@ -66,9 +66,11 @@ def shown(path):
     return "~/" + path[len(home):] if path.startswith(home) else path
 
 
-def no_machine(system_path):
+def no_machine(system_path, local=None):
     fix = "run `heavy host add` first (needs an SSH server here)" if system_path == SYSTEM else (
         "write it (template: config/system.example.json)")
+    if local:
+        fix = "`%s` runs it on this machine now; for a real host, %s" % (local, fix)
     return ("stopped: no machine added yet (%s is missing)\n"
             "next: %s, or try the offline demo: sh %s" % (shown(system_path), fix, shown(DEMO)))
 

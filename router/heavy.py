@@ -12785,9 +12785,11 @@ def cli():
     try:
         return main()
     except site_config.system().NoConfig as error:
+        import no_hosts
         import onboard
         raise SystemExit(onboard.tagged(onboard.no_machine(
-            os.path.join(os.path.dirname(error.filename), site_config.system().NAME))))
+            os.path.join(os.path.dirname(error.filename), site_config.system().NAME),
+            no_hosts.local_command(sys.argv[1:]))))
     finally:
         if watchdog_fd is not None:
             os.close(watchdog_fd)

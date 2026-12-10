@@ -6,6 +6,8 @@ checkout's config/ or in ~/.config/compute/. SystemDefaults checks the built-in 
 routing.json keeps the never-sync lists, a host offer makes its class, and a set key keeps its value."""
 import json
 import os
+import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -167,13 +169,18 @@ class MinimalFleet(unittest.TestCase):
         self.assertEqual(got["host"], "box")
 
     def test_without_any_config_heavy_says_why_it_stopped_and_what_to_run_next(self):
-        result = self.run_here("cli", "sh", "-c", "true", code=1)
+        result = self.run_here("cli", "-e", "WORD=a b", "sh", "-c", 'test "$WORD" = "a b"', code=1)
         self.assertEqual(result.stdout, "")
         stopped, next_step = result.stderr.splitlines()
         self.assertRegex(stopped, r"^\[heavy\] stopped: no machine added yet \(.*system\.json is missing\)$")
+        first = re.match(r"\[heavy\] next: `heavy (--local .+)` runs it on this machine now; ", next_step)
+        self.assertEqual(self.run_here("cli", *shlex.split(first.group(1))).stdout, "")
         self.assertIn("`heavy host add`", next_step)
         self.assertIn("try the offline demo: sh ", next_step)
         self.assertTrue(next_step.endswith("examples/demo/run.sh"), next_step)
+        for words in (["log"], ["config", "show"], ["--lane", "gate", "true"], ["--local"]):
+            self.assertRegex(self.run_here("cli", *words, code=1).stderr.splitlines()[1],
+                             r"^\[heavy\] next: run `heavy host add` first ")
         self.assertIn("heavy demo", self.run_here("cli").stdout)
         self.assertIn("--single-attempt", self.run_here("cli", "help", "all").stdout)
 
