@@ -23,9 +23,31 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   at its planned `seconds`. It works before any machine is added. The word `gate` is now Heavy's own:
   `heavy --local gate` runs a command of that name. After `heavy project add -- <cmd>` writes a starter file on a
   machine with no Heavy config, its `next:` line names `heavy gate` (was `heavy --local <cmd>`).
+- `heavy install [--force] [--no-profile]` links `~/.local/bin/heavy` to `router/heavy.py` of the checkout you ran
+  it from, through any path. It replaces an old link to another Heavy checkout and keeps any other file there
+  unless you give `--force`. When `~/.local/bin` is not on `PATH`, it adds one marked line to the start file of
+  your login shell (`~/.zshrc` for zsh; for bash `~/.bashrc` on Linux, and on macOS the first of
+  `~/.bash_profile` and `~/.bash_login`, else `~/.profile`; `~/.profile` for any other shell) and prints the
+  `export` for the current shell. `--no-profile` only prints the line. A second run changes nothing and says so.
+  The word `install` is now Heavy's own, with a fleet too, and with no fleet also after `-q`, `--quiet` or
+  `-e NAME=VALUE`: `heavy --local install ...` runs the program of that name.
+- `heavy gate --pr-preview [--base REF]` previews the PR gate on this machine: it merges `HEAD` into the base in a
+  clean copy, reports a merge conflict as the verdict, selects the checks with the PR gate's selection for the
+  merge diff (every check when `HEAD` is the base), runs a failed check once more, and prints `gate green` or
+  `gate red` and the `ci-cd/gate` status it would post. Nothing is posted; no GitHub, token or SSH host is needed.
+  The clean copy is removed on every exit, Ctrl-C included. Exit 0 green, 1 red or conflict, 2 no check ran.
+  It takes `--limit` as `heavy gate` does, and refuses a check that holds a NUL byte before any check runs.
+- `heavy install` and `heavy gate --pr-preview` each have one line in `heavy help all`, and in the short help of a
+  machine with no Heavy config.
 
 ### Changed
 
+- After `gate green`, `heavy gate` prints 2 new lines: `next:` names `heavy gate --pr-preview`, and the second
+  says that the real PR gate needs GitHub and an SSH host (`heavy host add NAME USER@ADDR`, `heavy project add`).
+- The text of a PR gate status (`ci-cd/gate` description and state) is built by `gate_state.status_detail` and
+  `gate_state.commit_state`, so `pr_gate.py` and `heavy gate --pr-preview` print the same text. No output changes.
+- The README "Your own repo" block starts with `./router/heavy.py install` (was a `mkdir`, `ln` and `export`
+  line) and ends with `heavy gate --pr-preview`.
 - The README Quick start is one line that clones Heavy and runs the first demo, then one line for the batch demo.
 - The README says that a run with no host, or on a local-only host, runs here directly as your user, the same as
   typing the command yourself. It states the CI platforms (x86_64 Ubuntu, arm64 macOS) and that the suite also
