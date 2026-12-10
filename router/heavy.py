@@ -11068,7 +11068,7 @@ def _main():
             k, v = args.pop(0).split("=", 1); extra_env[k] = v
         elif a in ("-q", "--quiet"): QUIET = True
         elif not gate.parse(a, args):
-            raise SystemExit("[heavy] unknown option %s (see heavy --help)" % a)
+            raise SystemExit("[heavy] unknown option %s (see heavy help all)" % a)
     # HEAVY_PROBE_RUN=1 is --probe-run for a probe that starts heavy through another tool
     probe_run = probe_run or os.environ.get("HEAVY_PROBE_RUN") == "1"
     _INFRA_ATTEMPT["single_attempt"] = single_attempt = gate.single_attempt
@@ -12743,7 +12743,7 @@ Start here:
   heavy project add -- npm test   gate the GitHub repository of this checkout with that command
 
 More: heavy help all (every command and option), heavy --version
-Dashboard: python3 dashboard/factory/server.py --port 43002"""
+Dashboard: python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)"""
 
 
 def version_line():

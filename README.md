@@ -158,7 +158,7 @@ The web dashboard shows your hosts, active jobs, and PR status in a browser. Sta
 python3 "$heavy_src/dashboard/factory/server.py"
 ```
 
-Open `http://127.0.0.1:43002/`. Use `--port PORT` (default `43002`, or the `PORT` variable) and `--host ADDR` (default `127.0.0.1`) to listen elsewhere; `--help` lists both. It reads your fleet from `~/.config/compute/system.json`. The **Factory** tab displays the live PR gate and merge batch flow shown in the GIF above. Tab 3, **Time river**, plots every finished job on a timeline (host, start, end, and result) from `~/.local/share/compute-router/jobs.log`, where `heavy` appends one line per job.
+Open `http://127.0.0.1:43002/`. Use `--port PORT` (default `43002`, or the `PORT` variable) and `--host ADDR` (default `127.0.0.1`, or `CIF_BIND` when set) to listen elsewhere; `--help` lists both. It reads your fleet from `~/.config/compute/system.json`. The **Factory** tab displays the live PR gate and merge batch flow shown in the GIF above. Tab 3, **Time river**, plots every finished job on a timeline (host, start, end, and result) from `~/.local/share/compute-router/jobs.log`, where `heavy` appends one line per job.
 
 On a machine where Heavy has not run a job yet, the page stays empty and the server says so at start. The [dashboard replay](#2-live-dashboard-replay-2-minutes) shows a sample fleet instead.
 

@@ -1801,7 +1801,7 @@ def main(argv=None):
                                      "For a sample fleet with no setup, run: sh examples/demo/dashboard.sh")
     parser.add_argument("--host", default=config.listen_host(), help="address to bind (default: %(default)s)")
     parser.add_argument("--port", type=int, default=PORT,
-                        help="port to listen on (default: %(default)s, or $PORT when set)")
+                        help="port to listen on (default: %(default)s; the PORT variable changes it)")
     args = parser.parse_args(argv)
     host, port = args.host, args.port
     if REPLAY:

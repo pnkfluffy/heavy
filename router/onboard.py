@@ -55,7 +55,10 @@ def system():
 
 
 def shown(path):
-    near = os.path.relpath(path)
+    try:
+        near = os.path.relpath(path)
+    except OSError:
+        near = ".."
     if not near.startswith(".."):
         return near
     home = site_config.REAL_HOME.rstrip("/") + "/"
@@ -63,9 +66,10 @@ def shown(path):
 
 
 def no_machine(system_path):
+    fix = "run `heavy host add` first (needs an SSH server here)" if system_path == SYSTEM else (
+        "write it (template: config/system.example.json)")
     return ("stopped: no machine added yet (%s is missing)\n"
-            "next: run `heavy host add` first (needs an SSH server here), or try the offline demo: sh %s"
-            % (shown(system_path), shown(DEMO)))
+            "next: %s, or try the offline demo: sh %s" % (shown(system_path), fix, shown(DEMO)))
 
 
 def tagged(text):
