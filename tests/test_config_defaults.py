@@ -166,11 +166,16 @@ class MinimalFleet(unittest.TestCase):
         self.assertFalse(got["queue_optional"])
         self.assertEqual(got["host"], "box")
 
-    def test_without_any_config_heavy_says_what_to_do_in_one_line(self):
+    def test_without_any_config_heavy_says_why_it_stopped_and_what_to_run_next(self):
         result = self.run_here("cli", "sh", "-c", "true", code=1)
         self.assertEqual(result.stdout, "")
-        self.assertRegex(result.stderr, r"^\[heavy\] no Heavy config: [^\n]*heavy host add[^\n]*\n$")
-        self.assertIn("usage", self.run_here("cli", "--help").stdout.lower())
+        stopped, next_step = result.stderr.splitlines()
+        self.assertRegex(stopped, r"^\[heavy\] stopped: no machine added yet \(.*system\.json is missing\)$")
+        self.assertIn("`heavy host add`", next_step)
+        self.assertIn("try the offline demo: sh ", next_step)
+        self.assertTrue(next_step.endswith("examples/demo/run.sh"), next_step)
+        self.assertIn("heavy demo", self.run_here("cli").stdout)
+        self.assertIn("--single-attempt", self.run_here("cli", "help", "all").stdout)
 
     def test_the_gate_reads_the_system_publisher_and_no_example_project(self):
         self.write(minimal("box", pushers=["octo", "cat"], gate_publisher="cat",

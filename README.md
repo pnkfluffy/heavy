@@ -1,42 +1,75 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo/anvil-lockup-dark-512.png">
   <source media="(prefers-color-scheme: light)" srcset="assets/logo/anvil-lockup-light-512.png">
-  <img src="assets/logo/anvil-lockup-light-512.png" alt="Heavy" width="256" height="80">
+  <img src="assets/logo/anvil-lockup-light-512.png" alt="Heavy" width="192" height="60">
 </picture>
 
 # Heavy
 
-Heavy is a local-first CI router, PR gate, and post-merge bisect/revert runner over plain SSH and rsync on machines you already own. When coding agents open dozens of PRs a day, renting cloud runners gets expensive fast and waiting on full test suites before every merge stalls everything. Heavy picks a host from live CPU, memory, and disk readings, runs fast pre-merge checks before landing, runs full suites after merge, and automatically bisects and reverts broken merges.
-
-![Heavy dashboard catching a broken merge in the post-merge batch, bisecting the culprit, and reverting it while new PRs keep landing](../../releases/download/media/demo-bisect-revert.gif)
-
-*A broken merge caught in the post-merge batch, bisected automatically, and reverted without blocking new PRs.*
-
-**Status (v0):** Config and interfaces can still change, and there is no support promise. I maintain Heavy for my own setup. General bug fixes and PRs are welcome (an agent reviews and merges them). If you run it seriously, fork it and tune it to your own machines and bottlenecks.
-
-## Quick start
-
-Work through these three steps in order and stop once you have what you need.
-
-| Step | Time | You get | You need |
-|---|---|---|---|
-| 1. Local demos | 1 minute | gate, batch, bisect, revert, and handback on a sample repository | Git, Python 3.10 or later, a POSIX shell |
-| 2. One machine or a home LAN | 5 minutes | `heavy <cmd>` on your own hosts and a GitHub PR gate | an SSH server on this machine (Heavy reaches it at `localhost`), SSH, rsync, `gh` |
-| 3. Shared fleet | optional | one queue (`ciq`) for many callers and agents | step 2 |
-
-### Step 1. Run the local demos (1 minute)
-
-Clone Heavy and run the demos. They run locally without SSH, a GitHub account, or a queue.
+Heavy is CI for machines you already own. I built it for repositories where coding agents open dozens of PRs a day.
 
 ```sh
 git clone https://github.com/pnkfluffy/heavy.git && cd heavy
+```
+
+| What Heavy replaces | 60-second demo, then your own machine |
+|---|---|
+| **Rented CI runners.** Jobs run on the least busy machine you own, over SSH and rsync. | **1 min** · offline demo: gate, bisect, revert<br>`sh examples/demo/run.sh` |
+| **Full suites before every merge.** A fast gate lands the PR; full suites run after merge. | **2 min** · live dashboard replay<br>`sh examples/demo/dashboard.sh` and open http://127.0.0.1:43003/ |
+| **Hunting a bad merge by hand.** Heavy bisects the batch and reverts the culprit. | **5 min** · add your own machine<br>`heavy host add` ([setup](#3-add-your-own-machine-5-minutes)) |
+
+The demos need only Git, Python 3.10 or later and a POSIX shell. Adding your own machine also needs an SSH server on it and rsync 3.1 or later. The PR gate also needs `gh`.
+
+<img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" width="640" alt="Heavy dashboard catching a broken merge in the post-merge batch, bisecting the culprit, and reverting it while new PRs keep landing">
+
+*A broken merge caught in the post-merge batch, bisected automatically, and reverted while new PRs keep landing.*
+
+**Status: v0.** I built Heavy for my own machines and maintain it for that setup. Config and interfaces can still change, and there is no support promise. Bug reports and general fixes are welcome; an agent reviews and merges them. Heavy is Apache-2.0, so change any part of it to fit your fleet.
+
+## Quick start
+
+### 1. Offline demo (1 minute)
+
+The demos run on this machine without SSH, a GitHub account, or a queue. Run them from the checkout:
+
+```sh
 sh examples/demo/run.sh
 sh examples/demo/batch.sh
 ```
 
-The first demo validates the sample project, plans the gate, and runs its checks. Each step prints one line. Look for `gate passed` and `batch passed`. Add `--json` to see the raw plans. The second demo plants a red merge, bisects it, reverts it, and runs a handback hook. Look for `hook: event=reverted` and `batch passed`. Add `--proof DIR` to keep its proof report in `DIR`. Run `python3 pipeline/cli.py batch --help` to see the same command for your own repository.
+The first demo validates the sample project, plans the gate, and runs its checks. Each step prints one line. Look for `gate passed` and `batch passed`. Add `--json` to see the raw plans. The second demo plants a red merge, bisects it, reverts it, and runs a handback hook. Look for `hook: event=reverted` and `batch passed`. Add `--proof DIR` to keep its proof report in `DIR`. After you link `heavy` (step 3.3), `heavy demo` runs the first demo from any folder.
 
-### Step 2. Run jobs on one machine or a home LAN (5 minutes)
+#### Wire your own repo
+
+Heavy reads one file per repository, `.ci/factory.json`. This is the smallest one, a gate with one check:
+
+```json
+{
+  "version": 2, "project": "myapp", "type": "direct",
+  "gate": {"checks": [{"id": "test", "run": ["make", "test"]}]}
+}
+```
+
+Put your own test command in `run`, then check the file and see the gate plan, still with no SSH:
+
+```sh
+python3 pipeline/cli.py validate --tree ~/code/myapp
+python3 pipeline/cli.py plan gate --tree ~/code/myapp
+```
+
+`heavy project add -- CMD` (below) writes this file for you. For a post-merge batch with bisect and revert, set `"type": "batch"` and add `batch.suites`. [examples/demo/.ci/factory.json](examples/demo/.ci/factory.json) is a full example, and the [config schema](pipeline/engine/schema/factory.v2.schema.json) describes every key. Run `python3 pipeline/cli.py batch --help` to run a batch on your own repository.
+
+### 2. Live dashboard replay (2 minutes)
+
+```sh
+sh examples/demo/dashboard.sh
+```
+
+Open `http://127.0.0.1:43003/`. You see a sample fleet with jobs at each station. The page serves a recorded answer (`CIF_REPLAY` mode) and reads no live data. Press Ctrl-C to stop. The [Dashboard](#dashboard) section starts the same page on your own fleet.
+
+### 3. Add your own machine (5 minutes)
+
+This step runs `heavy <cmd>` on this machine, a home LAN, or both, and gates GitHub PRs.
 
 Plain LAN SSH works directly with `user@<host>.local` or `user@<LAN IP>`. Tailscale or WireGuard is optional; you only need a VPN when your machines sit on different networks (for example, a laptop you take outside).
 
@@ -60,7 +93,7 @@ Heavy needs no other config file or environment variable. It picks a host from l
 
 #### Gate a GitHub PR
 
-Enroll a repository and start the gate. Run these commands in the same shell as step 2.3, inside a checkout of your GitHub repository:
+Enroll a repository and start the gate. Run these commands in the same shell as step 3.3, inside a checkout of your GitHub repository:
 
 ```sh
 cd ~/code/myapp
@@ -95,10 +128,10 @@ To enable a post-merge batch, set `"type": "batch"` and `batch.suites` in `.ci/f
 Device A is where you write code. Device B is an always-on Mac mini or Linux box.
 
 - **Device A** runs `heavy <cmd>`. Add Device B with `heavy host add deviceb me@deviceb.local`. Heavy syncs the work tree to Device B over SSH, runs the build or test there, and streams output back.
-- **Device B** runs CI. Run step 2.3 and `heavy project add` on Device B, then start `pr_gate.py run` there so PR gates keep running when Device A sleeps.
-- When jobs from Device A and gates on Device B share Device B, add `ciq` on Device B (step 3).
+- **Device B** runs CI. Run step 3.3 and `heavy project add` on Device B, then start `pr_gate.py run` there so PR gates keep running when Device A sleeps.
+- When jobs from Device A and gates on Device B share Device B, add [`ciq`](#share-the-fleet-between-many-agents-optional-ciq) on Device B.
 
-### Step 3. Share the fleet between many agents (optional `ciq`)
+### Share the fleet between many agents (optional `ciq`)
 
 Add the queue when more than one caller or coding agent sends jobs to the same hosts. `ciq` gives each waiting job a turn by lane and age. Run it on one controller host:
 
@@ -125,9 +158,9 @@ The web dashboard shows your hosts, active jobs, and PR status in a browser. Sta
 python3 "$heavy_src/dashboard/factory/server.py"
 ```
 
-Open `http://127.0.0.1:43002/`. It reads your fleet from `~/.config/compute/system.json`. The **Factory** tab displays the live PR gate and merge batch flow shown in the GIF above. Tab 3, **Time river**, plots every finished job on a timeline (host, start, end, and result) from `~/.local/share/compute-router/jobs.log`, where `heavy` appends one line per job.
+Open `http://127.0.0.1:43002/`. Use `--port PORT` (default `43002`, or the `PORT` variable) and `--host ADDR` (default `127.0.0.1`, or `CIF_BIND` when set) to listen elsewhere; `--help` lists both. It reads your fleet from `~/.config/compute/system.json`. The **Factory** tab displays the live PR gate and merge batch flow shown in the GIF above. Tab 3, **Time river**, plots every finished job on a timeline (host, start, end, and result) from `~/.local/share/compute-router/jobs.log`, where `heavy` appends one line per job.
 
-On a machine where Heavy has not run a job yet, the page stays empty and the server says so at start. To see a sample fleet with jobs at each station, run `sh examples/demo/dashboard.sh` and open `http://127.0.0.1:43003/`. It serves a recorded answer (`CIF_REPLAY` mode) and reads no live data.
+On a machine where Heavy has not run a job yet, the page stays empty and the server says so at start. The [dashboard replay](#2-live-dashboard-replay-2-minutes) shows a sample fleet instead.
 
 ## Tests
 

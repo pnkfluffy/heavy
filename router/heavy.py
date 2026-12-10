@@ -10957,8 +10957,8 @@ def _main():
         return config_show.main(sys.modules[__name__], args[1:])
     if args[:1] == ["seed-marker"]:
         return cmd_seed_marker(args[1:])
-    if args and args[0] in ("-h", "--help", "help"):
-        print(__doc__)
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__ if args[1:2] == ["all"] else QUICK_HELP)
         return 0
     cfg = load_cfg()
     refresh_copy_hygiene(cfg)
@@ -11068,7 +11068,7 @@ def _main():
             k, v = args.pop(0).split("=", 1); extra_env[k] = v
         elif a in ("-q", "--quiet"): QUIET = True
         elif not gate.parse(a, args):
-            raise SystemExit("[heavy] unknown option %s (see heavy --help)" % a)
+            raise SystemExit("[heavy] unknown option %s (see heavy help all)" % a)
     # HEAVY_PROBE_RUN=1 is --probe-run for a probe that starts heavy through another tool
     probe_run = probe_run or os.environ.get("HEAVY_PROBE_RUN") == "1"
     _INFRA_ATTEMPT["single_attempt"] = single_attempt = gate.single_attempt
@@ -11091,7 +11091,7 @@ def _main():
             job_queue_lane({}) == "release" or is_release(declared_kind, os.environ)):
         raise SystemExit("[heavy] the release lane cannot run locally on %s" % AGENT_HOME_HOST)
     if not args:
-        print(__doc__)
+        print(QUICK_HELP)
         return 2
     if forced_host == AGENT_HOME_HOST and strict_host and not caller_worker:
         # A strict pin asks for a job on that host. The agents' home host takes no jobs, and only an agent's own
@@ -12728,6 +12728,24 @@ def where_watchdog():
     return write_fd
 
 
+QUICK_HELP = """heavy - run builds and tests on the least busy machine you own, over SSH.
+
+usage: heavy <command...>
+
+Start here:
+  heavy demo                      try Heavy offline in 1 minute: no SSH, no config, no account
+  heavy host add                  add this machine (needs an SSH server here, Git and rsync)
+  heavy host add NAME USER@ADDR   add another machine you reach over SSH
+  heavy npm test                  run any command on the best host: heavy <cmd...>
+  heavy where npm test            show which host would run it, and run nothing
+  heavy status                    load, memory and running jobs on every host
+  heavy log 20                    the last 20 jobs
+  heavy project add -- npm test   gate the GitHub repository of this checkout with that command
+
+More: heavy help all (every command and option), heavy --version
+Dashboard: python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)"""
+
+
 def version_line():
     """The one-line version for `heavy --version`: the commits of the VERSION file beside router/."""
     try:
@@ -12745,6 +12763,9 @@ def cli():
     if sys.argv[1:3] in (["host", "add"], ["project", "add"]):   # the system file of a new fleet: no config read
         import onboard
         return onboard.main(sys.argv[1:])
+    if sys.argv[1:2] == ["demo"]:
+        import onboard
+        os.execv("/bin/sh", ["sh", onboard.DEMO, *sys.argv[2:]])
     if sys.argv[1:2] == ["runner-spec"]:
         if len(sys.argv) != 3:
             sys.exit("usage: heavy runner-spec HOST")
@@ -12754,7 +12775,9 @@ def cli():
     try:
         return main()
     except site_config.system().NoConfig as error:
-        raise SystemExit("[heavy] " + error.strerror)
+        import onboard
+        raise SystemExit(onboard.tagged(onboard.no_machine(
+            os.path.join(os.path.dirname(error.filename), site_config.system().NAME))))
     finally:
         if watchdog_fd is not None:
             os.close(watchdog_fd)

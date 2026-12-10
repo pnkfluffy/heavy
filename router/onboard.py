@@ -30,6 +30,7 @@ import site_config
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 CLI = os.path.join(os.path.dirname(HERE), "pipeline", "cli.py")
+DEMO = os.path.join(os.path.dirname(HERE), "examples", "demo", "run.sh")
 SYSTEM = os.path.join(site_config.REAL_HOME, ".config", "compute", "system.json")
 SSH = "/usr/bin/ssh"
 SSH_CONFIG = os.path.join(site_config.REAL_HOME, ".ssh", "config")
@@ -51,6 +52,28 @@ class Refused(Exception):
 
 def system():
     return site_config.system()
+
+
+def shown(path):
+    try:
+        near = os.path.relpath(path)
+    except OSError:
+        near = ".."
+    if not near.startswith(".."):
+        return near
+    home = site_config.REAL_HOME.rstrip("/") + "/"
+    return "~/" + path[len(home):] if path.startswith(home) else path
+
+
+def no_machine(system_path):
+    fix = "run `heavy host add` first (needs an SSH server here)" if system_path == SYSTEM else (
+        "write it (template: config/system.example.json)")
+    return ("stopped: no machine added yet (%s is missing)\n"
+            "next: %s, or try the offline demo: sh %s" % (shown(system_path), fix, shown(DEMO)))
+
+
+def tagged(text):
+    return "\n".join("[heavy] " + line for line in str(text).splitlines() or [""])
 
 
 def rsync_fix(line, where):
@@ -125,7 +148,9 @@ def host_add(args):
     fixes += filter(None, [local_rsync_fix()])
     if fixes:
         print("\n".join(fixes))
-        raise Refused("%s not added: fix the lines above, then run this command again" % name)
+        raise Refused("%s not added: fix the lines above, then run this command again\n"
+                      "no SSH server yet? try the offline demo: sh %s"
+                      % (name, shown(DEMO)))
     row = {"ssh": target, "os": kind}
     if args.offers:
         row["offers"] = [offer.strip() for offer in args.offers.split(",") if offer.strip()]
@@ -257,7 +282,7 @@ def gh_login():
 
 def project_add(args):
     if not os.path.isfile(SYSTEM):
-        raise Refused("no %s: run `heavy host add` first" % SYSTEM)
+        raise Refused(no_machine(SYSTEM))
     read_system()
     root = git(os.getcwd(), "rev-parse", "--show-toplevel")
     if root is None:
@@ -330,5 +355,5 @@ def main(argv):
         return args.func(args)
     except (Refused, ValueError, OSError, RuntimeError, TypeError, AttributeError) as error:
         sys.stdout.flush()
-        print("[heavy] %s" % error, file=sys.stderr)
+        print(tagged(error), file=sys.stderr)
         return 1

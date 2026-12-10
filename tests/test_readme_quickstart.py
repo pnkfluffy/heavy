@@ -145,6 +145,18 @@ class ReadmeQuickStartTest(unittest.TestCase):
         self.assertIn("Add the Heavy gate", log)
         self.assertIn(".ci/factory.json", log)
 
+    def test_the_wire_your_own_repo_file_is_a_valid_gate(self):
+        found = re.search(r"#### Wire your own repo\n.*?```json\n(.*?)\n```", self.readme, re.S)
+        app = os.path.join(self.home, "code", "myapp")
+        os.makedirs(os.path.join(app, ".ci"))
+        with open(os.path.join(app, ".ci", "factory.json"), "w", encoding="utf-8") as stream:
+            stream.write(found.group(1))
+        result = self.sh(block(self.readme, "Put your own test command in `run`"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("valid: ", result.stdout)
+        self.assertEqual([step["run"] for step in json.loads(result.stdout[result.stdout.index("{"):])["steps"]],
+                         [["make", "test"]])
+
     def test_the_ciq_step_names_the_routing_file_with_one_key(self):
         found = re.search(r"Then write `~/.config/compute/routing.json` with one key:\n\n```json\n(.*?)\n```",
                           self.readme, re.S)
