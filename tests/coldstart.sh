@@ -67,7 +67,8 @@ awk '/^```sh$/ { inside = 1; next } /^```/ { if (inside && found) exit; inside =
   inside { sub(/^git clone [^ ]+ && cd heavy && /, ""); sub(/^ +/, "") }
   inside && !/^git clone / && !/^cd heavy$/ { print; if ($0 == "sh examples/demo/run.sh") found = 1 }' \
   "$root/README.md" > "$box/src/heavy/try.sh"
-run check-readme-try 'cat try.sh && grep -qx "sh examples/demo/run.sh" try.sh && sh -eu try.sh'
+run check-readme-try 'cat try.sh && grep -qx "sh examples/demo/run.sh" try.sh && grep -qx "sh examples/demo/batch.sh" try.sh &&
+  grep -qx "sh examples/demo/fleet.sh" try.sh && sh -eu try.sh'
 awk '/^### Your own repo / { found = 1 } found && /^```sh$/ { inside = 1; next } inside && /^```/ { exit } inside' \
   "$root/README.md" > "$box/src/heavy/own.sh"
 run check-readme-own-repo 'mkdir -p "$HOME/code/myapp" && git init -q "$HOME/code/myapp" &&

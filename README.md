@@ -15,6 +15,7 @@ Heavy runs your tests, builds and agent jobs on machines you own, two at home or
 ```sh
 git clone https://github.com/pnkfluffy/heavy.git && cd heavy && sh examples/demo/run.sh
 sh examples/demo/batch.sh
+sh examples/demo/fleet.sh
 ```
 
 **1 min:** `sh examples/demo/run.sh` prints `gate passed`. **2 min:** [run and gate your own repo](#your-own-repo-2-minutes), no setup. **5 min:** [add a second machine](#add-machines-5-minutes).
@@ -126,6 +127,8 @@ For a post-merge batch, set `"type": "batch"` and add `batch.suites`, as in [exa
 ## Add machines (5 minutes)
 
 A fleet of two is this machine and one more over SSH. Heavy probes both and runs each job on the host with the most idle CPU cores and enough free memory and disk.
+
+`sh examples/demo/fleet.sh` is the offline dry run of this path, with 2 hosts on this machine. Heavy's real `heavy where` placement code runs, and only the SSH answers of the 2 hosts (CPU count, busy cores, memory, disk) are simulated.
 
 ```text
 laptop$ heavy make test
