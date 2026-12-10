@@ -23,7 +23,7 @@ NOTHING, LOCAL_ONLY, FLEET = "nothing added", "local-only", "fleet"
 RECORD = "local-only.json"
 OWN_WORDS = ("status", "where", "help", "log", "mirrors", "gate-capacity", "long-report", "config-check", "config",
              "seed-marker")
-HEAVY_WORDS = ("host", "project", "demo", "gate")
+HEAVY_WORDS = ("host", "project", "demo", "gate", "install")
 ISOLATION = "runs here directly as your user, with no SSH"
 TEXT = {
     NOTHING: {"status": "no host added: `heavy <cmd>` " + ISOLATION,

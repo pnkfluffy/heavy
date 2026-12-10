@@ -18,6 +18,7 @@ usage: heavy [opts] <cmd...>        run on the best host (compute class unless t
                      write a starter .ci/factory.json (router/onboard.py)
        heavy gate [--tree DIR] [--limit SECONDS]  run the checks of .ci/factory.json here, now: no SSH, no GitHub
                      (router/local_gate.py; `heavy gate --help` for the exit codes)
+       heavy install [--force] [--no-profile]  link ~/.local/bin/heavy to this checkout and put it on your PATH
 opts:  --probe-run     run a diagnostic without cached capability exclusions or a derived Git base
        --retry-infra N  retry other infrastructure failures up to N times (or COMPUTE_RETRY_INFRA).
                         SSH loss before a command result gets one attempt on a different host.
@@ -12754,6 +12755,7 @@ DASHBOARD_HELP = ("python3 dashboard/factory/server.py in the Heavy checkout (--
                   "http://127.0.0.1:43002/)")
 RUN_HELP = ("run any command on the best host: heavy <cmd...>",
             "run any command, on this machine until you add an SSH host: heavy <cmd...>")
+INSTALL_HELP = "  heavy install                   link heavy into ~/.local/bin and put it on your PATH\n"
 
 
 def version_line():
@@ -12774,7 +12776,8 @@ def configured():
 def quick_help():
     if configured():
         return QUICK_HELP
-    return QUICK_HELP.replace(*HOST_ADD_HELP).replace(*RUN_HELP).replace(*DASHBOARD_HELP)
+    return (QUICK_HELP.replace(*HOST_ADD_HELP).replace(*RUN_HELP).replace(*DASHBOARD_HELP)
+            .replace("\n\nMore:", "\n" + INSTALL_HELP + "\nMore:"))
 
 
 def cli():
@@ -12793,6 +12796,9 @@ def cli():
     if args[:1] == ["demo"]:
         import onboard
         os.execv("/bin/sh", ["sh", onboard.DEMO, *args[1:]])
+    if args[:1] == ["install"]:
+        import install
+        return install.main(args[1:])
     if args[:1] == ["gate"]:
         import local_gate
         return local_gate.main(args[1:])

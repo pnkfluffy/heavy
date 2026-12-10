@@ -315,6 +315,18 @@ class ThroughHeavy(Tree):
                 self.assertEqual((run.returncode, run.stdout), (98, "the fleet router got: %s\n" % " ".join(argv)),
                                  run.stderr)
 
+    def test_with_no_config_install_after_leading_options_is_heavys_and_local_runs_a_program_of_that_name(self):
+        tools = os.path.join(self.work, "bin")
+        os.makedirs(tools)
+        with open(os.path.join(tools, "install"), "w", encoding="utf-8") as stream:
+            stream.write("#!/bin/sh\necho a command named install ran\n")
+        os.chmod(os.path.join(tools, "install"), 0o755)
+        self.env["PATH"] = tools + os.pathsep + self.env["PATH"]
+        for argv in (["install"], ["-q", "install"], ["-e", "A=1", "install"]):
+            with self.subTest(argv=argv):
+                self.assertIn("usage: heavy install [--force] [--no-profile]\n", self.heavy(*argv, "--help"))
+        self.assertEqual(self.heavy("--local", "install"), "a command named install ran\n")
+
     def test_after_project_add_writes_the_starter_heavy_gate_runs_it(self):
         subprocess.run(["git", "init", "-q", self.work], check=True)
         added = self.heavy("project", "add", "--", "sh", "-c", "echo toy tests ok")
