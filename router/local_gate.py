@@ -76,16 +76,17 @@ def top(folder):
 
 def stop(child):
     """End a step and all that it started: SIGTERM to its process group, then SIGKILL after the grace, or at once
-    when an interrupt in the grace ends this command."""
+    when an interrupt in the grace ends this command. A group that has already ended answers ESRCH on Linux and
+    EPERM on macOS, where its ended processes can still be listed; both mean that nothing is left to stop."""
     try:
         os.killpg(child.pid, signal.SIGTERM)
         child.wait(TERM_GRACE_S)
-    except (ProcessLookupError, subprocess.TimeoutExpired):
+    except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
         pass
     finally:
         try:
             os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
     return child.wait()
 

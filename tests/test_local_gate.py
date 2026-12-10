@@ -18,6 +18,21 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROUTER = os.path.join(ROOT, "router")
 DEMO = os.path.join(ROOT, "examples", "demo")
 GATE = "import sys; sys.path.insert(0, sys.argv[1]); import local_gate; sys.exit(local_gate.main(sys.argv[2:]))"
+ENDED_GROUP_EPERM = """import os, signal
+real = os.killpg
+
+
+def killpg(pid, number):
+    try:
+        real(pid, number)
+    except ProcessLookupError:
+        pass
+    if number == signal.SIGKILL:
+        raise PermissionError(1, "Operation not permitted")
+
+
+os.killpg = killpg
+""" + GATE
 HEAVY = """import os, sys
 home = sys.argv[1]
 sys.path.insert(0, sys.argv[2])
@@ -163,6 +178,19 @@ class Gate(Tree):
         self.interrupted(GATE.replace("import local_gate;", "import local_gate, os, signal; term = os.killpg; "
                                       "os.killpg = lambda pid, number: (term(pid, number), number == signal.SIGTERM "
                                       "and signal.raise_signal(signal.SIGINT));"), 0)
+
+    def test_an_interrupt_ends_with_130_where_an_ended_group_answers_eperm_as_on_macos(self):
+        self.project(check("plain", "echo $$ > pid; exec sleep 30"))
+        gate = subprocess.Popen([sys.executable, "-c", ENDED_GROUP_EPERM, ROUTER], cwd=self.work, env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(gate.kill)
+        deadline = time.monotonic() + 30
+        while not os.path.exists(os.path.join(self.work, "pid")):
+            self.assertLess(time.monotonic(), deadline, "the check never started")
+            time.sleep(0.05)
+        gate.send_signal(signal.SIGINT)
+        err = gate.communicate(timeout=20)[1]
+        self.assertEqual((gate.returncode, "Traceback" in err), (130, False), err)
 
     def test_a_nul_byte_in_a_check_runs_no_check_and_one_line_names_the_check(self):
         for bad in ({"run": ["touch", "ran\0"]}, {"run": ["touch", "ran"], "env": {"A": "x\0"}}):
