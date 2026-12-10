@@ -10,7 +10,7 @@ Heavy runs your tests, builds and agent jobs on machines you own, two at home or
 
 ### Quick start
 
-**Needs only Git, Python 3.10 or later and a POSIX shell.** No SSH, cloud or account. The PR gate uses GitHub and `gh`; jobs do not.
+**Needs only Git, Python 3.10 or later and a POSIX shell.** No SSH, cloud or account. The PR gate needs GitHub; jobs do not.
 
 ```sh
 git clone https://github.com/pnkfluffy/heavy.git && cd heavy
@@ -35,7 +35,7 @@ sh examples/demo/batch.sh
 - **Runs each job on your least busy machine.** `heavy npm test` picks a host from live CPU, memory and disk, syncs the work tree over SSH and rsync, and streams the output back.
 - **Runs many jobs at once.** Jobs run in parallel across hosts, as many per host as its memory and disk limits allow, and the optional queue adds CPU-based admission. Heavy does not cache build outputs between jobs.
 - **Gates PRs fast, then finds and reverts a bad merge.** A short gate lands the PR. The post-merge batch runs the long suites; when it is red, Heavy bisects it and reverts the culprit.
-- **Fits any repository.** `heavy <cmd>` and the demos work in any folder or Git repository, on GitLab or any other Git host.
+- **Fits any repository.** `heavy <cmd>` and the demos work in any folder or Git repository, GitLab included. The PR gate uses GitHub and `gh`.
 - **Keeps you in control.** Jobs use your own SSH keys, and `heavy host add` never accepts a host key for you. See [what runs where](#security).
 
 **Next steps.** [Add this machine](#3-add-this-machine-2-minutes) with no SSH server. SSH is needed only for [other machines and the PR gate](#4-add-another-machine-and-gate-prs-5-minutes).
