@@ -47,9 +47,21 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   does, and refuses a check that holds a NUL byte before any check runs.
 - `heavy install` and `heavy gate --pr-preview` each have one line in `heavy help all`, and in the short help of a
   machine with no Heavy config.
+- `sh examples/demo/fleet.sh` shows a fleet of 2 hosts, simulated on this machine and offline: the real placement
+  of `heavy where` picks the host with the most idle cores, then the other host after the load flips. Only the
+  SSH answers of the 2 hosts are simulated. It ends with the 2 commands that add a real second machine.
+- `bin/heavy`, a link to `router/heavy.py`: `./bin/heavy <cmd>` runs Heavy from the checkout before anything is
+  installed, from any folder and through another link.
 
 ### Changed
 
+- On a machine with no Heavy config, the `[heavy] no host added: ...` notice shows on the first `heavy <cmd>` of
+  each user only (was: every run), in new words: "`heavy <cmd>` runs here directly as your user, with no SSH.
+  `heavy host add` adds machines. This notice shows once." A file in heavy's state folder (`~/.cache/heavy`, or
+  `HEAVY_STATE_DIR`) records it; when that file cannot be written, the notice shows on every run. The command's
+  stdout and exit code do not change.
+- The README Quick start has a third line, `sh examples/demo/fleet.sh`, and the "Your own repo" block starts with
+  `./bin/heavy install`.
 - After `gate green`, `heavy gate` prints 2 new lines: `next:` names `heavy gate --pr-preview`, and the second
   says that the real PR gate needs GitHub and an SSH host (`heavy host add NAME USER@ADDR`, `heavy project add`).
 - The text of a PR gate status (`ci-cd/gate` description and state) is built by `gate_state.status_detail` and
