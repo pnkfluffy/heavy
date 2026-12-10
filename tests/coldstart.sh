@@ -111,7 +111,7 @@ dash_errors=$(grep -ciE 'error|errno|traceback|no such file|gh_token|denied' "$o
 dash_logs=$(grep -E '^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] ' "$out/15-factory.out" | grep -vc 'listening on' || true)
 noticed() {
   [ "$(code check-echo-before-add)" = 0 ] && [ "$(wc -l < "$1" | tr -d ' ')" -eq 3 ] && grep -qx hello "$1" &&
-    grep -qx '\[heavy\] no host added: `heavy <cmd>` runs here as you, with no SSH and no sandbox; `heavy host add` sets up hosts and ends this notice' "$1"
+    grep -qx '\[heavy\] no host added: `heavy <cmd>` runs here directly as your user, with no SSH; `heavy host add` sets up hosts and ends this notice' "$1"
 }
 hostless() {
   for label in "$@"; do
@@ -179,13 +179,13 @@ check 'the README commands for your own repository link heavy, run make test her
 check 'dashboard/factory/server.py --port PORT is in --help and serves there' [ "$(code check-dashboard-port)" = 0 ]
 local_only_added() {
   [ "$(code 11-host-add)" = 0 ] && [ "$(wc -l < "$1")" -eq 3 ] &&
-    sed -n 1p "$1" | grep -q 'local-only host: `heavy <cmd>` runs here as you, with no SSH and no sandbox' &&
+    sed -n 1p "$1" | grep -q 'local-only host: `heavy <cmd>` runs here directly as your user, with no SSH' &&
     sed -n 2p "$1" | grep -q '^next: ' && sed -n 3p "$1" | grep -q '`heavy host add` again' &&
     ! grep -q -e 'fix:' -e '\.ssh' "$1"
 }
 added_again() {
   [ "$(code check-host-add-again)" = 0 ] && grep -q '^  fix: ' "$1" &&
-    sed -n 1p "$1" | grep -q '^already added (local-only): `heavy <cmd>` runs here as you, with no SSH and no sandbox$'
+    sed -n 1p "$1" | grep -q '^already added (local-only): `heavy <cmd>` runs here directly as your user, with no SSH$'
 }
 check 'heavy host add with no SSH server adds a local-only host in 3 lines, with no fix line and no ~/.ssh path' \
   local_only_added "$out/11-host-add.out"

@@ -22,7 +22,7 @@ README = os.path.join(ROOT, "README.md")
 LOCAL_CONFIG = ("config/site.json", "config/routing.json", "config/system.json")
 SKIPPED = ("gh auth ", "git push")
 EXPORT = ' && export PATH="$HOME/.local/bin:$PATH"'
-NOTICE = ("[heavy] no host added: `heavy <cmd>` runs here as you, with no SSH and no sandbox; `heavy host add` sets up "
+NOTICE = ("[heavy] no host added: `heavy <cmd>` runs here directly as your user, with no SSH; `heavy host add` sets up "
           "hosts and ends this notice")
 HEAVY = r'''#!/usr/bin/env python3
 import os, pwd, subprocess, sys

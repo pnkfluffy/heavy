@@ -168,7 +168,7 @@ class MinimalFleet(unittest.TestCase):
         self.assertEqual(got["host"], "box")
 
     def test_without_any_config_a_command_runs_here_after_one_notice_line_on_stderr(self):
-        notice = ("[heavy] no host added: `heavy <cmd>` runs here as you, with no SSH and no sandbox; "
+        notice = ("[heavy] no host added: `heavy <cmd>` runs here directly as your user, with no SSH; "
                   "`heavy host add` sets up hosts and ends this notice\n")
         ran = self.run_here("cli", "-e", "GREETING=hello", "sh", "-c", 'echo "$GREETING"; exit 3', code=3)
         self.assertEqual((ran.stdout, ran.stderr), ("hello\n", "\n" + notice))
@@ -213,7 +213,7 @@ class MinimalFleet(unittest.TestCase):
             lines = self.run_here("cli", *words).stdout.splitlines()
             self.assertEqual(len(lines), 2, lines)
             self.assertIn("no host added", lines[0])
-            self.assertIn("runs here as you, with no SSH and no sandbox", lines[0])
+            self.assertIn("runs here directly as your user, with no SSH", lines[0])
             self.assertIn("add hosts: heavy host add", lines[1])
         self.assertIn("run it: heavy npm test ", lines[1])
         self.assertIn("on this machine until you add an SSH host: heavy <cmd...>", self.run_here("cli").stdout)
@@ -222,8 +222,8 @@ class MinimalFleet(unittest.TestCase):
     def test_host_add_with_no_ssh_here_makes_this_machine_a_local_only_host(self):
         added = self.run_here("cli", "host", "add")
         self.assertEqual(len(added.stdout.splitlines()), 3, added.stdout)
-        self.assertIn("added this machine as a local-only host: `heavy <cmd>` runs here as you, with no SSH and no "
-                      "sandbox", added.stdout.splitlines()[0])
+        self.assertIn("added this machine as a local-only host: `heavy <cmd>` runs here directly as your user, with no "
+                      "SSH", added.stdout.splitlines()[0])
         self.assertNotIn("fix:", added.stdout + added.stderr)
         self.assertNotIn(".ssh", added.stdout + added.stderr)
         ran = self.run_here("cli", "-e", "GREETING=hello", "sh", "-c", 'echo "$GREETING"; exit 3', code=3)
@@ -236,7 +236,7 @@ class MinimalFleet(unittest.TestCase):
             self.assertEqual(len(lines), 2, lines)
             self.assertIn("this machine is the only host", lines[0])
             self.assertIn("local-only", lines[0])
-            self.assertIn("runs here as you, with no SSH and no sandbox", lines[0])
+            self.assertIn("runs here directly as your user, with no SSH", lines[0])
         self.assertIn("run it: heavy npm test", lines[1])
         stopped = self.run_here("cli", "log", code=1).stderr.splitlines()
         self.assertIn("this needs an SSH host, and this machine is a local-only host", stopped[0])
@@ -247,7 +247,7 @@ class MinimalFleet(unittest.TestCase):
                          "Dashboard: python3 dashboard/factory/server.py --sample in the Heavy checkout (a recorded "
                          "sample fleet on http://127.0.0.1:43002/)")
         again = self.run_here("cli", "host", "add").stdout.splitlines()
-        self.assertIn("already added (local-only): `heavy <cmd>` runs here as you, with no SSH and no sandbox", again[0])
+        self.assertIn("already added (local-only): `heavy <cmd>` runs here directly as your user, with no SSH", again[0])
         self.assertIn("  fix: ", again[2])
         self.assertEqual(os.listdir(self.live), ["local-only.json"])
         self.assertFalse(os.path.exists(os.path.join(self.home, ".ssh")))

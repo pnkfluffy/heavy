@@ -167,8 +167,8 @@ def main(argv):
     if not steps:
         say("heavy gate: no check ran: gate.checks of %s is empty, and this command does not run %s" % (path, tests))
         return 2
-    say("heavy gate: project %s, %s of %s, on this machine as you in the work tree as it is, with no SSH, GitHub or "
-        "sandbox" % (plan["project"], count(len(steps)), path))
+    say("heavy gate: project %s, %s of %s, on this machine directly as your user in the work tree as it is, with no "
+        "SSH or GitHub" % (plan["project"], count(len(steps)), path))
     if len(steps) < len(plan["steps"]):
         say("not run here: " + tests)
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

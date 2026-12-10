@@ -190,7 +190,7 @@ class LocalOnlyHost(Onboard):
         self.assertFalse(os.path.exists(self.system))
         lines = out.splitlines()
         self.assertEqual(len(lines), 3, out)
-        self.assertIn("local-only host: `heavy <cmd>` runs here as you, with no SSH and no sandbox", lines[0])
+        self.assertIn("local-only host: `heavy <cmd>` runs here directly as your user, with no SSH", lines[0])
         self.assertRegex(lines[1], r"^next: cd to your project, then run `heavy <your test command>`")
         self.assertIn("other machines and the PR gate need SSH: run `heavy host add` again", lines[2])
         self.assertNotIn("fix:", out)
@@ -211,7 +211,7 @@ class LocalOnlyHost(Onboard):
         self.heavy("host", "add")
         code, out = self.heavy("host", "add")
         self.assertEqual((code, out.splitlines()[0]),
-                         (0, "already added (local-only): `heavy <cmd>` runs here as you, with no SSH and no sandbox"))
+                         (0, "already added (local-only): `heavy <cmd>` runs here directly as your user, with no SSH"))
         self.assertEqual([line[:7] for line in out.splitlines()[2:]], ["  fix: "])
         self.assertIn("start the SSH server", out)
         self.assertTrue(self.local_only())

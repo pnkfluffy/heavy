@@ -65,8 +65,8 @@ class Gate(Tree):
 
     def test_the_demo_project_is_green_with_a_header_its_step_one_verdict_and_the_next_step(self):
         lines = self.gate("--tree", DEMO)
-        for words in ("project demo", "1 check", os.path.join(DEMO, ".ci", "factory.json"), "on this machine as you",
-                      "no SSH, GitHub or sandbox"):
+        for words in ("project demo", "1 check", os.path.join(DEMO, ".ci", "factory.json"), "on this machine directly as your user",
+                      "with no SSH or GitHub"):
             self.assertIn(words, lines[0])
         self.assertEqual(lines[1:3], ["[1/1] smoke: sh check.sh gate", "gate passed"])
         self.assertRegex(lines[3], r"^\[1/1\] smoke: passed in \d+\.\d s$")
