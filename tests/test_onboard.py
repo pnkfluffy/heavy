@@ -275,6 +275,16 @@ class ProjectAdd(Onboard):
         self.assertEqual(code, 1)
         self.assertIn("run `heavy host add` first", out)
 
+    def test_without_a_system_file_a_command_writes_only_the_starter(self):
+        os.remove(self.system)
+        subprocess.run(["git", "-C", self.repo, "remote", "remove", "origin"], check=True)
+        code, out = self.heavy("project", "add", "--", "sh", "-c", "true", cwd=self.repo)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(self.file(".ci/factory.json"))["gate"]["checks"][0]["run"], ["sh", "-c", "true"])
+        self.assertIn("next: `heavy --local sh -c true` runs the check on this machine", out)
+        self.assertIn("heavy host add", out)
+        self.assertFalse(os.path.exists(self.system))
+
 
 if __name__ == "__main__":
     unittest.main()

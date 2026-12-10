@@ -26,6 +26,7 @@ import json
 import os
 import re
 import socket
+import socketserver
 import sqlite3
 import statistics as st
 import subprocess
@@ -1796,6 +1797,14 @@ def readers_when_heavy_runs():
     start(*READERS)
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Heavy Factory dashboard: hosts, jobs and PR gates in a browser. "
                                      "For a sample fleet with no setup, run: sh examples/demo/dashboard.sh")
@@ -1811,8 +1820,7 @@ def main(argv=None):
         load_state()
         river.warm_start(RIVER, river_history, time.time(), log)
         start(build_loop, *(READERS if heavy_ran() else (readers_when_heavy_runs,)))
-    srv = ThreadingHTTPServer((host, port), H)
-    srv.daemon_threads = True
+    srv = Server((host, port), H)
     log("listening on http://%s:%d/" % (host, port))
     if not REPLAY and not heavy_ran():
         print("Empty fleet: this machine has run no Heavy job yet, so the page fills in after the first one.")
