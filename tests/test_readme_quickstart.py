@@ -22,8 +22,6 @@ README = os.path.join(ROOT, "README.md")
 LOCAL_CONFIG = ("config/site.json", "config/routing.json", "config/system.json")
 SKIPPED = ("gh auth ", "git push")
 EXPORT = ' && export PATH="$HOME/.local/bin:$PATH"'
-NOTICE = ("[heavy] no host added: `heavy <cmd>` runs here directly as your user, with no SSH; `heavy host add` sets up "
-          "hosts and ends this notice")
 HEAVY = r'''#!/usr/bin/env python3
 import os, pwd, subprocess, sys
 from unittest import mock
@@ -39,9 +37,10 @@ state = no_hosts.state(os.path.dirname(onboard.SYSTEM), os.path.isfile(onboard.S
 if args[:2] in (["host", "add"], ["project", "add"]):
     onboard.SSH, onboard.RSYNC = os.path.join(bin_dir, "fake-ssh"), os.path.join(bin_dir, "rsync")
     sys.exit(onboard.main(args, state))
-sys.argv = ["heavy", *args] if state != no_hosts.FLEET or args[:1] == ["gate"] else ["heavy", "where", *args]
+here = state != no_hosts.FLEET or args[:1] == ["gate"]
+sys.argv = ["heavy", *args] if here or args[:1] == ["where"] else ["heavy", "where", *args]
 import heavy
-if sys.argv[1:] == args:
+if here:
     sys.exit(heavy.cli())
 probe = {"tools": [], "ncpu": 2, "load": [0, 0, 0], "mem_free_pct": 80, "mem_used_pct": 20, "cpu_busy": 0,
          "platform": "linux", "running": []}
@@ -138,7 +137,10 @@ class ReadmeQuickStartTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(os.path.realpath(os.path.join(self.home, ".local/bin/heavy")),
                          os.path.realpath(os.path.join(self.tree, "router", "heavy.py")))
-        self.assertEqual(result.stderr.splitlines(), ["", NOTICE])
+        self.assertEqual(result.stderr.splitlines()[0], "")
+        notice = result.stderr.splitlines()[1:]
+        self.assertEqual(len(notice), 1)
+        self.assertTrue(notice[0].startswith("[heavy] no host added: "), notice)
         out = result.stdout.splitlines()
         self.assertEqual(out[0], "toy tests ok")
         self.assertRegex(out[-3], r"^gate green: 1 check passed in ")
@@ -147,7 +149,7 @@ class ReadmeQuickStartTest(unittest.TestCase):
             self.assertEqual(json.load(stream)["gate"]["checks"][0]["run"], ["make", "test"])
         self.assertFalse(os.path.exists(os.path.join(self.home, ".config", "compute")))
         shown = re.search(r"## Before you add a machine\n.*?```text\n(.*?)\n```", self.readme, re.S).group(1)
-        self.assertEqual(shown.splitlines()[:4], ["$ heavy make test", NOTICE, "toy tests ok", "$ heavy gate"])
+        self.assertEqual(shown.splitlines()[:4], ["$ heavy make test", notice[0], "toy tests ok", "$ heavy gate"])
         ran = [line for line in out if line.startswith(("[1/1]", "toy ", "gate "))][1:]
         self.assertEqual(shown.splitlines()[4:], [re.sub(r"in \d+\.\d s", "in 0.0 s", line) for line in ran])
 
@@ -156,7 +158,16 @@ class ReadmeQuickStartTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.system(), {"version": 1, "hosts": {
             "local": {"ssh": "localhost", "os": "linux"}, "mini": {"ssh": "me@mini.local", "os": "darwin"}}})
-        self.assertRegex(result.stdout.splitlines()[-1], r"^(local|mini) \(")
+        picks = [line for line in result.stdout.splitlines() if re.match(r"(local|mini) \(", line)]
+        self.assertEqual(len(picks), 2, result.stdout)
+        self.assertEqual(picks[0], picks[1])
+        added = re.search(r"`heavy host add mini me@mini.local` prints:\n\n```text\n(.*?)\n```", self.readme, re.S)
+        out = [line.replace(self.home, "~") for line in result.stdout.splitlines()]
+        self.assertEqual(out[out.index(added.group(1).splitlines()[0]) + 1], added.group(1).splitlines()[1])
+        shape = lambda line: re.sub(r"^\S+ \(|\d+(\.\d+)?", "N", line)
+        where = re.search(r"`heavy where make test` ends with:\n\n```text\n(.*?)\n```", self.readme, re.S)
+        busy = [line for line in out if line.startswith("busy%: ")]
+        self.assertEqual([shape(line) for line in where.group(1).splitlines()], [shape(busy[0]), shape(picks[0])])
 
     def test_the_gate_section_enrolls_the_repository_with_a_valid_starter(self):
         result = self.sh(block(self.readme, "## Add machines (5 minutes)") + block(self.readme, "### Gate a GitHub PR"))
