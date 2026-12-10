@@ -1,10 +1,6 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo/anvil-lockup-dark-512.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/logo/anvil-lockup-light-512.png">
-  <img src="assets/logo/anvil-lockup-light-512.png" alt="Heavy" width="256" height="80">
-</picture>
-
 # Heavy
+
+<img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" align="right" width="440" alt="The Heavy dashboard: a broken merge caught after merge, bisected, and reverted while new PRs keep landing">
 
 Heavy runs your builds, tests, and pull-request checks on machines you already own, over plain SSH. It picks the least busy machine, checks each PR before merge, runs the full suites after merge, and finds and reverts a broken merge.
 
@@ -16,10 +12,6 @@ python3 router/heavy.py --local echo hello
 sh examples/demo/run.sh
 sh examples/demo/batch.sh
 ```
-
-<img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" width="540" alt="Heavy dashboard catching a broken merge in the post-merge batch, bisecting the culprit, and reverting it while new PRs keep landing">
-
-*The dashboard: a broken merge caught after merge, bisected, and reverted while new PRs keep landing.*
 
 **Status (v0):** Config and interfaces can still change, and there is no support promise. I maintain Heavy for my own setup. Bug fixes and PRs are welcome (an agent reviews and merges them).
 
