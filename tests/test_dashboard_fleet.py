@@ -140,6 +140,43 @@ class EmptyFleet(Home):
         self.assertEqual(dash.api()["fleet"], "live")
 
 
+class SampleIsolation(Home):
+    MARKER = "marker-of-the-local-state"
+    ROUTES = ("/", "/index.html", "/factory/api", "/factory/river", "/factory/river?before=%d&span=14400",
+              "/machines", "/machines/", "/machines/api", "/api", "/replay/next", "/healthz", "/favicon.png",
+              "/favicon.svg")
+
+    def setUp(self):
+        super().setUp()
+        live = self.home / ".config/compute"
+        live.mkdir(parents=True)
+        site = json.loads((ROOT / "config/site.example.json").read_text())
+        site["names"] = {"app": self.MARKER, "linux1": self.MARKER + "-host"}
+        (live / "site.json").write_text(json.dumps(site))
+        (live / "routing.json").write_text((ROOT / "config/routing.example.json").read_text())
+        now = time.time()
+        self.write_jobs(*(job_row("%s-%d" % (self.MARKER, n), now - 60 * n, cmd="make " + self.MARKER,
+                                  task=self.MARKER) for n in range(1, 30)))
+        (self.home / ".local/share/ciq").mkdir(parents=True)
+
+    def test_the_sample_serves_no_byte_of_the_local_state(self):
+        dash = Dashboard(self, self.home, "--sample")
+        bodies = {route: dash.get(route % time.time() if "%d" in route else route) for route in self.ROUTES}
+        for route, (status, body) in bodies.items():
+            self.assertFalse(self.MARKER.encode() in body, "the marker is in " + route)
+        self.assertEqual({route: bodies[route][0] for route in ("/", "/factory/api", "/factory/river", "/machines/")},
+                         dict.fromkeys(("/", "/factory/api", "/factory/river", "/machines/"), 200))
+        self.assertEqual(json.loads(bodies["/factory/river"][1])["runs"], [])
+        self.assertIn(b"Not part of the sample", bodies["/machines/"][1])
+        self.assertEqual(json.loads(bodies["/factory/api"][1])["fleet"], "sample")
+        dash.stop()
+        trail = dash.trail.read_text().splitlines()
+        self.assertIn("open " + str(ROOT / "examples/demo/dashboard-replay.json"), trail)
+        own = re.compile(r"/config/(site|routing|system)\.json$")
+        self.assertEqual([line for line in trail if line.startswith("connect ") or str(self.home) in line
+                          or own.search(line) or os.environ.get("COMPUTE_SITE_CONFIG", "\0") in line], [])
+
+
 class Rotation(Home):
     def test_a_rotated_job_log_keeps_the_page_live(self):
         self.write_jobs(job_row("a", time.time() - 100))

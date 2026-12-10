@@ -13,6 +13,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[2]
+SAMPLE = os.environ.get("CIF_SAMPLE") == "1"
+if SAMPLE:
+    os.environ["COMPUTE_SITE_CONFIG"] = str(ROOT / "config" / "site.example.json")
 sys.path.insert(0, str(ROOT / "router"))
 import sys as _s, pathlib as _p; _s.path.append(str(next(d / "router" for d in _p.Path(__file__).resolve().parents if (d / "router" / "site_names.py").is_file()))); from site_names import T  # noqa: E402,E702  (real names: the site file's names)
 try:
@@ -24,9 +27,11 @@ finally:
 
 
 def routing_file(own):
-    """The routing.json that the Factory shows: own (config/routing.json of this checkout or release) when it
-    exists, else the one heavy reads (fleet_config.routing_path: an installed system.json alone counts), else the
-    template."""
+    """The routing.json that the Factory shows: the template for the sample fleet (CIF_SAMPLE, which also reads the
+    site template), else own (config/routing.json of this checkout or release) when it exists, else the one heavy
+    reads (fleet_config.routing_path: an installed system.json alone counts), else the template."""
+    if SAMPLE:
+        return SITE / "routing.example.json"
     return own if own.is_file() else Path(fleet_config.routing_path())
 
 
@@ -166,7 +171,7 @@ def batches(projects):
             if project.get("github") and project.get("batch")]
 
 
-ROUTING = (ROOT.parent.parent / "current/config/routing.json" if ROOT.parent.name == "releases"
+ROUTING = (ROOT.parent.parent / "current/config/routing.json" if ROOT.parent.name == "releases" and not SAMPLE
            else routing_file(SITE / "routing.json"))
 SHIPPED_ROUTING = site_config.system().read_routing(str(routing_file(SITE / "routing.json")))
 HOME_HOST = site_config.get("hosts.agent_home")
