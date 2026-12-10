@@ -27,8 +27,8 @@ import gate_order
 import gate_project
 import gate_tests
 import gate_trust
-from gate_state import (Busy, PRBase, STATUS_LIMIT, Store, VERDICTS, View, forget, github_state, legacy_base_ref,
-                        shown_row, suite_trees, trees_of, worst_verdict)
+from gate_state import (Busy, PRBase, STATUS_LIMIT, Store, VERDICTS, View, commit_state, forget, github_state,
+                        legacy_base_ref, shown_row, status_detail, suite_trees, trees_of, worst_verdict)
 import itertools
 import json
 import math
@@ -742,29 +742,11 @@ class Gate:
         if target.tests:
             results = one_tests_row(results)
         worst = worst_verdict(results.values())
-        state = {'pass': 'success', 'fail': 'failure', 'no_host': 'pending'}.get(worst, 'error')
+        state = commit_state(worst)
         retry_at = time.time() + ERROR_REUSE_S if worst == 'no_host' else None
-        parts, brief_parts, deadline_parts = [], [], []
-        for suite, row in results.items():
-            part = f'{suite} {row["verdict"]}'
-            if row['verdict'] in ('timeout', 'no_host'):
-                part = f'{suite} {row["reason"]}'
-                deadline_parts.append(part)
-            brief_parts.append(part)
-            if row.get('verdict') == 'pass' and row.get('failed_first'):
-                part += ' on retry'
-            if row.get('verdict') != 'pass':
-                part += f' (log {Path(row.get("log") or "?").name})'
-            parts.append(part)
         if linux_skips := results.get('dashboard', {}).get('linux_only_skipped'):
             label += f' (dashboard: {linux_skips} Linux-only tests skipped)'
-        skipped = ''
-        if names := ', '.join(sorted(side.suites.keys() - results.keys())):
-            skipped = f'. Skipped {names} (not run for this diff)'
-        for report in (parts, brief_parts, deadline_parts or [f'{suite} {row["verdict"]}' for suite, row in results.items()]):
-            detail = f'{label}: ' + ', '.join(report) + skipped
-            if len(detail) <= STATUS_LIMIT:
-                break
+        detail = status_detail(label, results, side.suites.keys())
         if rechecking and state == 'pending':
             self.record(sha, role, dict(before, key=key, state='rechecking', retry_at=retry_at, at=now()), github=False)
         elif rechecking and state == 'success' and before.get('description') == detail[:STATUS_LIMIT]:
