@@ -6,6 +6,7 @@
 06-heavy-noargs	python3 router/heavy.py
 07-link	mkdir -p "$HOME/.local/bin" && ln -s "$PWD/router/heavy.py" "$HOME/.local/bin/heavy" && heavy --help
 08-heavy-version	heavy --version
+check-bin-heavy	cd /tmp && "$OLDPWD/bin/heavy" --version
 09-heavy-status	heavy status
 10-heavy-where	heavy where npm test
 check-echo-before-add	heavy echo hello

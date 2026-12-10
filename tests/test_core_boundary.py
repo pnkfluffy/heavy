@@ -63,7 +63,7 @@ def tracked_files():
 
 
 def published_files():
-    return [rel for rel in tracked_files() if not NOT_CORE.search(rel)]
+    return [rel for rel in tracked_files() if not NOT_CORE.search(rel) and not os.path.islink(os.path.join(ROOT, rel))]
 
 
 def text_of(rel):
