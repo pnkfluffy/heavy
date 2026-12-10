@@ -16,19 +16,27 @@ shell the new PATH:
   zsh    ~/.zshrc, which every interactive zsh reads
   bash   on Linux ~/.bashrc, which the shell of each new terminal reads; on macOS, where a new terminal starts a
          login shell, the first of ~/.bash_profile and ~/.bash_login that exists, else ~/.profile, as bash reads them
+  fish, csh, tcsh   no file: these shells do not read ~/.profile, and their start file (~/.config/fish/config.fish,
+         ~/.cshrc, ~/.tcshrc) takes a line of their own syntax, so it prints that line for you to add
   other  ~/.profile, which a POSIX login shell reads
-A second run changes nothing and says so.
+A second run changes nothing and says so. When the start file cannot be read or changed, the link stays, one line
+says why, and it prints the line to run.
 
-exit codes: 0 heavy is linked, 1 a file is in the way (see --force) or the link failed, 2 a wrong option
+exit codes: 0 heavy is linked, 1 a file is in the way (see --force), the link failed, or the start file could not
+be changed, 2 a wrong option
 """
 import argparse
 import os
 import pwd
 import shlex
 import sys
+import tempfile
 
 HEAVY = os.path.join(os.path.dirname(os.path.realpath(__file__)), "heavy.py")
 MARK = "  # added by heavy install"
+OWN_SYNTAX = {"fish": (".config/fish/config.fish", "set -gx PATH %s $PATH"),
+              "csh": (".cshrc", "setenv PATH %s:$PATH"),
+              "tcsh": (".tcshrc", "setenv PATH %s:$PATH")}
 
 
 def heavy_link(target):
@@ -62,11 +70,13 @@ def link(path, force):
     else:
         before = ""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    fresh = path + ".heavy-install"
-    if os.path.lexists(fresh):
-        os.unlink(fresh)
-    os.symlink(HEAVY, fresh)
-    os.replace(fresh, path)
+    fresh = tempfile.mktemp(prefix=".heavy-install-", dir=os.path.dirname(path))
+    try:
+        os.symlink(HEAVY, fresh)
+        os.replace(fresh, path)
+    finally:
+        if os.path.lexists(fresh):
+            os.unlink(fresh)
     return "linked %s -> %s%s" % (path, HEAVY, before)
 
 
@@ -98,22 +108,40 @@ def main(argv):
            for entry in os.environ.get("PATH", "").split(os.pathsep) if entry):
         print("`heavy` is on your PATH")
         return 0
+    shell = os.path.basename(account.pw_shell)
+    if shell in OWN_SYNTAX:
+        name, form = OWN_SYNTAX[shell]
+        print("%s is not on your PATH. Your login shell, %s, does not read ~/.profile, so heavy install changes no "
+              "start file: add this line to %s, and run it in this shell too:"
+              % (folder, shell, os.path.join(account.pw_dir, name)))
+        print(form % shlex.quote(folder))
+        return 0
     line = "export PATH=%s:\"$PATH\"" % shlex.quote(folder)
-    start = profile(account.pw_dir, os.path.basename(account.pw_shell), sys.platform)
+    start = profile(account.pw_dir, shell, sys.platform)
     if args.no_profile:
         print("%s is not on your PATH: add this line to %s, and run it in this shell:" % (folder, start))
         print(line)
         return 0
     try:
-        with open(start, encoding="utf-8") as stream:
-            text = stream.read()
-    except FileNotFoundError:
-        text = ""
-    if line + MARK in text.splitlines():
-        print("%s already adds %s to PATH: nothing changed" % (start, folder))
-    else:
-        with open(start, "a", encoding="utf-8") as stream:
-            stream.write(("\n" if text and not text.endswith("\n") else "") + line + MARK + "\n")
-        print("%s is not on your PATH: added it to %s for new shells" % (folder, start))
-    print("for this shell: %s" % line)
+        try:
+            with open(start, encoding="utf-8") as stream:
+                text = stream.read()
+        except FileNotFoundError:
+            text = ""
+        if line + MARK in text.splitlines():
+            said = "%s already adds %s to PATH: nothing changed" % (start, folder)
+        else:
+            with open(start, "a", encoding="utf-8") as stream:
+                stream.write(("\n" if text and not text.endswith("\n") else "") + line + MARK + "\n")
+            said = "%s is not on your PATH: added it to %s for new shells" % (folder, start)
+    except (OSError, UnicodeDecodeError) as error:
+        why = error.strerror if isinstance(error, OSError) else "it is not UTF-8 text"
+        print("the link is made, but %s is not on your PATH and %s could not be changed: %s; add the line below to "
+              "it yourself" % (folder, start, why))
+        print("for this shell: run this line too")
+        print(line)
+        return 1
+    print(said)
+    print("for this shell: run this line too, as only a new shell reads %s" % start)
+    print(line)
     return 0

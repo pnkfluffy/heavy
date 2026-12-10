@@ -25,7 +25,7 @@ sh examples/demo/batch.sh
 
 ### Your own repo (2 minutes)
 
-Run line 1 in the Heavy checkout, where the demos ran. It links `heavy` into `~/.local/bin` and, when that folder is not on your `PATH`, adds it to your shell's start file.
+Run line 1 in the Heavy checkout, where the demos ran. It links `heavy` into `~/.local/bin`. When that folder is not on your `PATH`, it adds it to your shell's start file and prints one `export` line: run that line in this shell too.
 
 ```sh
 ./router/heavy.py install

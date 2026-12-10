@@ -152,10 +152,11 @@ class ReadmeQuickStartTest(unittest.TestCase):
         self.assertEqual(len(notice), 1)
         self.assertTrue(notice[0].startswith("[heavy] no host added: "), notice)
         out = result.stdout.splitlines()
-        self.assertEqual(out[:4], [
+        self.assertEqual(out[:5], [
             "linked %s -> %s" % (link, os.path.realpath(os.path.join(self.tree, "router", "heavy.py"))),
             "%s is not on your PATH: added it to %s for new shells" % (bin_dir, os.path.join(self.home, ".profile")),
-            'for this shell: export PATH=%s:"$PATH"' % bin_dir, "toy tests ok"])
+            "for this shell: run this line too, as only a new shell reads %s" % os.path.join(self.home, ".profile"),
+            'export PATH=%s:"$PATH"' % bin_dir, "toy tests ok"])
         preview = out.index("PR gate preview: a pull request of HEAD into main, checked on this machine with no GitHub "
                             "and no SSH host; nothing is posted")
         self.assertRegex(out[preview - 3], r"^gate green: 1 check passed in ")
@@ -164,7 +165,7 @@ class ReadmeQuickStartTest(unittest.TestCase):
                                   "none")
         self.assertTrue(out[-2].startswith('once it is on main, this result would post: ci-cd/gate success on the new '
                                            'tip of main: "main: test pass"'), out)
-        out = out[3:preview]
+        out = out[4:preview]
         app = os.path.join(self.home, "code", "myapp")
         with open(os.path.join(app, ".ci", "factory.json"), encoding="utf-8") as stream:
             self.assertEqual(json.load(stream)["gate"]["checks"][0]["run"], ["make", "test"])
