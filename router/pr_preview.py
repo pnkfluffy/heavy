@@ -272,7 +272,7 @@ def main(args):
         branch = branch_of(root, name)
         say("PR gate preview: a pull request of HEAD into %s, checked on this machine with no GitHub and no SSH "
             "host; nothing is posted" % branch)
-        if git(root, "status", "--porcelain").stdout.strip():
+        if git(root, "--no-optional-locks", "status", "--porcelain").stdout.strip():
             say("uncommitted changes are left out: a pull request has only commits (`git status` lists them)")
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, lambda number, frame: sys.exit(128 + number))

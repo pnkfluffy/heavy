@@ -158,6 +158,19 @@ class OneBranch(Preview):
         self.commit()
         self.assertRegex(self.preview()[-3], r"^gate green: ")
 
+    def test_the_preview_leaves_the_index_of_the_repository_as_it_was(self):
+        self.write("a.txt", "a\n")
+        self.project(check("unit", "true"))
+        self.commit()
+        later = time.time() + 5
+        os.utime(os.path.join(self.repo, "a.txt"), (later, later))
+        index = os.path.join(self.repo, ".git", "index")
+        with open(index, "rb") as stream:
+            before = stream.read()
+        self.preview()
+        with open(index, "rb") as stream:
+            self.assertEqual(stream.read(), before)
+
     def test_a_folder_that_is_not_there_ends_in_one_line_and_exit_2(self):
         lines = self.preview("--tree", os.path.join(self.work, "nonexistent"), code=2)
         self.assertEqual(lines, ["heavy gate --pr-preview: no check ran: cannot run git in %s: No such file or "
