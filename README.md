@@ -10,7 +10,7 @@ Heavy runs tests, builds and agent jobs from any Git repository on your own mach
 
 ### Quick start
 
-**Needs only Git, Python 3.10+ and a POSIX shell.** No SSH, GitHub account or cloud; only the PR gate uses GitHub and `gh`.
+**The demos need only Git, Python 3.10+ and a POSIX shell.** No SSH, account or cloud. GitHub and `gh` are only for the PR gate.
 
 ```sh
 git clone https://github.com/pnkfluffy/heavy.git && cd heavy
@@ -24,9 +24,9 @@ sh examples/demo/batch.sh
 
 **Status: v0, no support promise.** Every PR runs 2,073 tests on Linux and on macOS. [Changelog](CHANGELOG.md).
 
-I built Heavy for my own machines. Config and interfaces can still change. Apache-2.0, so change any part of it to fit your fleet.
+I built Heavy for my own machines. Config and interfaces can still change. Apache-2.0, so change any part of it.
 
-**After the demos, run your own command.** The install is one link from the checkout into a folder on your `PATH`. Heavy is Python standard library and POSIX `sh`, with nothing to build.
+**After the demos, run your own command.** The install is one link from the checkout into your `PATH`. Heavy is Python standard library and POSIX `sh`, with nothing to build.
 
 ```sh
 mkdir -p "$HOME/.local/bin" && ln -sf "$PWD/router/heavy.py" "$HOME/.local/bin/heavy"
@@ -35,17 +35,16 @@ heavy git status
 
 `heavy <your test command>` works in any folder. Until you add a machine, Heavy says so and runs the command on this machine.
 
-**Platforms.** Linux and macOS. Windows through WSL2 and Linux on ARM64 are not in CI.
-
-**Cost.** GitHub lists its hosted runners at $0.006 per minute for Linux 2-core and $0.062 for macOS ([pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing), December 2026). A job on your own machine costs its power.
+**Platforms.** Linux and macOS. Windows through WSL2 and Linux on ARM64 are not in CI, but Heavy has nothing to compile.
 
 ## What Heavy does
 
 - **Runs each job on your least busy machine.** `heavy npm test` picks a host from live CPU, memory and disk, syncs the work tree over SSH and rsync, and streams the output back.
-- **Runs jobs in parallel.** Jobs run at the same time across hosts, and a host takes jobs until its memory or disk limit. Heavy does not cache build outputs between jobs.
+- **Runs jobs in parallel.** Jobs run at the same time across hosts, the PR gate checks every open PR at once, and an optional queue (`ciq`) orders waiting jobs. Heavy does not cache build outputs between jobs.
 - **Gates PRs fast, runs full suites after merge.** A short gate lands the PR; the post-merge batch runs the long suites.
-- **Finds and reverts a bad merge.** When the batch is red, Heavy bisects it and reverts the culprit.
-- **Keeps you in control.** Jobs use your own SSH keys, and `heavy host add` never accepts a host key for you. See [Security and terms](#security).
+- **Finds and reverts a bad merge.** When the batch is red, Heavy bisects the merges to find the culprit and reverts it.
+- **Works with any Git host.** `heavy <cmd>`, both demos and `pipeline/cli.py batch` need no GitHub. Only the PR gate uses GitHub and `gh`.
+- **Keeps you in control.** A job runs as the SSH user of its host, with your own SSH keys, and `heavy host add` never accepts a host key for you. See [Security and terms](#security).
 
 **Next steps.** [Live dashboard replay](#2-live-dashboard-replay-2-minutes) (2 minutes). [Add your own machine](#3-add-your-own-machine-5-minutes) (5 minutes) with `heavy host add`.
 
@@ -53,12 +52,10 @@ heavy git status
 
 ### 1. Offline demo (1 minute)
 
-Run the demos from the checkout, as in the [Quick start](#quick-start) above. They need no SSH, GitHub account or queue.
+Run both demos as in the [Quick start](#quick-start) above.
 
 - `sh examples/demo/run.sh` validates the sample project, plans the gate, and runs its checks. Look for `gate passed`. Add `--json` to see the raw plans.
-- `sh examples/demo/batch.sh` plants a red merge, bisects it, reverts it, and runs a handback hook. Look for `hook: event=reverted` and `batch passed`. Add `--proof DIR` to keep its proof report in `DIR`.
-
-After you link `heavy`, `heavy demo` runs the first demo from any folder.
+- `sh examples/demo/batch.sh` plants a red merge, bisects it, and reverts it. Look for `hook: event=reverted` and `batch passed`. Add `--proof DIR` to keep its proof report.
 
 #### Wire your own repo
 
@@ -110,7 +107,7 @@ Plain LAN SSH works directly with `user@<host>.local` or `user@<LAN IP>`. Tailsc
 
 `heavy host add` probes the host with one `ssh -o BatchMode=yes` call and never auto-accepts host keys. If any check fails (promptless SSH, `uname`, `/usr/bin/python3`, Git, or rsync 3.1), it prints one `fix:` line and writes nothing. When all checks pass, it saves the host to `~/.config/compute/system.json`. With no argument, it adds this machine as `local` at `localhost`. Running the command again re-checks the host and prints `already added`. Changing the address for an existing name requires `--replace`. Pass `--offers browser` to mark a host for browser jobs (`pw`).
 
-Heavy needs no other config file or environment variable. It picks a host from live CPU, memory, and disk readings, syncs the work tree into `~/compute-router.noindex`, streams command output back, and copies back the results you request. Run `heavy where <cmd>` to see which host Heavy would pick without running anything. Heavy installs Node and npm dependencies on the host only when a project declares its Node version (`.node-version`, `.nvmrc`, or `package.json` `engines.node`). Running `heavy project add -- npm test` below writes `.node-version` if the project does not name one.
+Heavy needs no other config file or environment variable. It picks a host from live CPU, memory, and disk readings, syncs the work tree into `~/compute-router.noindex`, streams command output back, and copies back the results you request. Run `heavy where <cmd>` to see which host Heavy would pick without running anything. `heavy demo` runs the first demo from any folder. Heavy installs Node and npm dependencies on the host only when a project declares its Node version (`.node-version`, `.nvmrc`, or `package.json` `engines.node`). Running `heavy project add -- npm test` below writes `.node-version` if the project does not name one.
 
 #### Gate a GitHub PR
 
@@ -170,6 +167,10 @@ Then write `~/.config/compute/routing.json` with one key:
 ```
 
 Any omitted key keeps its built-in default from `config/defaults.json`, and the never-sync lists stay active. With this enabled, Heavy only admits a job on a configured host after the queue grants it a turn. If `ciq` stops, jobs wait and `heavy where` prints `ciq required by local_fallback false` with the reason. Use `ciq/units/ciq.service` (systemd) or `ciq/org.example.ciq.plist` (launchd) to keep the queue running.
+
+## Cost
+
+GitHub lists its hosted runners at $0.006 per minute for Linux 2-core and $0.062 for macOS ([pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing), December 2026). Heavy adds no per-minute charge: a job on your own machine costs its power.
 
 ## Dashboard
 
