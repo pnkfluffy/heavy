@@ -31,7 +31,7 @@ sandbox() {
     bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
       --ro-bind "$box/passwd" /etc/passwd --proc /proc --dev /dev --tmpfs /tmp \
       --bind "$box/home/stranger" /home/stranger --bind "$box/src/heavy" /home/stranger/heavy \
-      --setenv HOME /home/stranger --setenv PATH /home/stranger/.local/bin:/usr/bin:/bin --setenv TERM dumb \
+      --setenv HOME /home/stranger --setenv PATH /home/stranger/.local/bin:/usr/local/bin:/usr/bin:/bin --setenv TERM dumb \
       --unsetenv TMPDIR --unshare-net --unshare-pid --die-with-parent --chdir /home/stranger/heavy \
       timeout 60 sh -c "$1"
   else
