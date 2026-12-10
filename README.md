@@ -17,7 +17,7 @@ git clone https://github.com/pnkfluffy/heavy.git && cd heavy && sh examples/demo
 sh examples/demo/batch.sh
 ```
 
-**1 min:** look for `gate passed`, then `batch passed`. **2 min:** [run and gate your own repo](#your-own-repo-2-minutes), no setup. **5 min:** [add a second machine and gate PRs](#add-machines-5-minutes).
+**1 min:** `sh examples/demo/run.sh` prints `gate passed`. **2 min:** [run and gate your own repo](#your-own-repo-2-minutes), no setup. **5 min:** [add a second machine](#add-machines-5-minutes).
 
 <img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" height="360" alt="The Heavy dashboard: a broken merge is caught, bisected and reverted">
 
@@ -37,7 +37,7 @@ With no host added, `heavy <cmd>` runs here directly as your user, the same as t
 
 **That dashboard:** `python3 dashboard/factory/server.py --sample`, then open `http://127.0.0.1:43002/`.
 
-**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,092 Python tests on x86_64 Ubuntu and on arm64 macOS. ARM64 Linux (aarch64, a Raspberry Pi 5 too) runs the same code: Heavy is Python standard library and POSIX `sh`, with nothing to compile. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
+**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,092 Python tests on x86_64 Ubuntu and on arm64 macOS. The suite also passes on ARM64 Linux (aarch64, as on a Raspberry Pi 5): Heavy is Python standard library and POSIX `sh`, with nothing to compile. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
 
 ## What Heavy does
 
@@ -217,7 +217,7 @@ This assumes a job takes as long on your machine as on a GitHub runner. Time one
 
 ## What it needs
 
-- **Platforms:** Linux and macOS. CI runs every PR on x86_64 Ubuntu and on arm64 macOS. ARM64 Linux runs the same code and is not in the per-PR CI. Windows through WSL2 is not in CI.
+- **Platforms:** Linux and macOS. CI runs every PR on x86_64 Ubuntu and on arm64 macOS. The same suite passes on ARM64 Ubuntu, on GitHub's `ubuntu-24.04-arm` runner (checked in December 2026); that runner is not in the per-PR matrix. Windows through WSL2 is not in CI.
 - **Caller and job hosts:** what [Add machines](#add-machines-5-minutes) lists, and Git 2.40 or later on the caller. With no host, or on a local-only host, `heavy <cmd>` needs only `/usr/bin/python3`.
 - **macOS:** Install Homebrew rsync. The caller checks `/opt/homebrew/bin/rsync` before `/usr/bin/rsync`, and SSH must find Homebrew rsync on each macOS job host.
 - **Node.js projects:** Heavy installs Node and npm dependencies on the host for projects with `.node-version`, `.nvmrc`, `package.json` `engines.node`, or a project config that sets `node`. On a cache miss, the runner downloads Node from `nodejs.org` with `curl`, unless routing config sets `install.node_cache_only: true`.
