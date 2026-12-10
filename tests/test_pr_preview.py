@@ -153,6 +153,11 @@ class OneBranch(Preview):
         self.assertIn("toy tests ok", lines)
         self.assertRegex(lines[-3], r"^gate green: 1 check passed")
 
+    def test_a_folder_that_a_check_leaves_read_only_is_removed_with_the_clean_copy(self):
+        self.project(check("unit", "mkdir -p ro/sub && touch ro/sub/f && chmod 0 ro/sub && chmod 555 ro"))
+        self.commit()
+        self.assertRegex(self.preview()[-3], r"^gate green: ")
+
     def test_a_folder_that_is_not_there_ends_in_one_line_and_exit_2(self):
         lines = self.preview("--tree", os.path.join(self.work, "nonexistent"), code=2)
         self.assertEqual(lines, ["heavy gate --pr-preview: no check ran: cannot run git in %s: No such file or "

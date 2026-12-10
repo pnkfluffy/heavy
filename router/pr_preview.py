@@ -13,7 +13,7 @@ of the merge only: no uncommitted change, no ignored file such as node_modules),
 checks whose `when` matches the diff of the merge with the PR gate's own code (every check when HEAD is the base),
 runs a failed check once more, and prints the ci-cd/gate status it would post. The checks run here, directly as your
 user, one after the other. Nothing is posted: no GitHub, no token, no SSH host, and no network call of its own. The
-clean copy is removed at the end, also after Ctrl-C.
+clean copy is removed at the end, also after Ctrl-C, or one line names it if it cannot be.
 
 The PR gate does more, and this preview does none of it: it runs the tests step (gate.tests), places each check on a
 host with Heavy, gives each check the tips of the other served branches, and reuses verdicts.
@@ -164,6 +164,19 @@ def unpack(repo, tree, copy):
         raise Failed("cannot copy the merge out of Git: %s" % (err.splitlines() or ["git archive or tar failed"])[-1])
 
 
+def remove(work):
+    """Remove the clean copy, also a folder that a check left read-only."""
+    for folder, names, _ in os.walk(work):
+        for name in names:
+            path = os.path.join(folder, name)
+            if not os.path.islink(path):
+                os.chmod(path, 0o700)
+    try:
+        shutil.rmtree(work)
+    except OSError as error:
+        say("heavy gate --pr-preview: could not remove the clean copy %s: %s" % (work, error.strerror))
+
+
 def preview(root, work, head, base, branch, limit):
     repo, copy = os.path.join(work, "git"), os.path.join(work, "copy")
     git(work, "init", "-q", repo, check=True)
@@ -270,4 +283,4 @@ def main(args):
         return 2
     finally:
         if work:
-            shutil.rmtree(work, ignore_errors=True)
+            remove(work)
