@@ -138,7 +138,7 @@ class ReadmeQuickStartTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(os.path.realpath(os.path.join(self.home, ".local/bin/heavy")),
                          os.path.realpath(os.path.join(self.tree, "router", "heavy.py")))
-        self.assertEqual(result.stderr.splitlines(), [NOTICE])
+        self.assertEqual(result.stderr.splitlines(), ["", NOTICE])
         out = result.stdout.splitlines()
         self.assertEqual(out[0], "toy tests ok")
         self.assertRegex(out[-2], r"^gate green: 1 check passed in ")

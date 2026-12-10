@@ -6,6 +6,7 @@ checkout's config/ or in ~/.config/compute/. SystemDefaults checks the built-in 
 routing.json keeps the never-sync lists, a host offer makes its class, and a set key keeps its value."""
 import json
 import os
+import pty
 import shutil
 import socket
 import subprocess
@@ -170,13 +171,19 @@ class MinimalFleet(unittest.TestCase):
         notice = ("[heavy] no host added: `heavy <cmd>` runs here as you, with no SSH and no sandbox; "
                   "`heavy host add` sets up hosts and ends this notice\n")
         ran = self.run_here("cli", "-e", "GREETING=hello", "sh", "-c", 'echo "$GREETING"; exit 3', code=3)
-        self.assertEqual((ran.stdout, ran.stderr), ("hello\n", notice))
+        self.assertEqual((ran.stdout, ran.stderr), ("hello\n", "\n" + notice))
+        screen, terminal = pty.openpty()
+        self.addCleanup(os.close, screen)
+        self.addCleanup(os.close, terminal)
+        subprocess.run([sys.executable, self.script, self.tree, self.home, "cli", "echo", "hello"], env=self.env,
+                       stdout=subprocess.PIPE, stderr=terminal, timeout=120, check=True)
+        self.assertEqual(os.read(screen, 4096).decode().splitlines(), [notice.rstrip()])
         for options in (["-q"], ["--quiet"], ["--local"]):
             ran = self.run_here("cli", *options, "echo", "hello")
             self.assertEqual((ran.stdout, ran.stderr), ("hello\n", ""))
         missing = self.run_here("cli", "no-such-command-here", code=127)
         self.assertEqual((missing.stdout, missing.stderr.splitlines()), ("", [
-            notice.rstrip(), "[heavy] cannot run no-such-command-here: No such file or directory (`heavy help` lists "
+            "", notice.rstrip(), "[heavy] cannot run no-such-command-here: No such file or directory (`heavy help` lists "
             "heavy's own commands)"]))
         self.assertFalse(os.listdir(self.live))
         self.run_here("cli", "host", "add")

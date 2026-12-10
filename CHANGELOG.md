@@ -35,7 +35,9 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 - On a machine with no Heavy config and no host added, `heavy <cmd>` now runs the command on this machine as the
   current user and exits with its code (was: 2 hint lines and exit 1). It first prints one notice line on stderr:
   no host is added, the command runs here with no SSH and no sandbox, and `heavy host add` sets up hosts and ends
-  the notice. `-q` and `--local` print no notice. `heavy status`, `heavy where <cmd>` and the short help say the
+  the notice. On a terminal the notice is the first line; when stderr is not a terminal, an empty line comes
+  first, so a caller that shows stdout and then stderr shows the notice on a line of its own. `-q` and `--local`
+  print no notice. `heavy status`, `heavy where <cmd>` and the short help say the
   same. A command that Heavy cannot start exits 127, and its error line now names `heavy help`. A word of Heavy
   that needs a fleet (`heavy log`) and an option of the fleet router (`--host`) still stop with exit 1 and name
   `heavy host add`. A machine with a Heavy config sees no change.

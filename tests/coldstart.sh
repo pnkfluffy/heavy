@@ -110,7 +110,7 @@ json_lines=$(grep -cE '^[[:space:]]*([][{}]|"[^"]*":)' "$out/01-demo-run.out" ||
 dash_errors=$(grep -ciE 'error|errno|traceback|no such file|gh_token|denied' "$out/15-factory.out" || true)
 dash_logs=$(grep -E '^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] ' "$out/15-factory.out" | grep -vc 'listening on' || true)
 noticed() {
-  [ "$(code check-echo-before-add)" = 0 ] && [ "$(wc -l < "$1" | tr -d ' ')" -eq 2 ] && grep -qx hello "$1" &&
+  [ "$(code check-echo-before-add)" = 0 ] && [ "$(wc -l < "$1" | tr -d ' ')" -eq 3 ] && grep -qx hello "$1" &&
     grep -qx '\[heavy\] no host added: `heavy <cmd>` runs here as you, with no SSH and no sandbox; `heavy host add` sets up hosts and ends this notice' "$1"
 }
 hostless() {

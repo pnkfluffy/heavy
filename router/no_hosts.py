@@ -9,7 +9,9 @@ tells them apart:
   FLEET       heavy has a routing or system file. The record is ignored, and nothing in this module runs.
 
 heavy never writes into the stdout of a command that runs here. The notice of NOTHING goes to stderr before the
-command starts, and -q, --local and `heavy host add` each end it. The notice, `heavy host add`, `heavy status` and
+command starts, and -q, --local and `heavy host add` each end it. On a terminal it is the first line. When stderr
+is not a terminal, an empty line comes first: a caller that shows stdout and then stderr, with no line break
+between them, then shows the notice on a line of its own. The notice, `heavy host add`, `heavy status` and
 `heavy where` say what such a run is, in the words of ISOLATION.
 """
 import json
@@ -107,5 +109,7 @@ def main(args, now):
         return None
     argv, env, silent = job
     if not silent and "notice" in text:
+        if not sys.stderr.isatty():
+            sys.stderr.write("\n")
         say(text["notice"])
     return run_here(argv, env)
