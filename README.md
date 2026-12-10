@@ -72,7 +72,30 @@ gate green: 1 check passed in 0.0 s
 
 - **`heavy <cmd>`** needs no host, SSH, GitHub or config file, and exits with the command's code. The `[heavy]` line goes to stderr, and `-q` leaves it out. Until you add a host, Heavy adds nothing to the command. After that, the same line runs on your least busy machine.
 - **`heavy project add -- <cmd>`** needs a Git repository. It writes `.ci/factory.json`, a gate with that command as its one check, and keeps a file that exists.
-- **`heavy gate`** runs every check of `gate.checks` in the work tree as it is. It exits 0 for `gate green` and 1 for `gate red`. The lines above leave out its header line and the 2 lines after `gate green` that name the next step. `heavy gate --help` has the rest.
+- **`heavy gate`** runs every check of `gate.checks` in the work tree as it is. It exits 0 for `gate green` and 1 for `gate red`. The lines above leave out its header line and the 2 lines after `gate green` that name the next step. `heavy gate --pr-preview` previews the PR gate, as below. `heavy gate --help` has the rest.
+
+### Preview the PR gate with no GitHub
+
+`heavy gate --pr-preview` previews the PR gate for a pull request of your branch, with no GitHub, token or SSH host, and posts nothing. It merges `HEAD` into the base branch (`--base REF`, default `origin/HEAD`, else `main`, else `master`) in a clean copy, picks the checks with the PR gate's own code, and runs them here. Here `main` has 3 checks, and the branch adds `web/app.js`:
+
+```text
+$ heavy gate --pr-preview
+PR gate preview: a pull request of HEAD into main, checked on this machine with no GitHub and no SSH host; nothing is posted
+merge: HEAD (f111a460b3c3) into main (f1979188bf7b) in a clean copy: no conflict
+gate: 3 checks of .ci/factory.json at main, as the PR gate reads it
+diff of the merge: 1 file; the PR gate's selection runs 2 of 3 checks
+run test: its `when` is always
+skip docs: no file of the diff matches its `when`
+run web: web/app.js matches its `when`
+[1/2] test: make test
+toy tests ok
+[1/2] test: passed in 0.0 s
+[2/2] web: sh -c 'test -f web/app.js'
+[2/2] web: passed in 0.0 s
+gate green: 2 checks passed in 0.0 s
+would post: ci-cd/gate success on f111a460b3c3: "PR N: test pass, web pass. Skipped docs (not run for this diff)"
+next: the PR gate itself runs on a host added over SSH and needs a GitHub repository and `gh`: `heavy host add`, then `heavy project add` in this checkout
+```
 
 ### Wire your own repo
 
