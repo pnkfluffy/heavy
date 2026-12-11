@@ -2465,6 +2465,19 @@ class StatusStdout(unittest.TestCase):
             self.assertEqual(stopped.returncode, 1)
             self.assertIn("ciq is not running", stopped.stderr)
 
+    def test_status_without_a_queue_in_a_long_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "h" * 120)
+            os.mkdir(home)
+            env = dict(os.environ, HOME=home)
+            env.pop("CIQ_DIR", None)
+            env.pop("CIQ_SOCK", None)
+            result = subprocess.run([sys.executable, os.path.join(HERE, "ciq.py"), "status"],
+                                    env=env, capture_output=True, text=True, timeout=60)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no ciq queue on this machine yet", result.stdout)
+
 
 class OverflowTrace(unittest.TestCase):
     """The CI admin M0: the queue records each overflow decision and its inputs; it changes no reply."""
