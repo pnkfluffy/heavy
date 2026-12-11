@@ -41,6 +41,9 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 
 ### Changed
 
+- The README configuration reference (config files, lookup order, alerts and agent hooks, caller state and output
+  files, outside runners) moved to `docs/configuration.md`. The README `Configuration` section is a short paragraph
+  that links to it, and every old README anchor still exists.
 - `SECURITY.md` has a section "Environment variables and secrets": what a job gets on this machine and on a job host,
   that a job host keeps the values of `-e` and `env_passthrough` variables in clear text, by default under
   `~/compute-router.noindex/jobs/`, until cleanup, and that a `-e` value is on the command line here. The README
