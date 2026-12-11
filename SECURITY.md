@@ -133,13 +133,14 @@ A job gets only the variables that you name with `-e NAME=VALUE` or with `env_pa
 - While the command runs, the values are in the environment of its processes. The CI user and root on the job host
   can read that environment, for example in `/proc/<pid>/environ` on Linux or with `ps eww` on macOS.
 - If the command prints a value, the value is in the job log on the job host and in the output on the caller.
-- Heavy versions before this change wrote the values into `input`. To remove them, run
-  `rm -f ~/compute-router.noindex/jobs/*.remote/input` on each job host when no job runs.
+- Heavy versions before this change wrote the values into `input`. That file stays until the cleanup removes the
+  job folder. To remove a value sooner, delete the job's `input` file on the job host after the job ends. Heavy then
+  cannot list that job's proof files.
 
 ### Files that never sync
 
 Heavy syncs the tracked files of a Git work tree, plus its untracked files that Git does not ignore. In a folder
-without Git, it syncs all files.
+without Git, it syncs all files except `node_modules`, `.git`, `dist` and `.turbo` folders.
 
 Heavy never syncs a file that Git does not track when the file has one of these names, in any folder:
 
@@ -148,15 +149,17 @@ Heavy never syncs a file that Git does not track when the file has one of these 
 - `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`
 - `credentials*.json`, `service-account*.json`
 
-A name that ends in `.example` or `.sample` (for example `.env.example`) syncs. The list is built in
+This check skips a name that ends in `.example` or `.sample` (for example `.env.example`). The list is built in
 (`CREDENTIAL_GLOBS` in `router/git_seed_common.py`), and config cannot remove a name from it.
 `sync.never_sync_untracked_globs` adds names. In a folder without Git, `sync.untracked_allow_paths` names exact paths
 that sync anyway. The rsync file list and the files that a command names in an ignored folder use the same check.
 
-A tracked file syncs unless it matches `sync.never_sync_globs` (default: `.env`, `.env.local`, `.env.*.local`,
-`.envrc`, `*.pem`, `*.p12`, `id_rsa*`, `id_ed25519*`). Projects often track a `.npmrc` or a test key that their
-tests need, so the built-in list does not apply to tracked files. Do not commit a credential: Git already shares
-it with everyone who can read the repository.
+For tracked files, only `sync.never_sync_globs` applies (default: `.env`, `.env.local`, `.env.*.local`, `.envrc`,
+`*.pem`, `*.p12`, `id_rsa*`, `id_ed25519*`). The file list leaves out a match. A job copy seeded from Git history
+refuses a commit that tracks a match (exit 75). Git metadata sync (`COMPUTE_GIT_SYNC=1`) sends the index and its file
+contents and does not check the list. Projects often track a `.npmrc` or a test key that their tests need, so the
+built-in list does not apply to tracked files. Do not commit a credential: Git already shares it with everyone who
+can read the repository.
 
 ### Outside runner plugs (optional)
 
