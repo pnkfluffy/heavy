@@ -70,10 +70,10 @@ def read_json(path):
         raise Invalid("%s: %s" % (path, problem)) from None
 
 
-def cli_error(error, fix="edit the config file named above, then retry."):
+def cli_error(error, fix="edit the config file named above, then retry.", *, code=2):
     print("[heavy] " + " ".join(str(error).splitlines()), file=sys.stderr)
     print("fix: " + fix, file=sys.stderr)
-    return 2
+    return code
 
 
 def same(a, b):

@@ -111,3 +111,14 @@ class CliConfig(unittest.TestCase):
         (self.home / ".ci").mkdir()
         (self.home / ".ci" / "factory.json").write_text("{")
         self.check_error(self.run_cli("gate"), "factory.json")
+
+    def test_config_check_reports_syntax_and_validation_errors_with_a_fix(self):
+        path = self.home / "routing.json"
+        for data, problem, code in (("{", "line 1", 2),
+                                    ('{"machines":[]}', "machines is not a map", 1)):
+            with self.subTest(problem=problem):
+                path.write_text(data)
+                result = self.run_cli("config-check", path)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.check_error(result, "routing.json", problem)

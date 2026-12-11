@@ -12511,15 +12511,16 @@ def cmd_config_check(args):
         out("usage: heavy config-check FILE")
         return 2
     path = args[0]
+    config = site_config.system()
     try:
-        with open(path) as stream:
-            data = json.load(stream)
-    except (OSError, ValueError) as error:
-        out("%s: unreadable (%s)" % (path, error))
-        return 2
+        data = config.read_json(path)
+    except config.Invalid as error:
+        return config.cli_error("config-check: %s" % error)
+    except OSError as error:
+        return config.cli_error("config-check: %s: %s" % (path, error.strerror),
+                                "pass the path to a readable routing.json file.")
     if not isinstance(data, dict) or "machines" not in data:
-        out("%s: PROBLEM: not a routing.json (no machines)" % path)
-        return 1
+        return config.cli_error("config-check: %s: PROBLEM: not a routing.json (no machines)" % path, code=1)
     problems = []
     for cname in [None] + sorted(((data.get("callers") or {}).get("hosts") or {}) if isinstance(data.get("callers"), dict) else []):
         import copy
@@ -12529,11 +12530,10 @@ def cmd_config_check(args):
                 trial = apply_caller_overlay(trial)
         problems += ["%s%s" % ("caller %s: " % cname if cname else "", p) for p in config_problems(trial)
                      if "%s%s" % ("caller %s: " % cname if cname else "", p) not in problems]
-    for p in problems:
-        out("%s: PROBLEM: %s" % (path, p))
-    if not problems:
-        out("%s: ok (routing.json, %d machines)" % (path, len(data.get("machines") or {})))
-    return 1 if problems else 0
+    if problems:
+        return config.cli_error("config-check: %s: PROBLEM: %s" % (path, "; ".join(problems)), code=1)
+    out("%s: ok (routing.json, %d machines)" % (path, len(data.get("machines") or {})))
+    return 0
 
 
 @contextmanager
