@@ -6,9 +6,11 @@
   options the PR gate places its checks with.
 
 The 2 hosts are simulated: only what Heavy's probe would report for them (cores, load, memory, disk) is made up here.
-Heavy runs with a temporary home that holds only the 2 hosts, and that is removed at the end, so no config, cache or
-host of this machine is read or written. Nothing is posted and nothing leaves this machine: no GitHub, no SSH, no
-network.
+Heavy runs with HOME set to a temporary folder that holds only the 2 hosts and is removed at the end, with the example
+site config (config/site.example.json), and with no other COMPUTE_, HEAVY_ or GIT_ variable and no XDG_CONFIG_HOME,
+so Heavy reads and writes no config, cache or host of yours. Heavy runs git in that folder: git reads the system git
+config (such as /etc/gitconfig) and looks for no repository above the folder. Nothing is posted and nothing leaves
+this machine: no GitHub, no SSH, no network.
 
 usage: python3 examples/demo/preview.py DEMO_FOLDER (from the top of the checkout)
 """
@@ -30,9 +32,10 @@ DISK = "simulated 419430400 209715200 209715200 50% /\nSWAP total = 0.00M  used 
 
 
 def isolate(home):
-    os.environ["HOME"] = home
-    for key in [key for key in os.environ if key.startswith(("COMPUTE_", "HEAVY_")) and key != "COMPUTE_SITE_CONFIG"]:
+    for key in [key for key in os.environ if key.startswith(("COMPUTE_", "HEAVY_", "GIT_", "XDG_CONFIG_HOME"))]:
         del os.environ[key]
+    os.environ.update(HOME=home, COMPUTE_SITE_CONFIG=os.path.join(ROOT, "config", "site.example.json"),
+                      GIT_CEILING_DIRECTORIES=os.path.dirname(home))
     pwd.getpwuid = lambda uid: pwd.struct_passwd(("demo", "x", uid, uid, "demo", home, "/bin/sh"))
     system = os.path.join(home, ".config", "compute", "system.json")
     os.makedirs(os.path.dirname(system))
