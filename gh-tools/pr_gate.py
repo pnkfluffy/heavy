@@ -68,7 +68,8 @@ INFRA_EXITS = {75, 98}     # Heavy: 75 refusal or no host, 98 infrastructure fai
 TARGET_WORKERS = 64      # a gate thread only waits for its suites and posts; every open PR gets one at once
 SUITE_WORKERS = 32
 # Every suite of every repository: the gate lane (never placed on this host), one more run after a failure (a timing
-# test can fail on a loaded host; a real failure fails twice) and after an infrastructure error.
+# test can fail on a loaded host; a real failure fails twice) and after an infrastructure error. A project that wants
+# its first failure to count sets gate.failRetries to 0 in its .ci/factory.json; FAIL_RETRIES is for one that sets none.
 PLACEMENT = ('--lane', 'gate', '--no-install', '--retry-infra', '1', '--kind', 'test')
 FAIL_RETRIES = 1
 DRAIN_POLL_S = 1
@@ -325,7 +326,8 @@ class Gate:
         if key not in self.side_cache:
             self.side_cache[key] = found = gate_project.load(self.mirror, commit, self.row['project'], branch)
             if found[1]:
-                log(f'{self.slug} {branch} {commit[:12]}: no gate from its project file: {found[1]["message"]}')
+                log(f'{self.slug} {branch} {commit[:12]}: no gate from its project file: {found[1]["at"]}: '
+                    f'{found[1]["message"]}')
         return self.side_cache[key]
 
     def serve(self, heads):
@@ -589,6 +591,7 @@ class Gate:
         if known and (known.get('verdict') in ('pass', 'fail')
                       or time.time() - known.get('epoch', 0) < ERROR_REUSE_S):
             return known
+        fail_retries = FAIL_RETRIES if suite.fail_retries is None else suite.fail_retries
         attempts, result, failed, timeouts = 0, None, [], 0
         while attempts < MAX_ATTEMPTS:
             attempts += 1
@@ -602,7 +605,7 @@ class Gate:
                     break
                 log(f'{key[:20]} attempt {attempts}: {result["reason"]}; running it once more')
                 continue
-            if result['verdict'] == 'fail' and len(failed) < FAIL_RETRIES:
+            if result['verdict'] == 'fail' and len(failed) < fail_retries:
                 failed.append(result['log'])
                 log(f'{key[:20]} attempt {attempts} failed; running it once more')
                 continue

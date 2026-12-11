@@ -324,6 +324,16 @@ class Schema(Fixture):
     def test_budget_over_owner_limit(self):
         self.assertEqual(codes(self.check(lambda d: d['gate'].update(budgetSeconds=301))), ['E-SCHEMA'])
 
+    def test_fail_retries_is_zero_or_one(self):
+        for value in (0, 1):
+            self.assertEqual(self.check(lambda d: d['gate'].update(failRetries=value)), [])
+        for value, message in ((2, 'must be at most 1'), (-1, 'must be at least 0'), (0.5, 'must be integer'),
+                               (False, 'must be integer'), ('0', 'must be integer'), (None, 'must be integer')):
+            with self.subTest(value=value):
+                problem, = self.check(lambda d: d['gate'].update(failRetries=value))
+                self.assertEqual((problem['code'], problem['at']), ('E-SCHEMA', '/gate/failRetries'))
+                self.assertIn(message, problem['message'])
+
     def test_keys_no_engine_reads_are_refused(self):
         for at, mutate in (
             ('/repo', lambda d: d['repo'].update(identity='CI')),

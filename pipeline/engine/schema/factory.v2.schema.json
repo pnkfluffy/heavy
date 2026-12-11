@@ -62,6 +62,7 @@
       "required": ["checks"],
       "properties": {
         "budgetSeconds": {"type": "integer", "minimum": 1, "maximum": 300, "description": "Seconds the gate plan may take for a change that touches every file; default and maximum 300 (E-BUDGET)."},
+        "failRetries": {"type": "integer", "minimum": 0, "maximum": 1, "description": "Times the PR gate runs a failed check again before the failure counts; the PR gate uses 1 when absent, and 0 makes the first failure final. A timeout and an infrastructure error keep their own retry."},
         "related": {
           "description": "Land-kit limits for related tests from the runner query; both keys are required.",
           "type": "object",

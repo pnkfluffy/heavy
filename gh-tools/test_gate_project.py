@@ -39,8 +39,8 @@ class ProjectGateTest(unittest.TestCase):
                 cwd = Path(kwargs['cwd'])
                 files = {str(path.relative_to(cwd)) for path in cwd.rglob('*') if path.is_file()}
                 self.heavy.append({'argv': argv, 'env': kwargs['env'], 'files': files})
-            elif argv[0] == 'gh' and argv[2] == '-X':
-                self.contexts.append(next(arg for arg in argv if arg.startswith('context=')))
+            elif argv[0] == 'gh' and argv[2] == '-X':      # a status, or the PR comment of a red gate
+                self.contexts += [arg for arg in argv if arg.startswith('context=')]
             return self.fx.runner(argv, **kwargs)
         return self.new_gate(runner=runner)
 
@@ -111,6 +111,48 @@ class ProjectGateTest(unittest.TestCase):
                     self.set_file(MAIN, text)
                     self.assertIn(key, self.assert_not_served(number))
                     number += 1
+
+    def run_flaky(self, number, **gate):
+        """A PR whose one check fails on its first run only: (its statuses, the last description, the runs)."""
+        flag = Path(self.tmp.name) / f'flaky-{number}'
+        script = f'if [ -f {flag} ]; then exit 0; fi; touch {flag}; exit 1\n'
+        self.set_file(MAIN, base.project_file(MAIN, [], gate={
+            'checks': [check('router', ('/bin/sh', 'tests/run.sh'))], **gate}))
+        head, ran, _ = self.run_pr(number, MAIN, {'tests/run.sh': script})
+        return self.fx.states(head), ran.store.posted(head)['description'], len(self.heavy)
+
+    def test_a_failed_check_runs_once_more_unless_the_project_turns_that_off(self):
+        for number, gate in ((53, {}), (54, {'failRetries': 1})):
+            with self.subTest(gate=gate):
+                states, description, runs = self.run_flaky(number, **gate)
+                self.assertEqual((states, runs), (['pending', 'success'], 2))
+                self.assertIn('router pass on retry', description)
+
+    def test_fail_retries_zero_makes_the_first_failure_final(self):
+        states, description, runs = self.run_flaky(55, failRetries=0)
+        self.assertEqual((states, runs), (['pending', 'failure'], 1))
+        self.assertIn('router fail', description)
+
+    def test_fail_retries_zero_leaves_the_retry_after_a_timeout(self):
+        suite = pr_gate.gate_project.Suite('router', ('true',), None, {}, fail_retries=0)
+        timeout = {'verdict': 'timeout', 'reason': 'past its time', 'log': 'a'}
+        for then, runs in (({'verdict': 'pass', 'log': 'b'}, 2), ({'verdict': 'fail', 'log': 'b'}, 2), (timeout, 2)):
+            with self.subTest(then=then['verdict']):
+                gate = self.new_gate()
+                gate.heavy = mock.Mock(side_effect=[dict(timeout), dict(then)])
+                result = gate.run_suite_once(suite, (('.', then['verdict'] * 8),), 1)
+                self.assertEqual((result['verdict'], result['attempts'], gate.heavy.call_count),
+                                 (then['verdict'], runs, runs))
+
+    def test_a_fail_retries_other_than_zero_or_one_gets_no_gate(self):
+        for number, value in ((56, 2), (57, -1), (58, '0'), (59, True)):
+            with self.subTest(value=value):
+                self.set_file(MAIN, base.project_file(MAIN, [], gate={'checks': [check('router')], 'failRetries': value}))
+                self.assertIn('/gate/failRetries', self.assert_not_served(number))
+
+    def test_fail_retries_reaches_the_jobs_of_the_tests_step(self):
+        tests = gate_project.Tests(('run', '{files}'), ('tests',), 5.0, None, 0)
+        self.assertEqual(tests.suite(1, ['tests/test_a.py']).fail_retries, 0)
 
     def test_every_submission_has_the_gate_placement_and_the_gate_variables(self):
         checks = [dict(base.MAIN_CHECKS[0], env={'FIXTURE_MODE': 'ci'}), *base.MAIN_CHECKS[1:]]
