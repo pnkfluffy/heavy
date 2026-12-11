@@ -2,7 +2,8 @@
 
 Each gate check is one suite; the first check names the branch's side. A project file gives commands, their `when`
 paths, an operating system need and plain environment values. Its gate.tests gives the folders of the test files
-and the one command that runs a list of them; gate_tests.py selects the files of a PR. Trust, lane, hosts, retries,
+and the one command that runs a list of them; gate_tests.py selects the files of a PR. Its gate.failRetries says
+whether a failed check runs once more. Trust, lane, hosts, the retries after a timeout or an infrastructure error,
 the number of test jobs and the status context are not in it: pipeline/engine/config.py refuses a file that names
 one, and gh-tools/pr_gate.py sets them.
 """
@@ -34,6 +35,7 @@ class Suite(NamedTuple):
     os: Optional[str]
     env: dict
     files: tuple = ()   # of a job of the tests step: the test files in its command
+    fail_retries: Optional[int] = None      # gate.failRetries; None leaves it to pr_gate.FAIL_RETRIES
 
 
 class Tests(NamedTuple):
@@ -41,10 +43,12 @@ class Tests(NamedTuple):
     roots: tuple        # the folders of the test files
     file_seconds: float  # the price of a test file that the gate has not timed
     os: Optional[str]
+    fail_retries: Optional[int] = None
 
     def suite(self, number, files):
         at = self.argv.index(FILES)
-        return Suite('tests-%d' % number, (*self.argv[:at], *files, *self.argv[at + 1:]), self.os, {}, tuple(files))
+        return Suite('tests-%d' % number, (*self.argv[:at], *files, *self.argv[at + 1:]), self.os, {}, tuple(files),
+                     self.fail_retries)
 
 
 class Side(NamedTuple):
@@ -116,13 +120,15 @@ def side_of(tree, project, branch):
         return None, config.problem('E-BRANCH', '/repo/branch', f'is "{cfg["repo"]["branch"]}", not "{branch}"')
     if refused := unsupported(cfg):
         return None, config.problem('E-GATE', *refused)
+    retries = cfg['gate'].get('failRetries')
     suites = {check['id']: Suite(check['id'], tuple(check['run']), os_need(check.get('needs', [])),
-                                 dict(check.get('env', {})))
+                                 dict(check.get('env', {})), fail_retries=retries)
               for check in cfg['gate']['checks']}
     tests = None
     if step := cfg['gate'].get('tests'):
         tests = Tests(tuple(cfg['tests'][step['use']]['command']), tuple(step['select']['roots']),
-                      float(step.get('fileSeconds', gate_tests.FILE_SECONDS)), os_need(step.get('needs', [])))
+                      float(step.get('fileSeconds', gate_tests.FILE_SECONDS)), os_need(step.get('needs', [])),
+                      retries)
     return Side(cfg['gate']['checks'][0]['id'], cfg, suites, tests), None
 
 

@@ -20,6 +20,8 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   nothing changes.
 - `heavy project add -- <cmd>` on a machine with no Heavy config writes the project name into the starter
   `.ci/factory.json`, so `pipeline/cli.py validate --tree` and `plan gate --tree` accept the file.
+- `gate.failRetries` in `.ci/factory.json`: `0` makes the first failure of a check final for that repository's
+  PR gate. `1`, the default and the most, runs a failed check once more, as before.
 - `python3 dashboard/factory/server.py --sample` serves the recorded sample fleet on the default port 43002. With
   no Heavy job logged on this machine, the dashboard page says so in one line and names that command, and so do
   the server's start text and, on a machine with no Heavy config, the `Dashboard:` line of `heavy`.
