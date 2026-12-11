@@ -154,6 +154,58 @@ class RunnerBundles(unittest.TestCase):
         again = self.live._ssh(command, input=json.dumps({"action": "status", "job": job}))
         self.assertEqual(json.loads(again.stdout)["command_timing"], timing)
 
+    def test_detached_job_env_values_never_reach_the_host_disk(self):
+        self.assertTrue(self.live.push_runner())
+        base = Path(self.live.base)
+        node_bin = base / "node" / "v22.23.4" / "bin"
+        node_bin.mkdir(parents=True)
+        (node_bin / "node").touch()
+        secret = "fixture-cleartext-" + os.urandom(8).hex()
+        scan = ('import os, signal, sys\n'
+                'needle = os.environ["HEAVY_FIXTURE_SECRET"].encode()\n'
+                'hits = []\n'
+                'for folder, _, names in os.walk(sys.argv[1]):\n'
+                '    for name in names:\n'
+                '        try:\n'
+                '            with open(os.path.join(folder, name), "rb") as stream:\n'
+                '                hits += [name] if needle in stream.read() else []\n'
+                '        except OSError:\n'
+                '            pass\n'
+                'print("fixture-secret-files", hits, flush=True)\n'
+                'if sys.argv[2] == "term":\n'
+                '    os.kill(os.getpid(), signal.SIGTERM)\n'
+                'sys.exit(int(sys.argv[2]))\n')
+        command = self.live.remote_command("detached")
+        for index, outcome in enumerate(("0", "2", "term")):
+            with self.subTest(outcome=outcome):
+                job = "20260101000333-%04x" % index
+                header = {
+                    "job_id": job, "wt_name": "env-secret-%d" % index, "manifest_len": 0, "rel_cwd": ".",
+                    "default_node": "22.23.4", "no_install": True, "cpus": 1,
+                    "env": {"HEAVY_FIXTURE_SECRET": secret},
+                    "argv": [sys.executable, "-c", scan, str(base), outcome],
+                }
+                start = self.live._ssh(command, input=json.dumps({
+                    "action": "start", "job": job, "header": header, "manifest": "",
+                }))
+                self.assertEqual(start.returncode, 0, start.stderr)
+                status = json.loads(start.stdout)
+                deadline = time.monotonic() + 15
+                while status["state"] != "finished" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    call = self.live._ssh(command, input=json.dumps({"action": "status", "job": job}))
+                    self.assertEqual(call.returncode, 0, call.stderr)
+                    status = json.loads(call.stdout)
+                output = base64.b64decode(status.get("output", "")).decode()
+                self.assertEqual(status["state"], "finished", output)
+                self.assertIn("fixture-secret-files []", output)
+                self.assertEqual(status["exit"] == 0, outcome == "0", output)
+                left = [str(path) for path in base.rglob("*")
+                        if path.is_file() and not path.is_symlink() and secret.encode() in path.read_bytes()]
+                self.assertEqual(left, [])
+                detached = base / "jobs" / (job + ".remote")
+                self.assertEqual((detached / "input").stat().st_mode & 0o777, 0o600)
+
     def test_candidate_install_does_not_change_live_detached_entry(self):
         self.assertTrue(self.live.push_runner())
         approved = self.installed_files(self.live)
