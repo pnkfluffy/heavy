@@ -286,7 +286,8 @@ class MinimalFleet(unittest.TestCase):
     def test_without_any_config_the_command_inherits_the_open_file_descriptors_above_2(self):
         read, write = os.pipe()
         self.addCleanup(os.close, read)
-        run = self.start("echo inherited >&%d" % write, pass_fds=(write,), stderr=subprocess.DEVNULL)
+        run = self.start(sys.executable, "-c", "import os; os.write(%d, b'inherited\\n')" % write, pass_fds=(write,),
+                         stderr=subprocess.DEVNULL)
         os.close(write)
         self.assertEqual(run.wait(timeout=60), 0)
         self.assertEqual(os.read(read, 100), b"inherited\n")
