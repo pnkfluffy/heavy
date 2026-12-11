@@ -6159,7 +6159,7 @@ def detached_reply(request):
 
 def cmd_supervise():
     """Run the job's runner. The -e values come on stdin and reach the runner through a pipe, never a file."""
-    env = json.loads(sys.stdin.buffer.read() or b"{}")
+    env = json.loads(sys.stdin.buffer.read())
     job = sys.argv[2]
     directory = detached_dir(job)
     lock = int(sys.argv[3])
