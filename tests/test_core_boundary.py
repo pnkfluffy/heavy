@@ -13,6 +13,12 @@ import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "router"))
+import admission_surface  # noqa: E402
+
+# The standard library's module names. Python 3.9, /usr/bin/python3 on a Mac, has no sys.stdlib_module_names: there
+# the router's own list answers (the built-in modules and the standard library folder's entries).
+STANDARD = admission_surface.standard_modules()
 
 NOT_CORE = re.compile(r"""(^|/)(tests?|testdata)/|(^|/)test_[^/]*$|\.test\.mjs$|\.md$|^\.github/|^(LICENSE|NOTICE|VERSION)$""")
 SETUP_DOCS = ("README.md",)
@@ -135,7 +141,7 @@ class CoreBoundary(unittest.TestCase):
                     continue
                 for name in names:
                     top = name.split(".")[0]
-                    if top in sys.stdlib_module_names or top in local or top == "__future__" or guarded(node, parents):
+                    if top in STANDARD or top in local or top == "__future__" or guarded(node, parents):
                         continue
                     found[(rel, top)] = node.lineno
         self.assertEqual(sorted(set(found) - set(KNOWN_IMPORTS)), [], "core imports a module outside the standard "
