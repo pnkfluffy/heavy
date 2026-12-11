@@ -61,17 +61,7 @@ import re, os, sys, json, time, subprocess, hashlib, shlex, fcntl, signal, pwd, 
 sys.dont_write_bytecode = True
 
 
-def version_line():
-    """The one-line version for `heavy --version`: the commits of the VERSION file beside router/. It needs no
-    config, so a run of this file answers `--version` below, before the imports that read the site and fleet config.
-    cli() answers it for a program that imports this module."""
-    try:
-        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "VERSION")) as stream:
-            words = stream.read().split()
-    except OSError:
-        return "heavy (no VERSION file)"
-    return " ".join(["heavy"] + [word[:12] for word in words])
-
+from heavy_version import version_line
 
 if __name__ == "__main__" and sys.argv[1:] == ["--version"]:
     print(version_line())

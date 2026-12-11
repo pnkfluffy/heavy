@@ -38,7 +38,7 @@ cd ~/code/myapp && heavy project add -- make test && heavy gate   # writes .ci/f
 
 With no host added, `heavy <cmd>` runs here directly as your user, the same as typing the command yourself ([details](#before-you-add-a-machine)).
 
-**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,110 Python tests on x86_64 Ubuntu and on arm64 macOS. The suite also passes on ARM64 Linux (aarch64, as on a Raspberry Pi 5): Heavy is Python standard library and POSIX `sh`, with nothing to compile. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
+**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,111 Python tests on x86_64 Ubuntu and on arm64 macOS. The suite also passes on ARM64 Linux (aarch64, as on a Raspberry Pi 5): Heavy is Python standard library and POSIX `sh`, with nothing to compile. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
 
 ## What Heavy does
 
@@ -49,7 +49,7 @@ laptop$ heavy npm test
 ```
 
 - **Runs each job on your least busy machine.** `heavy npm test` picks a host from live CPU, memory and disk, syncs the work tree to it, and streams the output back.
-- **Runs jobs in parallel; caching and sharding stay yours.** The PR gate checks open PRs together and splits its tests over up to 8 jobs. Heavy caches no build output and sets no shard index: one `heavy` call per shard is one job ([scale notes](#scale-notes)).
+- **Runs jobs in parallel.** The PR gate checks open PRs together and splits its tests over up to 8 jobs ([scale notes](#scale-notes)).
 - **Gates PRs fast, then finds and reverts a bad merge.** A short gate lands the PR. The post-merge batch runs the long suites, bisects a red one and reverts the culprit.
 - **Runs any command, with any Git host.** `heavy cargo test`, `heavy pytest` and `heavy gate` work on GitLab too. The PR gate needs GitHub.
 - **Says what runs as whom.** A job runs as the SSH user you name and can do what that user can. Heavy adds no sandbox, uses your own keys, and never accepts a host key ([what runs where](#security)).
@@ -89,7 +89,7 @@ The second machine runs Linux or macOS and needs an SSH server, Git, rsync 3.1 o
 
 - **Caches.** Heavy keeps no cache of build outputs and moves none between hosts. Per host it keeps Git mirrors and, for a Node.js project, `node_modules` per lock file. A cache that your build keeps in the SSH user's home stays there; Heavy trims only the npm, pnpm and Playwright caches, when a host is short of disk. Keep a cache outside the work tree, because a job can get a fresh copy of the tree. The PR gate reuses a verdict for the same command on the same trees.
 - **Shards.** Heavy sets no shard index: run one `heavy` call per shard, and each call is one job. The PR gate splits only `test_*.py`, `*.test.js` and `*.test.mjs` files, over up to 8 jobs. A batch suite is one job.
-- **Secrets.** On a job host, a job gets only the variables that you name with `-e` or with `env_passthrough` in `routing.json`. The host keeps each `-e` value in clear text under `~/compute-router.noindex/jobs/` until cleanup. With no host added, the command runs here with your whole environment.
+- **Secrets.** On a job host, a job gets only the variables of your environment that you name with `-e` or with `env_passthrough` in `routing.json`. The host keeps their values in clear text, by default under `~/compute-router.noindex/jobs/`, until cleanup ([details](SECURITY.md#environment-variables-and-secrets)). With no host added, the command runs here with your whole environment.
 
 <a id="3-add-your-own-machine-5-minutes"></a>
 <a id="3-add-this-machine-2-minutes"></a>
@@ -284,7 +284,7 @@ A routing or site file reads the `system.json` in its own directory.
 - **No sandbox.** Heavy does not isolate a job in a container or a namespace. On Linux it puts the job in a systemd user scope, only to stop it cleanly.
 - **No host, or a local-only host.** `heavy <cmd>` runs here directly as your user, with no SSH, the same as `heavy --local <cmd>`. It opens no port and writes nothing under `~/.ssh`.
 - **PR gate.** The gate runs a PR head only when the repository's GitHub ID equals the pinned `repo_id`, the base and head are in that repository (no forks), the author is in `pushers`, and a `pushers` account pushed the head.
-- **Secrets.** Proof records keep the names of `-e` variables and a digest, never the values. Heavy does not sync `.env`, key, or credential files by default.
+- **Secrets.** A job host keeps the values of `-e` and `env_passthrough` variables in clear text until cleanup, and a `-e` value shows in the process list here ([details](SECURITY.md#environment-variables-and-secrets)). Proof records keep the names of `-e` variables and a digest, never the values. Heavy does not sync `.env`, key, or credential files by default.
 - **Listeners.** The queue listens only on a Unix socket. The dashboard binds to `127.0.0.1` by default and has no authentication.
 
 ## Terms

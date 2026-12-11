@@ -30,9 +30,19 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 
 - `heavy --version` prints the version line when the site or fleet config that Heavy finds cannot be validated
   (was: a traceback). It now needs no config, as the help says.
+- The launcher `router/cli/heavy.py` also answers `heavy --version` with no config (was: a traceback when the site
+  config could not be read). The version line comes from `router/heavy_version.py`, which reads no config.
+- `SECURITY.md` said that the `main` branch of this repository requires an approved PR. It requires 4 checks, which
+  admins can bypass, and no approval. The text now says so.
 
 ### Changed
 
+- `SECURITY.md` has a section "Environment variables and secrets": what a job gets on this machine and on a job host,
+  that a job host keeps the values of `-e` and `env_passthrough` variables in clear text, by default under
+  `~/compute-router.noindex/jobs/`, until cleanup, and that a `-e` value is on the command line here. The README
+  `Security` and `Scale notes` bullets link to it.
+- README: "Heavy caches no build output and sets no shard index" leaves "What Heavy does"; the same facts stay in
+  `Scale notes`.
 - The README lead says that Heavy runs a job on the least busy machine you own, "this one, then more over SSH".
 - The README `Add machines` section now follows "What Heavy does": the two-machine commands and their output are
   above line 85. A new `Scale notes` part says what Heavy does with caches, shards and `-e` values, and "What Heavy

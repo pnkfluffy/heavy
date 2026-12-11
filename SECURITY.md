@@ -2,9 +2,9 @@
 
 ## Trust model
 
-`heavy` runs the command that its caller gives it on other hosts, over SSH, as the CI user of each host.
-Callers are trusted: give access to `heavy` only to users and agents who may run code on every job host.
-A job runs as the CI user. Anything that the CI user can do, a job can do.
+`heavy` runs the command that its caller gives it on your job hosts, over SSH, as the SSH login user of each host
+(the CI user). Callers are trusted: give access to `heavy` only to users and agents who may run code on every job
+host. Anything that the CI user can do, a job can do. Heavy adds no sandbox.
 
 Network exposure:
 
@@ -16,19 +16,42 @@ Network exposure:
   (`bind_ip`). The relay accepts connections only from the caller's IP addresses (`allow`) and stops with the job.
   Use it only on a private network (for example a tailnet).
 
+## Environment variables and secrets
+
+- **No host, or a local-only host.** `heavy <cmd>` runs on this machine with your whole environment, the same as
+  typing the command yourself.
+- **On a job host**, a job gets only these variables of your environment: the ones that you name with
+  `-e NAME=VALUE`, and the ones that match an `env_passthrough` pattern of `routing.json`. The runner sets the rest:
+  the host's `HOME`, `USER` and `SHELL`, a `PATH`, and Heavy's own `HEAVY_*` variables. Heavy never passes your own
+  `HOME`, `PATH`, `PWD`, `OLDPWD`, `TMPDIR`, `TMP` or `TEMP`, nor its `HEAVY_OUTSIDE_*` and `HEAVY_<PLUG>_*`
+  variables, even with `-e`.
+- **Clear text on the job host.** The job host writes the job's request, with the names and values of the variables
+  that you pass, in clear text to `BASE/jobs/JOB.remote/input`. `BASE` is the host's `base_dir`, by default
+  `~/compute-router.noindex` in the CI user's home. The folder has mode 0700; the file inside is not private on its
+  own. The host keeps the file until cleanup removes the job's folder. Anyone who can read the CI user's files on
+  that host can read the values.
+- **Clear text on this machine.** A `-e` value is part of the `heavy` command line, so the process list and your
+  shell history can show it. To keep a value off the command line, export it and name it in `env_passthrough`.
+- **Proof records** keep the names of the `-e` variables and one digest of their names and values, never the
+  values.
+- **Files.** Heavy does not copy `.env`, `.env.local`, `.env.*.local`, `.envrc`, `*.pem`, `*.p12`, `id_rsa*` or
+  `id_ed25519*` files into the job's work tree, nor untracked `.env.*`, `*.key`, `credentials*.json` and
+  `service-account*.json` files (names that end in `.example` or `.sample` excepted). You change these lists with
+  `sync.never_sync_globs` and `sync.never_sync_untracked_globs` in `routing.json`. With `COMPUTE_GIT_SYNC=1`,
+  tracked files on these lists still reach the host as Git objects.
+
 ## PR gate trust
 
 The pre-merge gate (`gh-tools/pr_gate.py`) runs PR code on your job hosts. It runs a PR head only when all of
 these are true:
 
 - GitHub's ID for the enrolled `owner/repo` is the `repo_id` pinned in `system.json` (`heavy project add` reads it
-  from GitHub once and writes it). A deleted repository's name can be used
-  again by a new repository. On a different or missing ID the gate logs an `ERROR` line, fetches nothing and
-  posts no status.
+  from GitHub once and writes it). A deleted repository's name can be used again by a new repository. On a different
+  or missing ID, the gate logs an `ERROR` line, fetches nothing and posts no status.
 - The base and head of the PR are in that repository (no forks), and the PR author is in `pushers` of
   `system.json`. Without `pushers` the gate serves nobody.
-- An account in `pushers` pushed the head. Any account with write access can
-  push to a PR branch, so the author alone does not decide who wrote the head. The gate reads the newest push to
+- An account in `pushers` pushed the head. Any account with write access can push to a PR branch, so the author
+  alone does not decide who wrote the head. The gate reads the newest push to
   the head branch from the repository activity API (`GET /repos/OWNER/REPO/activity`, one call per new head; the
   token needs read access to the repository). If that push did not make the current head, or GitHub gives no
   pusher, the gate skips the head and logs `pusher unknown`. It reads it again after 5 minutes.
@@ -48,8 +71,8 @@ context; its statuses are ignored. Without `gate_publisher`, no `ci-cd/gate` sta
 
 The self-hosted gate also checks the pusher of each branch head that it serves (the enrolled branch and its
 `gate_branches`), with the same exact-commit check as a PR head. Keep write access to private gated repositories
-limited to trusted accounts. The public Heavy repository's main branch requires an approved PR
-and the GitHub Actions `ci-cd/gate` check. GitHub-hosted runners run that check.
+limited to trusted accounts. The public Heavy repository's `main` branch requires 4 checks to pass: `ci-cd/gate`,
+`leaks`, and `test` on Ubuntu and on macOS. GitHub-hosted runners run them. Repository admins can bypass them.
 
 ## Privileges on job hosts
 
@@ -135,7 +158,8 @@ secret-looking name, and takes no paid offer by default. A missing, slow or brok
 - Use a separate, unprivileged CI user on each job host. Give it only the sudoers line of the root helper.
 - Keep `~/.config/compute/` out of Git and private to the CI user. Its `system.json` names your hosts, logins and
   repositories. A checkout's `config/site.json`, `config/routing.json` and `config/system.json` name them too.
-- Put credentials in the environment of the job host, not in a config file.
+- Put credentials in the environment of the job host, not in a config file. A value that you pass with `-e` or
+  `env_passthrough` is stored on the job host ([Environment variables and secrets](#environment-variables-and-secrets)).
 
 ## Report a problem
 

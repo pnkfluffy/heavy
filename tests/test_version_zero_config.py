@@ -1,5 +1,5 @@
-"""`heavy --version` needs no config: it prints the version line and exits 0 when the site settings that Heavy
-finds cannot be read or validated.
+"""`heavy --version` needs no config: `router/heavy.py` and the launcher `router/cli/heavy.py` print the version
+line and exit 0 when the site settings that Heavy finds cannot be read or validated.
 
 Each call names its site file through COMPUTE_SITE_CONFIG, the first file Heavy looks for, so the result does not
 depend on the home of the machine that runs the suite."""
@@ -42,6 +42,19 @@ class VersionNeedsNoConfig(unittest.TestCase):
         result = subprocess.run([sys.executable, launcher, "heavy", "--version"], cwd=ROOT, env=env,
                                 capture_output=True, text=True, timeout=120)
         self.assertEqual((result.returncode, result.stdout), (0, self.expected()), result.stderr)
+
+    def test_the_launcher_prints_the_version_line_with_a_site_file_that_heavy_cannot_read(self):
+        launcher = os.path.join(ROOT, "router", "cli", "heavy.py")
+        with tempfile.TemporaryDirectory() as folder:
+            for name, text in BROKEN_SITES.items():
+                site = os.path.join(folder, "site.json")
+                with open(site, "w", encoding="utf-8") as stream:
+                    stream.write(text)
+                with self.subTest(name):
+                    env = dict(os.environ, COMPUTE_SITE_CONFIG=site)
+                    result = subprocess.run([sys.executable, launcher, "heavy", "--version"], cwd=ROOT, env=env,
+                                            capture_output=True, text=True, timeout=120)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, self.expected(), ""))
 
     def test_the_broken_site_file_still_stops_a_command_that_needs_config(self):
         with tempfile.TemporaryDirectory() as folder:
