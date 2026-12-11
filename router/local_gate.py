@@ -75,16 +75,19 @@ def top(folder):
 
 
 def stop(child):
-    """End a step and all that it started: SIGTERM to its process group, then SIGKILL after the grace."""
+    """End a step and all that it started: SIGTERM to its process group, then SIGKILL after the grace, or at once
+    when an interrupt in the grace ends this command. A group that has already ended answers ESRCH on Linux and
+    EPERM on macOS, where its ended processes can still be listed; both mean that nothing is left to stop."""
     try:
         os.killpg(child.pid, signal.SIGTERM)
-        try:
-            child.wait(TERM_GRACE_S)
-        except subprocess.TimeoutExpired:
-            pass
-        os.killpg(child.pid, signal.SIGKILL)
-    except ProcessLookupError:
+        child.wait(TERM_GRACE_S)
+    except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
         pass
+    finally:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     return child.wait()
 
 
@@ -130,12 +133,22 @@ def main(argv):
     parser = argparse.ArgumentParser(prog="heavy gate", usage="heavy gate [--tree DIR] [--limit SECONDS]",
                                      add_help=False)
     parser.add_argument("--tree")
-    parser.add_argument("--limit", type=int, default=LIMIT_S)
+    parser.add_argument("--limit", default=str(LIMIT_S))
     parser.add_argument("-h", "--help", action="store_true")
     args = parser.parse_args(argv)
     if args.help:
         print(__doc__.strip())
         return 0
+    if args.tree == "":
+        print("heavy gate: --tree needs a folder, not an empty value", file=sys.stderr)
+        return 2
+    try:
+        limit = int(args.limit)
+    except ValueError:
+        limit = 0
+    if limit < 1:
+        print("heavy gate: --limit needs a whole number of seconds above 0, not %r" % args.limit, file=sys.stderr)
+        return 2
     root = os.path.abspath(args.tree) if args.tree else top(os.getcwd())
     path = os.path.join(root, CONFIG)
     plan, problems = read(root)
@@ -155,8 +168,13 @@ def main(argv):
     if not steps:
         say("heavy gate: no check ran: gate.checks of %s is empty, and this command does not run %s" % (path, tests))
         return 2
-    say("heavy gate: project %s, %s of %s, on this machine as you in the work tree as it is, with no SSH, GitHub or "
-        "sandbox" % (plan["project"], count(len(steps)), path))
+    for step in steps:
+        if "\0" in "".join((*step.argv, *step.env, *step.env.values())):
+            say("heavy gate: no check ran: check %s in %s holds a NUL byte, which no command can take"
+                % (step.id, path))
+            return 2
+    say("heavy gate: project %s, %s of %s, on this machine directly as your user in the work tree as it is, with no "
+        "SSH or GitHub" % (plan["project"], count(len(steps)), path))
     if len(steps) < len(plan["steps"]):
         say("not run here: " + tests)
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -165,7 +183,7 @@ def main(argv):
     for index, step in enumerate(steps, 1):
         label = "[%d/%d] %s:" % (index, len(steps), step.id)
         say("%s %s" % (label, shlex.join(step.argv)))
-        results.append(run(step, root, args.limit))
+        results.append(run(step, root, limit))
         say("%s %s" % (label, results[-1].line()))
     failed = [result.step.id for result in results if result.code or result.timed_out]
     took = sum(result.seconds for result in results)
@@ -173,6 +191,6 @@ def main(argv):
         say("gate red: %d of %s failed in %.1f s: %s" % (len(failed), count(len(results)), took, ", ".join(failed)))
         return 1
     say("gate green: %s passed in %.1f s" % (count(len(results)), took))
-    say("next: to gate pull requests with %s, commit it; the PR gate needs GitHub and an SSH host: `heavy host add`, "
-        "then `heavy project add`" % CONFIG)
+    say("next: to gate pull requests, commit %s; the PR gate needs GitHub and an SSH host" % CONFIG)
+    say("add it: `heavy host add` (this machine) or `heavy host add NAME USER@ADDR`, then `heavy project add`")
     return 0

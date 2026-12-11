@@ -63,10 +63,10 @@ run check-batch-paths 'sh examples/demo/batch.sh > "$HOME/batch.out" 2>&1 &&
   sh examples/demo/batch.sh --proof "$HOME/proof" >> "$HOME/batch.out" 2>&1 && cat "$HOME/batch.out" &&
   grep -oE "(^| )/[^ ]+" "$HOME/batch.out" | sed "s/^ //" > "$HOME/paths" && test -s "$HOME/paths" &&
   while read -r p; do test -e "$p" || { echo "missing after exit: $p"; exit 1; }; done < "$HOME/paths"'
-awk '/^```sh$/ { inside = 1; next } /^```/ { if (inside && found) exit; inside = 0; next }
-  inside && !/^git clone / && !/^cd heavy$/ { sub(/^ +/, ""); print; if ($0 == "sh examples/demo/run.sh") found = 1 }' \
-  "$root/README.md" > "$box/src/heavy/try.sh"
-run check-readme-try 'cat try.sh && grep -qx "sh examples/demo/run.sh" try.sh && sh -eu try.sh'
+awk '/^```sh$/ { inside = 1; next } inside && /^```/ { exit } inside' "$root/README.md" > "$box/src/heavy/quick.sh"
+run check-readme-try 'cat quick.sh && case "$(sed -n 1p quick.sh)" in "git clone "*" && cd heavy &&") ;; *) exit 1 ;; esac &&
+  [ "$(sed -n 2p quick.sh)" = "sh examples/demo/run.sh" ] && ! grep -q "^[[:space:]]" quick.sh &&
+  sed 1d quick.sh > try.sh && ! grep -q ".\{33\}" try.sh && sh -eu try.sh'
 awk '/^### Your own repo / { found = 1 } found && /^```sh$/ { inside = 1; next } inside && /^```/ { exit } inside' \
   "$root/README.md" > "$box/src/heavy/own.sh"
 run check-readme-own-repo 'mkdir -p "$HOME/code/myapp" && git init -q "$HOME/code/myapp" &&
@@ -111,7 +111,7 @@ dash_errors=$(grep -ciE 'error|errno|traceback|no such file|gh_token|denied' "$o
 dash_logs=$(grep -E '^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] ' "$out/15-factory.out" | grep -vc 'listening on' || true)
 noticed() {
   [ "$(code check-echo-before-add)" = 0 ] && [ "$(wc -l < "$1" | tr -d ' ')" -eq 3 ] && grep -qx hello "$1" &&
-    grep -qx '\[heavy\] no host added: `heavy <cmd>` runs here as you, with no SSH and no sandbox; `heavy host add` sets up hosts and ends this notice' "$1"
+    grep -qx '\[heavy\] no host added: `heavy <cmd>` runs here directly as your user, with no SSH; `heavy host add` sets up hosts and ends this notice' "$1"
 }
 hostless() {
   for label in "$@"; do
@@ -135,19 +135,20 @@ check 'dashboard/factory/server.py --help names --port' grep -q -- '--port' "$ou
 sample='python3 dashboard/factory/server.py --sample'
 empty_page() {
   [ "$(code check-page-empty)" = 0 ] && grep -qx "Sample fleet: $sample" "$out/15-factory.out" &&
-    grep -q "<p class=\"fleet\" id=\"empty\">Empty fleet: .*<code>$sample</code></p>" "$out/check-page-empty.out"
+    grep -q '<section id="empty" aria-labelledby="emptyTitle"><h2 id="emptyTitle">No machines yet</h2>' "$out/check-page-empty.out" &&
+    grep -q "<code id=\"sampleCmd\">$sample</code>" "$out/check-page-empty.out"
 }
 sample_page() {
   for label in "$@"; do
     [ "$(code "$label")" = 0 ] && grep -q 'listening on http://127.0.0.1:43002/' "$out/$label.out" &&
       grep -q '<p class="fleet">Sample fleet: recorded data' "$out/$label.out" && grep -q '"jobs":\[{' "$out/$label.out" &&
-      ! grep -q '<p class="fleet" id="empty"' "$out/$label.out" || return 1
+      ! grep -q '<section id="empty"' "$out/$label.out" || return 1
   done
 }
 live_page() {
-  [ "$(code check-page-data)" = 0 ] && ! grep -q '<p class="fleet"' "$out/check-page-data.out"
+  [ "$(code check-page-data)" = 0 ] && ! grep -q -e '<p class="fleet"' -e '<section id="empty"' "$out/check-page-data.out"
 }
-check 'with no Heavy job logged, the dashboard names the --sample command at start and in one line of its page' empty_page
+check 'with no Heavy job logged, the dashboard names the --sample command at start and in the empty state of its page' empty_page
 check 'server.py --sample and examples/demo/dashboard.sh serve the recorded sample fleet on port 43002 and say so' \
   sample_page check-page-sample check-page-demo
 check 'with a Heavy job log, the dashboard page has no empty or sample line' live_page
@@ -171,20 +172,20 @@ check 'hooks.sh with no tool prints what it is and how to call it, and exits 0' 
   '[ "$1" = 0 ] && grep -q "post-merge batch" "$2" && grep -q "^usage: " "$2"' sh \
   "$(code 18-hooks-usage)" "$out/18-hooks-usage.out"
 check 'hooks.sh with an unknown tool exits 2' [ "$(code check-hooks-unknown)" = 0 ]
-check 'the README quick start commands exit 0' [ "$(code check-readme-try)" = 0 ]
+check 'the README quick start clones on a line that ends in &&, then runs flush-left lines of 32 characters or fewer that exit 0' [ "$(code check-readme-try)" = 0 ]
 check 'the README commands for your own repository link heavy, run make test here and print gate green' sh -c \
   '[ "$1" = 0 ] && [ "$(grep -cx "toy tests ok" "$2")" = 2 ] && grep -q "^gate green: 1 check passed" "$2"' sh \
   "$(code check-readme-own-repo)" "$out/check-readme-own-repo.out"
 check 'dashboard/factory/server.py --port PORT is in --help and serves there' [ "$(code check-dashboard-port)" = 0 ]
 local_only_added() {
   [ "$(code 11-host-add)" = 0 ] && [ "$(wc -l < "$1")" -eq 3 ] &&
-    sed -n 1p "$1" | grep -q 'local-only host: `heavy <cmd>` runs here as you, with no SSH and no sandbox' &&
+    sed -n 1p "$1" | grep -q 'local-only host: `heavy <cmd>` runs here directly as your user, with no SSH' &&
     sed -n 2p "$1" | grep -q '^next: ' && sed -n 3p "$1" | grep -q '`heavy host add` again' &&
     ! grep -q -e 'fix:' -e '\.ssh' "$1"
 }
 added_again() {
   [ "$(code check-host-add-again)" = 0 ] && grep -q '^  fix: ' "$1" &&
-    sed -n 1p "$1" | grep -q '^already added (local-only): `heavy <cmd>` runs here as you, with no SSH and no sandbox$'
+    sed -n 1p "$1" | grep -q '^already added (local-only): `heavy <cmd>` runs here directly as your user, with no SSH$'
 }
 check 'heavy host add with no SSH server adds a local-only host in 3 lines, with no fix line and no ~/.ssh path' \
   local_only_added "$out/11-host-add.out"

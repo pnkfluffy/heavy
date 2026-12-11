@@ -16,6 +16,8 @@ usage: heavy [opts] <cmd...>        run on the best host (compute class unless t
                      ~/.config/compute/system.json (default: this machine as local at localhost)
        heavy project add [OWNER/REPO] [--replace] [-- CMD...]  enroll the repository of this checkout; with CMD,
                      write a starter .ci/factory.json (router/onboard.py)
+       heavy gate [--tree DIR] [--limit SECONDS]  run the checks of .ci/factory.json here, now: no SSH, no GitHub
+                     (router/local_gate.py; `heavy gate --help` for the exit codes)
 opts:  --probe-run     run a diagnostic without cached capability exclusions or a derived Git base
        --retry-infra N  retry other infrastructure failures up to N times (or COMPUTE_RETRY_INFRA).
                         SSH loss before a command result gets one attempt on a different host.
@@ -12741,6 +12743,7 @@ Start here:
   heavy status                    load, memory and running jobs on every host
   heavy log 20                    the last 20 jobs
   heavy project add -- npm test   gate the GitHub repository of this checkout with that command
+  heavy gate                      run the gate checks of this checkout here, now: no SSH, no GitHub
 
 More: heavy help all (every command and option), heavy --version
 Dashboard: python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)"""
@@ -12751,7 +12754,6 @@ DASHBOARD_HELP = ("python3 dashboard/factory/server.py in the Heavy checkout (--
                   "http://127.0.0.1:43002/)")
 RUN_HELP = ("run any command on the best host: heavy <cmd...>",
             "run any command, on this machine until you add an SSH host: heavy <cmd...>")
-GATE_HELP = "  heavy gate                      run the gate checks of this checkout here, now: no SSH, no GitHub\n"
 
 
 def version_line():
@@ -12772,8 +12774,7 @@ def configured():
 def quick_help():
     if configured():
         return QUICK_HELP
-    return (QUICK_HELP.replace(*HOST_ADD_HELP).replace(*RUN_HELP).replace(*DASHBOARD_HELP)
-            .replace("\n\nMore:", "\n" + GATE_HELP + "\nMore:"))
+    return QUICK_HELP.replace(*HOST_ADD_HELP).replace(*RUN_HELP).replace(*DASHBOARD_HELP)
 
 
 def cli():
@@ -12782,15 +12783,19 @@ def cli():
         return 0
     import no_hosts
     state = no_hosts.state(os.path.dirname(INSTALLED_CONFIG), configured())
-    if sys.argv[1:3] in (["host", "add"], ["project", "add"]):   # the system file of a new fleet: no config read
+    args, own = sys.argv[1:], state != no_hosts.FLEET and no_hosts.own_command(sys.argv[1:])
+    if own:
+        args = own[0]
+        os.environ.update(own[1])
+    if args[:2] in (["host", "add"], ["project", "add"]) or own and args[0] in ("host", "project"):
         import onboard
-        return onboard.main(sys.argv[1:], state)
-    if sys.argv[1:2] == ["demo"]:
+        return onboard.main(args, state)
+    if args[:1] == ["demo"]:
         import onboard
-        os.execv("/bin/sh", ["sh", onboard.DEMO, *sys.argv[2:]])
-    if sys.argv[1:2] == ["gate"]:
+        os.execv("/bin/sh", ["sh", onboard.DEMO, *args[1:]])
+    if args[:1] == ["gate"]:
         import local_gate
-        return local_gate.main(sys.argv[2:])
+        return local_gate.main(args[1:])
     if sys.argv[1:2] == ["runner-spec"]:
         if len(sys.argv) != 3:
             sys.exit("usage: heavy runner-spec HOST")

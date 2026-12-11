@@ -18,7 +18,8 @@ Every source is read-only. Background threads refresh a cache; HTTP requests onl
 
 Test mode: CIF_REPLAY=a.json,b.json serves recorded /factory/api answers instead of live data (no reader runs);
 GET /replay/next switches to the next one. Use it only on a spare port bound to 127.0.0.1.
---sample serves the recorded sample fleet of examples/demo the same way.
+--sample serves the recorded sample fleet of examples/demo the same way, on the config templates (CIF_SAMPLE): it
+reads no file of this home, no queue socket and no host.
 """
 import argparse
 import datetime as dt
@@ -41,6 +42,8 @@ from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+if __name__ == "__main__" and "--sample" in sys.argv[1:]:
+    os.environ["CIF_SAMPLE"] = "1"
 import attempts  # noqa: E402
 import web_remote  # noqa: E402
 import disk  # noqa: E402
@@ -78,11 +81,24 @@ KIT_PER_LOOP = 2
 KIT_RUNS = 60
 REVERT_RECHECK = 300
 PORT = listen_port()
-REPLAY = [p for p in os.environ.get("CIF_REPLAY", "").split(",") if p]
 SAMPLE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "examples", "demo", "dashboard-replay.json")
+REPLAY = [SAMPLE] if config.SAMPLE else [p for p in os.environ.get("CIF_REPLAY", "").split(",") if p]
 SAMPLE_NOTE = "Sample fleet: recorded data, not live data from this machine."
+SAMPLE_MACHINES = (
+    b'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Machines</title>'
+    b'<meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;padding:28px 22px;'
+    b'background:#0e0f12;color:#8a909c;font:18px/1.4 -apple-system,BlinkMacSystemFont,Inter,system-ui,sans-serif}'
+    b'h2{margin:0 0 8px;color:#e9ebef;font-size:28px}p{margin:0;max-width:640px}</style></head><body>'
+    b'<h2>Not part of the sample</h2><p>The Machines tab shows the live CPU, memory and disk of your own hosts. '
+    b'The recorded sample fleet fills the Factory and Time river tabs.</p></body></html>')
 EMPTY_NOTE = ("Empty fleet: Heavy has logged no job on this machine yet (the demos and local-only runs are not "
               "logged).")
+EMPTY_PAGE = ('<section id="empty" aria-labelledby="emptyTitle"><h2 id="emptyTitle">No machines yet</h2>'
+              '<p>This is normal on a new machine: hosts and jobs show here once Heavy runs a job on a host over SSH. '
+              'The demos and local-only runs are not logged.</p>'
+              '<p class="lab">See a recorded sample fleet</p><div class="cmd"><code id="sampleCmd">%s</code>'
+              '<button type="button" id="copySample">Copy</button></div>'
+              '<p class="lab">Add a machine</p><div class="cmd"><code>heavy host add</code></div></section>')
 
 QUEUE_EVERY, QUEUE_LIMIT = 5, 10
 HOSTS_EVERY = 5
@@ -1110,7 +1126,10 @@ def run_line(project, cmd, job):
 
 
 def river_history(before, span, now):
-    """The Time river's finished runs before `before` (river.history) from the heavy job log and the agent runs."""
+    """The Time river's finished runs before `before` (river.history) from the heavy job log and the agent runs. A
+    recorded fleet (REPLAY) reads no file: its runs are the ones its answers hold."""
+    if REPLAY:
+        return river.history(before, span, now, (), (), (), run_line, task_line)
     heavy, agent = Path(HEAVY_LOG), Path(inplace.PATH)
     return river.history(before, span, now, (heavy, heavy.with_name(heavy.name + ".1")),
                          (agent, agent.with_name(agent.name + ".1")), {h for h, _, _ in HOSTS}, run_line, task_line)
@@ -1608,8 +1627,8 @@ def served():
     """The last snapshot plus served_at and build_err, so the page ages a body the build loop could not replace (F1)."""
     with LOCK:
         body, err = S["built"], S.get("build_err")
-    extra = json.dumps({"served_at": time.time(), **({"build_err": err} if err else {}),
-                        **({"empty": True} if empty_fleet() else {})}, separators=(",", ":")).encode()
+    extra = json.dumps({"served_at": time.time(), **({"build_err": err} if err else {}), "fleet": fleet_state()},
+                       separators=(",", ":")).encode()
     return extra if body.strip() == b"{}" else body[:-1] + b"," + extra[1:]
 
 
@@ -1750,7 +1769,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         p = self.path.split("?", 1)[0]
         if p in ("/", "/index.html"):
-            page = PAGE.replace("<!--@FLEET-->", fleet_line(), 1)
+            page = PAGE.replace("<!--@FLEET-->", fleet_line(fleet_state()), 1)
             return self.send(200, page.replace("/*@DATA*/null", served().decode().replace("</", "<\\/")).encode())
         if p == "/factory/api":
             return self.send(200, served(), "application/json")
@@ -1759,7 +1778,9 @@ class H(BaseHTTPRequestHandler):
         if p == "/machines":
             return self.send(301, b"", extra={"Location": "/machines/"})
         if p == "/machines/":
-            return self.send(200, MACHINES_EMBED)
+            return self.send(200, SAMPLE_MACHINES if REPLAY else MACHINES_EMBED)
+        if p in ("/machines/api", "/api") and REPLAY:
+            return self.send(404, b'{"error":"not part of the sample"}', "application/json")
         if p in ("/machines/api", "/api"):
             code, body, ctype = self.proxy("/api")
             if code is None:
@@ -1789,26 +1810,36 @@ def start(*loops):
 
 
 def heavy_ran():
-    """True once this home has Heavy state to read: heavy's job log or the ciq socket."""
-    return os.path.exists(HEAVY_LOG) or os.path.exists(CIQ_SOCK)
+    """True once this home has Heavy state to read: heavy's job log, the jobs.log.1 that a rotation renames it to
+    until the next job starts a new one, or the ciq socket."""
+    return any(os.path.exists(path) for path in (HEAVY_LOG, HEAVY_LOG + ".1", CIQ_SOCK))
 
 
-def empty_fleet():
-    """True when the page has nothing to show: no recorded answer to serve and no Heavy state to read."""
-    return not REPLAY and not heavy_ran()
+def fleet_state():
+    """The one place that tells the page's fleets apart. "sample": recorded answers (REPLAY). "live": Heavy state to
+    read, where a missing queue answer is an error the page shows. "new": an installed routing or system file and no
+    job logged yet. "empty": neither, so nothing is configured and a missing queue is no error."""
+    if REPLAY:
+        return "sample"
+    if heavy_ran():
+        return "live"
+    installed = os.path.join(config.fleet_config.LIVE_DIR, "routing.json")
+    return "new" if config.site_config.system().installed_first(installed) else "empty"
 
 
 def sample_command():
     return "python3 %s --sample" % os.path.relpath(os.path.join(HERE, "server.py"))
 
 
-def fleet_line():
-    """The one line of the page for a fleet that is not live: the sample, or a home where Heavy never ran."""
-    if REPLAY:
+def fleet_line(state):
+    """What the page shows above its tabs' views: the sample's one line, the one line of a new fleet, the empty state
+    in place of the views, or nothing for a live fleet."""
+    if state == "sample":
         return '<p class="fleet">%s</p>' % SAMPLE_NOTE
-    if empty_fleet():
-        return '<p class="fleet" id="empty">%s Sample fleet: <code>%s</code></p>' % (
-            EMPTY_NOTE, html.escape(sample_command()))
+    if state == "new":
+        return '<p class="fleet">%s Sample fleet: <code>%s</code></p>' % (EMPTY_NOTE, html.escape(sample_command()))
+    if state == "empty":
+        return EMPTY_PAGE % html.escape(sample_command())
     return ""
 
 
@@ -1832,7 +1863,7 @@ class Server(ThreadingHTTPServer):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Heavy Factory dashboard: hosts, jobs and PR gates in a browser. "
+    parser = argparse.ArgumentParser(allow_abbrev=False, description="Heavy Factory dashboard: hosts, jobs and PR gates in a browser. "
                                      "For a sample fleet with no setup, add --sample.")
     parser.add_argument("--host", default=config.listen_host(), help="address to bind (default: %(default)s)")
     parser.add_argument("--port", type=int, default=PORT,
@@ -1841,8 +1872,6 @@ def main(argv=None):
                         help="serve the recorded sample fleet of examples/demo, and read no live data")
     args = parser.parse_args(argv)
     host, port = args.host, args.port
-    if args.sample:
-        REPLAY[:] = [SAMPLE]
     if REPLAY:
         start(replay_loop)
     else:
@@ -1854,7 +1883,7 @@ def main(argv=None):
     log("listening on http://%s:%d/" % (host, port))
     if REPLAY:
         print("%s Press Ctrl-C to stop." % SAMPLE_NOTE, flush=True)
-    elif empty_fleet():
+    elif fleet_state() in ("new", "empty"):
         print(EMPTY_NOTE)
         print("Sample fleet: %s" % sample_command(), flush=True)
     srv.serve_forever()

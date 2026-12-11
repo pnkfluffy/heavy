@@ -13,12 +13,16 @@ MAIN = base.MAIN
 HOLDING_HEAVY = '''#!/bin/sh
 while [ "$1" != "--" ]; do shift; done
 shift
-if [ -e HOLD ] && mkdir "$HOLD_DIR/held" 2>/dev/null; then
+if [ -e HOLD ] && (set -C; : > "$HOLD_DIR/held") 2>/dev/null; then
     trap 'echo "$HEAVY_GATE_PR" >> "$HOLD_DIR/stopped"; exit 143' TERM
     echo $$ >> "$HOLD_DIR/waiting"
     while [ ! -e "$HOLD_DIR/release" ]; do sleep 0.1; done
 fi
 exec "$@"
+'''
+
+EXISTING_FOLDER_MKDIR = '''#!/bin/sh
+exec /bin/mkdir -p "$@"
 '''
 
 
@@ -32,8 +36,13 @@ class StaleTargetStopTest(unittest.TestCase):
         heavy = Path(self.tmp.name) / 'holding-heavy'
         heavy.write_text(HOLDING_HEAVY)
         heavy.chmod(0o755)
+        tools = Path(self.tmp.name) / 'tools'
+        tools.mkdir()
+        (tools / 'mkdir').write_text(EXISTING_FOLDER_MKDIR)
+        (tools / 'mkdir').chmod(0o755)
+        path = f'{tools}{os.pathsep}{os.environ["PATH"]}'
         for patcher in (mock.patch.object(pr_gate, 'HEAVY', str(heavy)),
-                        mock.patch.dict(os.environ, {'HOLD_DIR': str(self.held)})):
+                        mock.patch.dict(os.environ, {'HOLD_DIR': str(self.held), 'PATH': path})):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.addCleanup(self.release_all)

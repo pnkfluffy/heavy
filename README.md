@@ -14,11 +14,11 @@ Heavy runs your tests, builds and agent jobs on machines you own, two at home or
 
 ```sh
 git clone https://github.com/pnkfluffy/heavy.git && cd heavy &&
-  sh examples/demo/run.sh
+sh examples/demo/run.sh
 sh examples/demo/batch.sh
 ```
 
-**1 min:** look for `gate passed`, then `batch passed`. **2 min:** [run and gate your own repo](#your-own-repo-2-minutes), no setup. **5 min:** [add machines and gate PRs](#add-machines-5-minutes).
+**1 min:** `run.sh` prints `gate passed`, `batch.sh` prints `batch passed`. **2 min:** [gate your own repo](#your-own-repo-2-minutes), no setup. **5 min:** [add a machine](#add-machines-5-minutes).
 
 <img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" height="360" alt="The Heavy dashboard: a broken merge is caught, bisected and reverted">
 
@@ -30,29 +30,30 @@ Run line 1 in the Heavy checkout, where the demos ran. It installs `heavy` as a 
 
 ```sh
 mkdir -p ~/.local/bin && ln -sf "$PWD/router/heavy.py" ~/.local/bin/heavy && export PATH="$HOME/.local/bin:$PATH"
-cd ~/code/myapp && heavy make test             # your test command runs here, now
-heavy project add -- make test && heavy gate   # writes .ci/factory.json, runs that gate
+cd ~/code/myapp && heavy make test                                # runs here, now
+cd ~/code/myapp && heavy project add -- make test && heavy gate   # writes .ci/factory.json, runs it
 ```
 
-With no host added, `heavy <cmd>` runs here as you, with no SSH and no sandbox ([details](#before-you-add-a-machine)).
+With no host added, `heavy <cmd>` runs here directly as your user, the same as typing the command yourself ([details](#before-you-add-a-machine)).
 
 **That dashboard:** `python3 dashboard/factory/server.py --sample`, then open `http://127.0.0.1:43002/`.
 
-**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,092 Python tests on Ubuntu and on arm64 macOS. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
+**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,106 Python tests on x86_64 Ubuntu and on arm64 macOS. The suite also passes on ARM64 Linux (aarch64, as on a Raspberry Pi 5): Heavy is Python standard library and POSIX `sh`, with nothing to compile. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
 
 ## What Heavy does
 
 ```text
-laptop: heavy npm test   -- SSH, rsync -->   the least busy of your machines runs it
-        output, exit code   <-- streamed back
+laptop$ heavy npm test
+  |-- SSH probe -->  mini-1   CPU 71% busy
+  '-- SSH probe -->  mini-2   CPU 12% busy   <- rsync, run, stream back
 ```
 
 - **Runs each job on your least busy machine.** `heavy npm test` picks a host from live CPU, memory and disk, syncs the work tree to it, and streams the output back.
 - **Runs jobs in parallel across hosts.** The PR gate checks open PRs together, splits its tests over up to 8 jobs, and reuses a verdict for the same command on the same trees.
 - **Gates PRs fast, then finds and reverts a bad merge.** A short gate lands the PR. The post-merge batch runs the long suites, bisects a red one and reverts the culprit.
-- **Runs any command, with any Git host.** `heavy cargo test`, `heavy pytest` and `heavy gate` work on GitLab too. The PR gate needs GitHub. Heavy is Python standard library plus POSIX `sh`, with nothing to compile.
+- **Runs any command, with any Git host.** `heavy cargo test`, `heavy pytest` and `heavy gate` work on GitLab too. The PR gate needs GitHub.
 - **Says what runs as whom.** A job runs as the SSH user you name and can do what that user can. Heavy adds no sandbox, uses your own keys, and never accepts a host key ([what runs where](#security)).
-- **Adds no per-minute charge.** GitHub lists hosted runners at $0.006 per minute for Linux 2-core and $0.062 for macOS ([pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing), December 2026), so 100,000 macOS minutes cost $6,200.
+- **Adds no per-minute charge.** GitHub lists hosted runners at $0.006 per minute for Linux 2-core and $0.062 for macOS ([pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing), December 2026). One machine running one job at a time for 30 days gives 43,200 minutes: $259 of Linux 2-core or $2,678 of macOS minutes ([worked example](#cost)).
 
 ## Before you add a machine
 
@@ -60,7 +61,7 @@ A `make test` that prints `toy tests ok` gives:
 
 ```text
 $ heavy make test
-[heavy] no host added: `heavy <cmd>` runs here as you, with no SSH and no sandbox; `heavy host add` sets up hosts and ends this notice
+[heavy] no host added: `heavy <cmd>` runs here directly as your user, with no SSH; `heavy host add` sets up hosts and ends this notice
 toy tests ok
 $ heavy gate
 [1/1] test: make test
@@ -69,14 +70,13 @@ toy tests ok
 gate green: 1 check passed in 0.0 s
 ```
 
-- **`heavy <cmd>`** needs no host, SSH, GitHub or config file, and exits with the command's code. The `[heavy]` line goes to stderr, and `-q` leaves it out. Until you add a host, Heavy adds nothing to the command. After that, the same line runs on your least busy machine.
+- **`heavy <cmd>`** needs no host, SSH, GitHub or config file, and exits with the command's code. The `[heavy]` line goes to stderr, and `-q` leaves it out. Once you add a host, the same line runs on your least busy machine.
 - **`heavy project add -- <cmd>`** needs a Git repository. It writes `.ci/factory.json`, a gate with that command as its one check, and keeps a file that exists.
-- **`heavy gate`** runs every check of `gate.checks` in the work tree as it is. It exits 0 for `gate green` and 1 for `gate red`. The lines above leave out its header line and the `next:` line after `gate green`. `heavy gate --help` has the rest.
-- **The PR gate does more.** On an SSH host, it tests the merge of each pull request in a clean copy, selects checks by the diff, reruns a failed check once, and posts a GitHub status. See [Add machines](#add-machines-5-minutes).
+- **`heavy gate`** runs every check of `gate.checks` in the work tree as it is. It exits 0 for `gate green`, 1 for `gate red`, and 2 if no check ran. The output above leaves out a header line and 2 next-step lines.
 
 ### Wire your own repo
 
-Heavy reads one file per repository, `.ci/factory.json`. `heavy project add -- CMD` writes it when the repository has none. This is the smallest one:
+Heavy reads one file per repository, `.ci/factory.json`. This is the smallest one:
 
 ```json
 {
@@ -100,22 +100,42 @@ For a post-merge batch, set `"type": "batch"` and add `batch.suites`, as in [exa
 
 ## Add machines (5 minutes)
 
-`heavy host add NAME USER@ADDR` adds a machine that you reach over SSH.
+A fleet of two is this machine and one more over SSH. Heavy probes both and runs each job on the host with the most idle cores and enough free memory and disk.
 
-```sh
-heavy host add                       # this machine
-heavy host add mini me@mini.local    # a machine on the LAN
-cd ~/code/myapp
-heavy make test                      # runs on the least busy host
+```text
+laptop$ heavy make test
+  |-- SSH probe -->  local   CPU 71% busy
+  '-- SSH probe -->  mini    CPU 12% busy   <- rsync, run, stream back
 ```
 
-**This machine.** `heavy host add` checks this machine over SSH at `localhost`. When the check passes, Heavy reaches it over SSH like any other host. When no SSH server answers, or another check fails, this machine becomes a **local-only host**, and the command exits 0. On a local-only host, `heavy <cmd>` runs here as you, with no SSH and no sandbox, and prints no notice. `heavy host add` again prints each failed check as a `fix:` line. Any host added over SSH ends local-only mode.
+```sh
+heavy host add                              # this machine, host "local"
+heavy host add mini me@mini.local           # the second machine
+cd ~/code/myapp && heavy where make test    # names the pick, runs nothing
+cd ~/code/myapp && heavy make test          # runs there, streams the output back
+```
 
-**Other machines** need an SSH server, Git, rsync 3.1 or later and `/usr/bin/python3`, and SSH to each must work without a prompt. To turn on the SSH server, use System Settings > General > Sharing > Remote Login on macOS, or `sudo apt install openssh-server` on Ubuntu. Add your public key to `~/.ssh/authorized_keys` on the host. `~/.ssh/config` must exist; an empty file is fine. Plain LAN SSH works with `user@<host>.local` or `user@<LAN IP>`, and you need a VPN only across networks.
+Any address that SSH reaches works: a `.local` name, an IP address, or a VPN name. The other machine needs an SSH server, Git, rsync 3.1 or later and `/usr/bin/python3`, and SSH to it must work with no prompt. Turn on Remote Login (macOS: System Settings > General > Sharing) or `sudo apt install openssh-server` (Ubuntu), and add your public key to its `~/.ssh/authorized_keys`. `~/.ssh/config` must exist here, even empty.
 
-`heavy host add` probes a host with one `ssh -o BatchMode=yes` call and never accepts a host key. For each failed check of a named host it prints one `fix:` line, and it writes nothing. When all checks pass, it saves the host to `~/.config/compute/system.json`. `--replace` changes the address of a name, and `--offers browser` marks a host for browser jobs.
+`heavy host add mini me@mini.local` prints:
 
-Heavy needs no other config file. It syncs the work tree into `~/compute-router.noindex` on the host and copies back the results you request. `heavy where <cmd>` shows which host Heavy would pick and runs nothing.
+```text
+added host mini to ~/.config/compute/system.json: {"ssh": "me@mini.local", "os": "darwin"}
+next: `heavy where <cmd>` shows the host that heavy picks; `heavy <cmd>` runs the command there
+```
+
+With both hosts, `heavy where make test` ends with:
+
+```text
+busy%: local 71, mini 12, caller-copy 1
+mini (compute class, heavy kind, 2 cpus: measured idle 7.00 cores)
+```
+
+`busy%` is the largest of CPU use, memory use and load. `caller-copy` is a job copy on this machine, without SSH. The last line is the pick.
+
+**This machine.** `heavy host add` alone checks this machine over SSH at `localhost`. If a check fails and no Heavy config exists, this machine becomes a **local-only host** (exit 0), where `heavy <cmd>` runs directly as your user, with no SSH; with a config, it exits 1. Run it again to list each failed check. Any host added over SSH ends local-only mode.
+
+`heavy host add` makes one `ssh -o BatchMode=yes` call. For a named host, it prints a `fix:` line for each failed check and writes nothing. `--replace` changes the address of a name. Heavy syncs the work tree into `~/compute-router.noindex` on the picked host and copies back the results you request.
 
 ### Gate a GitHub PR
 
@@ -130,19 +150,17 @@ git push
 gh auth setup-git
 ```
 
-`heavy project add` reads the repository from `git remote get-url origin` (or takes `OWNER/REPO`) and its numeric ID and default branch from `gh`, and writes them to `projects` in `~/.config/compute/system.json`. It writes your `gh` login to `pushers` and `gate_publisher` when the file has none. With `-- CMD`, it writes a starter `.ci/factory.json` when the checkout has none, and for a Node command the install step of your lock file and a `.node-version`. Commit the new files: the gate reads `.ci/factory.json` at the tip of the PR's base branch.
+`heavy project add` reads the repository from `origin` (or takes `OWNER/REPO`), gets its ID and default branch from `gh`, and writes them to `projects` in `~/.config/compute/system.json`, with your `gh` login as `pushers` and `gate_publisher` if none is set. With `-- CMD`, it writes a starter `.ci/factory.json` if none exists, plus the lock-file install step and a `.node-version` for a Node command. Commit them: the gate reads `.ci/factory.json` from the PR's base branch.
 
-Then start the gate in the Heavy checkout with `python3 gh-tools/pr_gate.py run`. It checks open PRs every 60 seconds and posts the `ci-cd/gate` status. `pr_gate.py tick --pr N` makes one pass, and `pr_gate.py status N` shows the recorded status. `gh auth setup-git` lets Git fetch private repositories with your `gh` login. `systemd/cr-pr-gate.service` is an example unit for the loop. The gate runs a PR only under the rules of [PR gate trust](SECURITY.md#pr-gate-trust). In v0, you start a post-merge batch by hand there, with `python3 pipeline/cli.py batch --repo ~/code/myapp`.
-
-`PR_GATE_HEAVY` names the Heavy executable (default `~/.local/bin/heavy` in the account home), and `PR_GATE_GH` the GitHub CLI (default `gh`). `PR_GATE_REPO` is the enrolled `owner/repo` of a manual tick (default: the repository of the site's `deploy.origin`, else the first enrolled one).
+Then start the gate in the Heavy checkout with `python3 gh-tools/pr_gate.py run`. It checks open PRs every 60 seconds and posts the `ci-cd/gate` status. `pr_gate.py tick --pr N` makes one pass, and `pr_gate.py status N` shows the recorded status. `gh auth setup-git` lets Git fetch private repositories. `systemd/cr-pr-gate.service` is an example unit for the loop. The gate runs a PR only under the rules of [PR gate trust](SECURITY.md#pr-gate-trust). In v0, you start a post-merge batch by hand there, with `python3 pipeline/cli.py batch --repo ~/code/myapp`. `PR_GATE_HEAVY` (default `~/.local/bin/heavy`), `PR_GATE_GH` and `PR_GATE_REPO` override the `heavy` and `gh` paths and the repository of a manual tick.
 
 ### Two devices: code on one, run CI on the other
 
-Device A is where you write code. Device B is an always-on Mac mini or Linux box. On A, `heavy host add deviceb me@deviceb.local` sends your builds and tests to B. On B, link `heavy`, then run `heavy host add`, `heavy project add` and `pr_gate.py run`, so PR gates keep running when A sleeps. When both send jobs to B, add [`ciq`](#share-the-fleet-between-many-agents-optional-ciq) there.
+On A, where you write code, `heavy host add deviceb me@deviceb.local` sends your jobs to B. On B, always on, link `heavy` and run `heavy host add`, `heavy project add` and `pr_gate.py run`, so PR gates run while A sleeps. When both send jobs to B, add [`ciq`](#share-the-fleet-between-many-agents-optional-ciq) there.
 
 ### Share the fleet between many agents (optional `ciq`)
 
-Add the queue when more than one caller or coding agent sends jobs to the same hosts. `ciq` gives each waiting job a turn by lane and age. Run it on one controller host, in the Heavy checkout:
+Add the queue when several callers or coding agents share the hosts. `ciq` gives each waiting job a turn by lane and age. Run it on one controller host, in the Heavy checkout:
 
 ```sh
 mkdir -p ~/.local/share/ciq && ln -sfn "$PWD/ciq" ~/.local/share/ciq/current
@@ -157,11 +175,11 @@ Then write `~/.config/compute/routing.json` with one key:
 {"version": 1, "local_fallback": false}
 ```
 
-Every other key keeps its default, and the never-sync lists stay active. With this key, Heavy admits a job on a host only after the queue grants it a turn. If `ciq` stops, jobs wait, and `heavy where` prints `ciq required by local_fallback false`. `ciq/units/ciq.service` (systemd) and `ciq/org.example.ciq.plist` (launchd) keep the queue running.
+Other keys keep their defaults, and the never-sync lists stay active. With this key, Heavy starts a job only after the queue grants it a turn. If `ciq` stops, jobs wait, and `heavy where` prints `ciq required by local_fallback false`. `ciq/units/ciq.service` (systemd) and `ciq/org.example.ciq.plist` (launchd) keep the queue running.
 
 ## Dashboard
 
-The web dashboard shows your hosts, running jobs and PR status in a browser. In the Heavy checkout, `python3 dashboard/factory/server.py` serves it on `http://127.0.0.1:43002/`. A new machine has an empty fleet: the start text and the page say `Empty fleet` and name the `--sample` flag. With `--sample`, the page shows a recorded sample fleet at once, with jobs at each station.
+The web dashboard shows your hosts, running jobs and PR status. In the Heavy checkout, `python3 dashboard/factory/server.py` serves it on `http://127.0.0.1:43002/`. On a new machine, the page shows an empty fleet and names `--sample` and `heavy host add`. `--sample` shows a recorded fleet and reads no state of this machine.
 
 This line starts the server, prints `200`, and stops it:
 
@@ -169,15 +187,28 @@ This line starts the server, prints `200`, and stops it:
 python3 dashboard/factory/server.py --sample & sleep 4; python3 -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:43002/').status)"; kill $!
 ```
 
-`--port PORT` (default `43002`, or the `PORT` variable) and `--host ADDR` (default `127.0.0.1`, or `CIF_BIND`) listen elsewhere. The **Factory** tab shows the flow of the GIF above. The **Time river** tab plots every finished job from `~/.local/share/compute-router/jobs.log`.
+`--port PORT` (or `PORT`) and `--host ADDR` (or `CIF_BIND`) listen elsewhere. The **Factory** tab shows the flow of the GIF above. The **Time river** tab plots every finished job from `~/.local/share/compute-router/jobs.log`.
 
 ## What Heavy does not do
 
-- **No build-output cache.** Heavy shares no build outputs between jobs and is no remote cache for Bazel or Nx. The PR gate reuses a verdict only for the same command on the same trees.
-- **No split of a batch suite.** The PR gate splits its tests over up to 8 jobs. A batch suite is one job on one host.
+- **No build-output cache.** Heavy shares no build outputs between jobs and is no remote cache for Bazel or Nx.
+- **No split of a batch suite.** A batch suite runs as one job on one host.
 - **No PR gate outside GitHub.** The PR gate and its enrollment need GitHub and `gh`.
 - **No sandbox, no Windows hosts.** A job can do what its user can, on a Linux or macOS host ([Security](#security)).
 - **No support promise.** Heavy is v0, and `main` is ahead of the only tag, `v0.1.0` ([changelog](CHANGELOG.md)).
+
+## Cost
+
+Heavy has no paid tier and no charge per job or minute. You pay for the machines: hardware, power, and your time. It uses a paid [outside runner](#outside-runners-optional) only if you allow it.
+
+To compare with a GitHub Actions bill, divide the bill by the price per minute to get minutes, then divide by 43,200 (the minutes in 30 days). That is the number of job slots, one job at a time on one machine, that must be busy all month. For $8,000 a month at the [list prices](#what-heavy-does):
+
+| Runner | Price per minute | Minutes | Slots busy all month |
+|---|---|---|---|
+| Linux 2-core | $0.006 | 1,333,333 | 30.9 |
+| macOS | $0.062 | 129,032 | 3.0 |
+
+This assumes a job takes as long on your machine as on a GitHub runner. Time one of your jobs to check.
 
 ## Tests
 
@@ -185,11 +216,11 @@ python3 dashboard/factory/server.py --sample & sleep 4; python3 -c "import urlli
 
 ## What it needs
 
-- **Platforms:** Linux and macOS. CI runs every PR on Ubuntu and on arm64 macOS. Windows through WSL2 and Linux on ARM64 are not in CI.
-- **Caller and job hosts:** SSH, Git (2.40 or later on the caller), rsync 3.1 or later, and `/usr/bin/python3`. With no host, or on a local-only host, `heavy <cmd>` needs only `/usr/bin/python3`.
+- **Platforms:** Linux and macOS. CI runs every PR on x86_64 Ubuntu and arm64 macOS. The suite also passes on ARM64 Ubuntu (GitHub's `ubuntu-24.04-arm` runner, December 2026), outside the per-PR matrix. Windows through WSL2 is not in CI.
+- **Caller and job hosts:** what [Add machines](#add-machines-5-minutes) lists, and Git 2.40 or later on the caller. With no host, or on a local-only host, `heavy <cmd>` needs only `/usr/bin/python3`.
 - **macOS:** Install Homebrew rsync. The caller checks `/opt/homebrew/bin/rsync` before `/usr/bin/rsync`, and SSH must find Homebrew rsync on each macOS job host.
-- **Node.js projects:** Heavy installs Node and npm dependencies on the host for projects with `.node-version`, `.nvmrc`, `package.json` `engines.node`, or a project config that sets `node`. On a cache miss, the runner downloads Node from `nodejs.org` with `curl`, unless routing config sets `install.node_cache_only: true`.
-- **Shell-only projects:** Only need SSH and the job's own commands. The queue, dashboards, provider adapters, and notifier adapters are optional ([tests/test_core_boundary.py](tests/test_core_boundary.py) checks this boundary).
+- **Node.js projects:** For a project with `.node-version`, `.nvmrc`, `package.json` `engines.node`, or a `node` config key, Heavy installs Node and the npm dependencies on the host. On a cache miss, it downloads Node from `nodejs.org` with `curl`, unless `install.node_cache_only` is true.
+- **Shell-only projects:** Only need SSH and the job's own commands. The queue, dashboards and adapters are optional ([tests/test_core_boundary.py](tests/test_core_boundary.py) checks this).
 
 ## Architecture
 
@@ -210,7 +241,7 @@ flowchart LR
 
 Fleet configuration lives in `~/.config/compute/` under the passwd home:
 
-- `system.json`: the fleet settings. `heavy host add` and `heavy project add` fill `hosts`, `projects` (repository, repository ID, branch), `pushers`, and `gate_publisher` (the login that posts `ci-cd/gate`). Larger fleets also set the primary host (which deploys), plugs, and the hosts that receive releases from `deploy.py --hosts` (`deploy: true`). Schema: `config/system.schema.json`. Four-host template: `config/system.example.json`.
+- `system.json`: the fleet settings. `heavy host add` and `heavy project add` fill `hosts`, `projects`, `pushers` and `gate_publisher`. Larger fleets also set the primary host, plugs, and release hosts (`deploy: true`). Schema: `config/system.schema.json`. Four-host template: `config/system.example.json`.
 - `routing.json` (optional): lanes, admission thresholds, cleanup caps, and provider settings. An omitted key uses its default (`config/defaults.json`, else the code default). Template: `config/routing.example.json`.
 - `site.json` (optional): site-specific values. Without it, Heavy uses the neutral values of `config/site.example.json` with the keys of `system.json`.
 - `.ci/factory.json`: lives in each repository and defines its gate checks.
@@ -225,38 +256,38 @@ A routing or site file reads the `system.json` in its own directory.
 
 ### Alerts and agent hooks (optional)
 
-- **Alerts:** `router/mini_watch.py` (host down, drive and Docker incidents, stalled watcher) sends through `router/notify.py` `send(channel, text, target)` on the `event` and `direct` channels. `site.json` `notify.adapter` picks the adapter: `stdout`, `webhook` with `url`, `argv` with a command template of `{channel}`, `{target}` and `{text}`, or your own module with `send()` and `check_target()`. `routing.json` `mini_alerts.notify` holds adapter settings, `mini_alerts.topic` sets the target, and `notify.target_pattern` constrains its format. The watcher uses `watcher/notify.mjs`.
-- **Agent hooks:** An agent system running jobs plugs in through `site.json` `agent_hooks.module` (`router/agent_hooks.py`: reports the task of a job folder, when its work landed, and which files its processes hold open) and `agent_env` (its environment variable names). Without them, the router has less context for failed-output cleanup.
+- **Alerts:** `router/mini_watch.py` reports a host down, drive and Docker incidents, and a stalled watcher through `router/notify.py`. `site.json` `notify.adapter` picks `stdout`, `webhook` (with `url`), `argv` (a command template of `{channel}`, `{target}` and `{text}`), or your own module with `send()` and `check_target()`. `routing.json` `mini_alerts` holds its settings and target.
+- **Agent hooks:** An agent system running jobs plugs in through `site.json` `agent_hooks.module` (`router/agent_hooks.py`) and `agent_env` (its environment variable names). Without them, the router has less context for failed-output cleanup.
 - **Gate credentials:** The pre-merge gate uses the `gh` login and Git credentials from `site.json` `paths.gate_home` (default: passwd home). `gate_publisher` in `system.json` must match that login: `deploy.py` and the merge batch count only `ci-cd/gate` statuses posted by that account.
 
 ### Caller state and output files
 
-- `~/.cache/heavy/` (under the passwd home, regardless of `$HOME`): probe, gate, and busy caches, copy-in slot locks, and queue markers of all `heavy` processes of the user. It has mode 0700, and `heavy` refuses a symlink or a folder of another user. `HEAVY_STATE_DIR` (absolute path) overrides it.
-- `~/.local/share/compute-router/`: job log, proof records (`-e` variable names and a digest, never the values), and staging.
-- Environment paths outside the work tree (for example `E2E_REPORT_DIR=/abs/path`) become a scratch folder on the host. Heavy copies them back only when the path is under the directory where `heavy` started, the caller's `$TMPDIR` (a real directory of this user with no group or world write access), `~/.local/share/compute-router/output/` (or `HEAVY_OUTPUT_DIR`), or a folder of `sync.env_output_roots` (absolute paths, default none).
-- Snapshot folders without `.git` can seed from the Git objects of their source work tree: `heavy seed-marker DIR --worktree WT [--commit SHA]` writes `DIR/.heavy-seed.json`. Heavy only uses markers it wrote for that folder; any other folder gets a full copy.
+- `~/.cache/heavy/` (under the passwd home, mode 0700): probe, gate and busy caches, slot locks, and queue markers. `heavy` refuses it if it is a symlink or another user's folder. `HEAVY_STATE_DIR` overrides it.
+- `~/.local/share/compute-router/`: job log, proof records ([Security](#security)), and staging.
+- An environment path outside the work tree (such as `E2E_REPORT_DIR=/abs/path`) becomes a scratch folder on the host. Heavy copies it back only if it is under the start directory, your private `$TMPDIR`, `~/.local/share/compute-router/output/` (or `HEAVY_OUTPUT_DIR`), or a `sync.env_output_roots` folder.
+- A snapshot folder without `.git` can seed from its source work tree's Git objects: `heavy seed-marker DIR --worktree WT [--commit SHA]` writes `DIR/.heavy-seed.json`. Any folder without its own marker gets a full copy.
 
 ### Outside runners (optional)
 
-`heavy` can send a job to an outside runner, a machine lent for one job, when every eligible host is full and the queue agrees. It reaches one only through a plug, a service of another project on a Unix socket of the same host ([router/outside.py](router/outside.py), [contract cases](tests/fixtures/outside-cases.json)). Heavy's config names no plug by default, and with no working plug, jobs run on your own hosts only. `heavy` accepts only free offers unless `outside_runners.allow_paid` is true in `site.json`.
+`heavy` can send a job to an outside runner, a machine lent for one job, when every eligible host is full and the queue agrees. It reaches one only through a plug, another project's service on a local Unix socket ([router/outside.py](router/outside.py), [contract cases](tests/fixtures/outside-cases.json)). By default no plug is named, so jobs run on your own hosts only. `heavy` accepts only free offers unless `outside_runners.allow_paid` is true in `site.json`.
 
 ## Security
 
 `heavy` runs the commands its caller gives it on your hosts. Read [SECURITY.md](SECURITY.md) before giving anyone access. What runs where:
 
 - **As whom.** A job runs on one of your hosts as the SSH login user of that host. It can do anything that user can.
-- **Over what.** Heavy reaches every host, `localhost` too, with the system `ssh` client, your own keys and your `~/.ssh/config`, and it never answers a prompt. Files travel by rsync over the same SSH connection.
+- **Over what.** Heavy reaches every host, `localhost` too, with the system `ssh` client, your own keys and your `~/.ssh/config`, and never answers a prompt. Files travel by rsync over SSH.
 - **Host keys.** Heavy never accepts a host key for you. An unknown key fails `heavy host add` with a `fix:` line.
 - **No sandbox.** Heavy does not isolate a job in a container or a namespace. On Linux it puts the job in a systemd user scope, only to stop it cleanly.
-- **No host, or a local-only host.** `heavy <cmd>` runs here as you, with no SSH and no sandbox, the same as `heavy --local <cmd>`. It opens no port and writes nothing under `~/.ssh`.
+- **No host, or a local-only host.** `heavy <cmd>` runs here directly as your user, with no SSH, the same as `heavy --local <cmd>`. It opens no port and writes nothing under `~/.ssh`.
 - **PR gate.** The gate runs a PR head only when the repository's GitHub ID equals the pinned `repo_id`, the base and head are in that repository (no forks), the author is in `pushers`, and a `pushers` account pushed the head.
 - **Secrets.** Proof records keep the names of `-e` variables and a digest, never the values. Heavy does not sync `.env`, key, or credential files by default.
 - **Listeners.** The queue listens only on a Unix socket. The dashboard binds to `127.0.0.1` by default and has no authentication.
 
 ## Terms
 
-- **CI.** Running a project's checks automatically on each change. In Heavy, that is the gate before a merge and the batch after it.
-- **Gate (PR gate).** The short check that runs on each eligible pull request before it merges, and posts the `ci-cd/gate` status. `heavy gate` runs its checks on this machine.
+- **CI.** Running a project's checks on each change: in Heavy, the gate before a merge and the batch after it.
+- **Gate (PR gate).** The short check on each eligible pull request before it merges. It posts the `ci-cd/gate` status. `heavy gate` runs its checks on this machine.
 - **Batch (post-merge batch).** The long suites, run on the branch tip for every landing since the last green commit.
 - **Bisect.** The search through those landings for the one that turned a test red.
 - **Revert.** A commit that undoes that landing. It lands only if every batch suite passes on it.

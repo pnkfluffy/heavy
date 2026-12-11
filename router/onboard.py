@@ -337,9 +337,10 @@ def starter_only(args, root):
     write_starter(load_cli(), root, project_name(root, repo), args, named=True)
     if args.state == no_hosts.FLEET:
         print("next: `heavy --local %s` runs the check on this machine" % shlex.join(args.command))
+        print("to gate pull requests: `heavy host add`, then `heavy project add` again in this checkout")
     else:
         print("next: `heavy gate` runs the gate of this checkout on this machine, now")
-    print("to gate pull requests: `heavy host add`, then `heavy project add` again in this checkout")
+        print("to gate PRs: GitHub, an SSH host (`heavy host add NAME USER@ADDR`), then `heavy project add` here")
     return 0
 
 

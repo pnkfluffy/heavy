@@ -192,10 +192,19 @@ def gate_future(gate, sha):
     return next(waits.future for (posted, _), waits in reversed(gate.target_waits.items()) if posted == sha)
 
 
+def join(gates):
+    """Wait for every thread of the gates before the temp folder goes, as the service drains before it exits."""
+    for gate in gates:
+        for pool in (gate.head_target_pool, gate.target_pool, gate.head_suite_pool, gate.suite_pool):
+            pool.shutdown()
+
+
 class PrGateTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self.gates = []
+        self.addCleanup(join, self.gates)
         root = Path(self.tmp.name)
         self.fx = Fixture(root)
         heavy = root / 'heavy'
@@ -223,6 +232,7 @@ class PrGateTest(unittest.TestCase):
             self.gate.close()
         self.gate = pr_gate.Gate(runner=runner or self.fx.runner, state_dir=self.state, origin=str(self.fx.origin),
                                  **kwargs)
+        self.gates.append(self.gate)
         self.addCleanup(self.gate.close)
         return self.gate
 

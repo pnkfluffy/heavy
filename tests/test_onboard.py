@@ -190,7 +190,7 @@ class LocalOnlyHost(Onboard):
         self.assertFalse(os.path.exists(self.system))
         lines = out.splitlines()
         self.assertEqual(len(lines), 3, out)
-        self.assertIn("local-only host: `heavy <cmd>` runs here as you, with no SSH and no sandbox", lines[0])
+        self.assertIn("local-only host: `heavy <cmd>` runs here directly as your user, with no SSH", lines[0])
         self.assertRegex(lines[1], r"^next: cd to your project, then run `heavy <your test command>`")
         self.assertIn("other machines and the PR gate need SSH: run `heavy host add` again", lines[2])
         self.assertNotIn("fix:", out)
@@ -211,7 +211,7 @@ class LocalOnlyHost(Onboard):
         self.heavy("host", "add")
         code, out = self.heavy("host", "add")
         self.assertEqual((code, out.splitlines()[0]),
-                         (0, "already added (local-only): `heavy <cmd>` runs here as you, with no SSH and no sandbox"))
+                         (0, "already added (local-only): `heavy <cmd>` runs here directly as your user, with no SSH"))
         self.assertEqual([line[:7] for line in out.splitlines()[2:]], ["  fix: "])
         self.assertIn("start the SSH server", out)
         self.assertTrue(self.local_only())
@@ -257,7 +257,8 @@ class LocalOnlyHost(Onboard):
 
     def test_with_no_fleet_heavy_runs_a_command_here_but_never_one_of_its_own_words(self):
         with open(os.path.join(ROOT, "router", "heavy.py"), encoding="utf-8") as stream:
-            own = set(re.findall(r'args\[:[12]\] (?:==|in) \(?\["([a-z][a-z-]*)"', stream.read()))
+            found = set(re.findall(r'args\[:[12]\] (?:==|in) \(?\["([a-z][a-z-]*)"', stream.read()))
+        own = found - set(onboard.no_hosts.HEAVY_WORDS)
         self.assertGreaterEqual(own, {"log", "config", "status", "where", "long-report"})
         local_only, nothing = onboard.no_hosts.LOCAL_ONLY, onboard.no_hosts.NOTHING
 
@@ -383,11 +384,14 @@ class ProjectAdd(Onboard):
         code, out = self.heavy("project", "add", "--", "sh", "-c", "true", cwd=self.repo)
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(self.file(".ci/factory.json"))["gate"]["checks"][0]["run"], ["sh", "-c", "true"])
-        self.assertIn("next: `heavy gate` runs the gate of this checkout on this machine", out)
-        self.assertIn("heavy host add", out)
+        self.assertEqual(out.splitlines()[-2:], [
+            "next: `heavy gate` runs the gate of this checkout on this machine, now",
+            "to gate PRs: GitHub, an SSH host (`heavy host add NAME USER@ADDR`), then `heavy project add` here"])
         self.assertFalse(os.path.exists(self.system))
         code, out = self.heavy("project", "add", "--", "sh", "-c", "true", cwd=self.repo, other_config=True)
-        self.assertIn("next: `heavy --local sh -c true` runs the check on this machine", out)
+        self.assertEqual(out.splitlines()[-2:], [
+            "next: `heavy --local sh -c true` runs the check on this machine",
+            "to gate pull requests: `heavy host add`, then `heavy project add` again in this checkout"])
 
     def test_the_starter_of_a_checkout_with_no_fleet_names_its_project_and_passes_validate_and_plan(self):
         os.remove(self.system)
