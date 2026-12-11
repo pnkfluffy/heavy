@@ -34,6 +34,9 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 
 ### Fixed
 
+- `tests/test_core_boundary.py` runs on Python 3.9, the `/usr/bin/python3` of macOS. It read
+  `sys.stdlib_module_names`, which Python 3.10 added, so on 3.9 it ended in an error and `sh tests/run.sh`
+  stopped at its first suite.
 - With no reachable host, the messages name the hosts that heavy checked and the file that lists them
   (`system.json`, or a `routing.json` without one). Before: `no mini reachable` and `routing.json`.
 - `heavy host add` gives the fix for the SSH error it got: for `Connection refused`, start the SSH server (Remote
