@@ -8516,12 +8516,22 @@ def measured_sync_slot(host, cfg, root, files, git_sync=False):
             yield
 
 
+def never_synced(rel, untracked, sc, is_git):
+    """Whether rel stays on the caller: on sync.never_sync_globs, or, for a file that Git does not track, on
+    sync.never_sync_untracked_globs or CREDENTIAL_GLOBS. A name ending in .example or .sample and, in a folder
+    without Git, a path on sync.untracked_allow_paths escape the second check."""
+    parts = rel.split("/")
+    if never_sync_pattern(parts, sc.get("never_sync_globs", [])) is not None:
+        return True
+    return (untracked and not parts[-1].endswith((".example", ".sample"))
+            and (is_git or rel not in sc.get("untracked_allow_paths", []))
+            and never_sync_pattern(parts, (*sc.get("never_sync_untracked_globs", []), *CREDENTIAL_GLOBS)) is not None)
+
+
 def list_files(root, cfg, is_git):
     """Files and links to transfer, with explicit directory entries for gitlinks."""
     env = git_copy_env()
     sc = cfg.get("sync", {})
-    never = sc.get("never_sync_globs", [])
-    never_untracked = sc.get("never_sync_untracked_globs", [])
     out = []
 
     def gitlinks(directory):
@@ -8563,13 +8573,7 @@ def list_files(root, cfg, is_git):
             continue
         seen.add(rel)
         parts = rel.split("/")
-        if never_sync_pattern(parts, never) is not None:
-            continue
-        base = parts[-1]
-        # A non-git bundle marks every file untracked; sync.untracked_allow_paths names
-        # repo-tracked files (e.g. apps/backend/.env.dev) that still sync there. never_sync_globs still wins.
-        if (untracked and any(fnmatch.fnmatch(base, g) for g in never_untracked) and not base.endswith((".example", ".sample"))
-                and (is_git or rel not in sc.get("untracked_allow_paths", []))):
+        if never_synced(rel, untracked, sc, is_git):
             continue
         if any(os.path.islink(os.path.join(root, *parts[:i])) for i in range(1, len(parts))):
             continue
@@ -8638,7 +8642,7 @@ def referenced_ignored(root, cwd, cmdstr, have, cfg, max_files=200, max_bytes=20
         toks = shlex.split(cmdstr, posix=True)
     except ValueError:
         toks = cmdstr.split()
-    never = cfg.get("sync", {}).get("never_sync_globs", []) + cfg.get("sync", {}).get("never_sync_untracked_globs", [])
+    sc = cfg.get("sync", {})
     bases, extra, total = [cwd], [], 0
     rroot = os.path.realpath(root)
     for i, t in enumerate(toks):
@@ -8663,7 +8667,7 @@ def referenced_ignored(root, cwd, cmdstr, have, cfg, max_files=200, max_bytes=20
                 r = os.path.relpath(c, rroot)
                 if r in have or r in extra or os.path.islink(c) or not os.path.isfile(c):
                     continue
-                if any(fnmatch.fnmatch(os.path.basename(r), g) for g in never):
+                if never_synced(r, True, sc, True):
                     continue
                 sz = os.path.getsize(c)
                 if len(extra) >= max_files or total + sz > max_bytes:
@@ -10661,8 +10665,8 @@ def outside_command_end(rec, end):
 #   the remote side before the command. Any of these that fails ends with exit 75 and `reason=<reason>`:
 #   object_unavailable, mirror_off, pack_too_large, tree_mismatch, input_path, input_mismatch, no_mirror_on_box,
 #   submodules_unsupported. A wrong option or input ends with exit 2 before any transfer.
-from git_seed_common import (CopySeedConnectTimeout, NeverSyncRefused, RemoteRefRefused, caller_ignore_env, check_seed_reply,
-                             delta as seed_delta, fallback_mirror_key, git_copy_env, never_sync_pattern)
+from git_seed_common import (CREDENTIAL_GLOBS, CopySeedConnectTimeout, NeverSyncRefused, RemoteRefRefused, caller_ignore_env,
+                             check_seed_reply, delta as seed_delta, fallback_mirror_key, git_copy_env, never_sync_pattern)
 RR_USAGE_EXIT = 2
 RR_REFUSE_EXIT = 75
 RR_MAX_INPUT_BYTES = 16 * 1024 * 1024
