@@ -7,6 +7,13 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 
 ### Added
 
+- The PR gate says why a gate is not a clean pass. The `ci-cd/gate` status ends with an outcome code: `HV-1xx`
+  for the CI machines (`HV-101` setup failed, `HV-102` no host answered, `HV-103` Heavy failed during the check)
+  and `HV-2xx` for the change (`HV-201` a check failed, `HV-211` a check ran past its time limit, `HV-221`
+  passed on retry). On a PR whose gate is red, the gate keeps one comment with the last 80 lines of each failing
+  check's log and edits it when the PR turns green; `PR_GATE_COMMENTS=0` turns the comment off. The gate also
+  appends one line per verdict to `history.jsonl` in its state folder (at most 2 MB): each check's result, host
+  and seconds, the outcome code, and the wait from the push to the gate's start.
 - This machine stays in the fleet when you add the first host over SSH. On a machine with no Heavy config or a
   local-only host, `heavy host add NAME USER@ADDR` also writes `"local": {"local": true, "os": ...}` to
   `system.json` when this machine passes the same checks. Heavy runs jobs on a local host with no SSH: the runner,
