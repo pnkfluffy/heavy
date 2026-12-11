@@ -249,32 +249,47 @@ class MinimalFleet(unittest.TestCase):
                 self.assertEqual(run.communicate(timeout=30), (number.name + "\n", NOTICE % program))
                 self.assertEqual(run.returncode, 3)
 
+    def ctrl_c(self, *command, stdin=None):
+        """(exit code, screen) of heavy with no config running COMMAND on a terminal of its own, after one Ctrl-C
+        typed once the command printed ready. heavy is killed when the screen stays still for 60 seconds."""
+        pid, screen = pty.fork()
+        if pid == 0:
+            try:
+                if stdin:
+                    os.dup2(os.open(stdin, os.O_RDONLY), 0)
+                os.execve(sys.executable, [sys.executable, self.script, self.tree, self.home, "cli", *command],
+                          self.env)
+            finally:
+                os._exit(127)
+        self.addCleanup(os.close, screen)
+        seen = b""
+        while select.select([screen], [], [], 60)[0]:
+            try:
+                chunk = os.read(screen, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            seen += chunk
+            if seen.endswith(b"ready\r\n"):
+                os.write(screen, b"\x03")
+        else:
+            os.kill(pid, signal.SIGKILL)
+        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), seen
+
     def test_without_any_config_ctrl_c_at_the_terminal_reaches_the_command_once(self):
-        for stdin in ("terminal", os.devnull):
-            with self.subTest(stdin=stdin):
-                pid, screen = pty.fork()
-                if pid == 0:
-                    try:
-                        if stdin != "terminal":
-                            os.dup2(os.open(stdin, os.O_RDONLY), 0)
-                        os.execve(sys.executable, [sys.executable, self.script, self.tree, self.home, "cli",
-                                                   sys.executable, "-c", COUNT], self.env)
-                    finally:
-                        os._exit(127)
-                self.addCleanup(os.close, screen)
-                seen = b""
-                while select.select([screen], [], [], 60)[0]:
-                    try:
-                        chunk = os.read(screen, 4096)
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    seen += chunk
-                    if seen.endswith(b"ready\r\n"):
-                        os.write(screen, b"\x03")
-                self.assertEqual(os.waitpid(pid, 0)[1], 0, seen)
+        for stdin in (None, os.devnull):
+            with self.subTest(stdin=stdin or "terminal"):
+                code, seen = self.ctrl_c(sys.executable, "-c", COUNT, stdin=stdin)
+                self.assertEqual(code, 0, seen)
                 self.assertIn(b"INT x1\r\n", seen)
+
+    def test_without_any_config_ctrl_c_reaches_a_command_that_left_the_process_group_of_heavy(self):
+        own_group = "import os\nos.setpgid(0, 0)\n" + CATCH
+        code, seen = self.ctrl_c(sys.executable, "-c", own_group)
+        self.assertEqual((code, b"SIGINT\r\n" in seen), (3, True), seen)
+        if shutil.which("timeout"):
+            self.assertIn(b"SIGINT\r\n", self.ctrl_c("timeout", "30", sys.executable, "-c", CATCH)[1])
 
     def test_without_any_config_a_closed_stderr_keeps_the_exit_code_of_the_command(self):
         run = self.start("cat", stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)

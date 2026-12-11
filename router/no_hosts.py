@@ -111,13 +111,13 @@ def local_job(args):
     return args, {**os.environ, **env}, local or quiet
 
 
-def terminal_foreground():
-    """True when heavy is in the foreground process group of its controlling terminal, where Ctrl-C and Ctrl-\\ signal
-    the command as well as heavy."""
+def terminal_foreground(pid):
+    """True when the process group of PID is the foreground process group of heavy's controlling terminal, where
+    Ctrl-C and Ctrl-\\ signal it from the terminal."""
     with contextlib.suppress(OSError):
         tty = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY)
         try:
-            return os.tcgetpgrp(tty) == os.getpgrp()
+            return os.tcgetpgrp(tty) == os.getpgid(pid)
         finally:
             os.close(tty)
     return False
@@ -137,10 +137,11 @@ def run_here(args, env, notice=None):
 
     - the command inherits every open file descriptor, as `3>file` and a make jobserver need;
     - a SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 or SIGALRM sent to heavy goes on to the command. So do SIGINT and SIGQUIT,
-      unless heavy is in the foreground of its controlling terminal: there Ctrl-C and Ctrl-\\ reach the command from
-      the terminal, and heavy drops its own copy so the command sees one. A `kill -INT` of heavy alone while it is
-      in the terminal foreground is dropped too, and a signal sent to the whole process group of heavy (`kill %1`,
-      `timeout`) reaches the command twice: from the sender and from heavy;
+      unless the command is in the foreground process group of heavy's controlling terminal: there Ctrl-C and
+      Ctrl-\\ reach the command from the terminal, and heavy drops its own copy so the command sees one. A command
+      that moves to a process group of its own (`timeout`) gets heavy's copy. A `kill -INT` of heavy alone while
+      the command is in the terminal foreground is dropped too, and a signal sent to the whole process group of
+      heavy (`kill %1`, `timeout`) reaches the command twice: from the sender and from heavy;
     - on Linux the command gets SIGKILL when heavy dies, so a `kill -KILL` of heavy ends both as under exec.
       Elsewhere the command outlives a killed heavy;
     - a command that a signal ends ends heavy with the same signal, with no notice and no core dump of heavy (on
@@ -163,7 +164,7 @@ def run_here(args, env, notice=None):
         return 127
 
     def forward(number, frame):
-        if number not in FROM_TERMINAL or not terminal_foreground():
+        if number not in FROM_TERMINAL or not terminal_foreground(child.pid):
             child.send_signal(number)
     for number in FROM_TERMINAL + FORWARDED:
         signal.signal(number, forward)
