@@ -33,6 +33,10 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 
 ### Changed
 
+- The README `Add machines` section now follows "What Heavy does": the two-machine commands and their output are
+  above line 85. A new `Scale notes` part says what Heavy does with caches, shards and `-e` values, and "What Heavy
+  does" answers "Why not self-hosted GitHub runners?". "Before you add a machine" and "Wire your own repo" moved
+  below the fleet sections. Every section anchor is unchanged.
 - The README own-repo step links `bin/heavy` into `~/.local/bin`, names no shell profile, and says that it writes
   no shell start file. The demo dashboard command, with `--sample`, is now directly under the GIF that shows it.
 - The README Quick start clones Heavy on a line that ends in `&&`, then runs each demo on its own short line, so
