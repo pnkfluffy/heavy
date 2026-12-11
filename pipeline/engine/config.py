@@ -153,7 +153,7 @@ def with_defaults(data, project=None, branch=None):
     if 'smoke' in gate:
         gate['smoke'] = checks([gate['smoke']])[0]
     enrolled = {'project': project} if project else {}
-    repo = {'merge': 'merge-commit', **({'branch': branch} if branch else {}), **data.get('repo', {})}
+    repo = {**({'branch': branch} if branch else {}), **data.get('repo', {})}
     out = {'toolchain': {}, 'batch': {'suites': []}, 'revert': {'neverAuto': []}, 'release': {'driver': 'none'},
            **enrolled, **data, 'repo': repo, 'gate': gate}
     if 'admission' in data.get('land', {}):

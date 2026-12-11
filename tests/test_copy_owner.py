@@ -135,7 +135,7 @@ class RemoteCleanup(unittest.TestCase):
 
     def run_cleanup(self, **req):
         req = dict({"gone": ["mine", "legacy", "theirs", "busy"], "idle_h": 1000, "min_free_gb": 0, "nm_idle_days": 1000,
-                    "dry": False, "reap_orphans": False, "reap_e2e": False}, **req)
+                    "dry": False, "reap_orphans": False, "reap_e2e": False, "reap_job_temp": False}, **req)
         r = subprocess.run([sys.executable, os.path.join(self.base, "bin", "cr_remote.py"), "cleanup"],
                            input=json.dumps(req), capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)

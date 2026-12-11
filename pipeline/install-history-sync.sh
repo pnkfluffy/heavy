@@ -4,7 +4,7 @@ set -eu
 umask 077
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-account_home=$(/usr/bin/python3 -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')
+account_home=$(/usr/bin/python3 -c 'import os; print(os.path.expanduser("~"))')
 units="${HISTORY_SYNC_UNIT_DIR:-$account_home/.config/systemd/user}"
 mkdir -p "$units"
 

@@ -57,7 +57,7 @@ class ShortFile(unittest.TestCase):
     def test_a_file_without_project_or_repo_takes_the_enrollment_and_the_defaults(self):
         cfg, problems = self.validate({**GATE_ONLY, 'toolchain': {'install': ['npm', 'ci']}}, 'fixture')
         self.assertEqual(problems, [])
-        self.assertEqual((cfg['project'], cfg['repo']), ('fixture', {'branch': 'main', 'merge': 'merge-commit'}))
+        self.assertEqual((cfg['project'], cfg['repo']), ('fixture', {'branch': 'main'}))
         self.assertEqual(cfg['release'], {'driver': 'none'})
         self.assertEqual(cfg['gate']['checks'], [{'id': 'test', 'run': ['npm', 'test'], 'when': 'always',
                                                   'seconds': 60}])

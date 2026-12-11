@@ -94,14 +94,12 @@ class Plan(unittest.TestCase):
         self.assertIn('--receive ' + COMMIT_A, text)
         self.assertIn('COMPUTE_DEPLOY_BASE="$HOME"/.local/share/compute-router-repo', text)
 
-    def test_paths_follow_the_passwd_home(self):
-        import pwd
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    def test_paths_follow_home(self):
         with tempfile.TemporaryDirectory() as other, mock.patch.dict(os.environ, {'HOME': other}):
             fresh_spec = importlib.util.spec_from_file_location('deploy_other_home', ROOT / 'deploy.py')
             fresh = importlib.util.module_from_spec(fresh_spec)
-            fresh_spec.loader.exec_module(fresh)          # $HOME points elsewhere (sudo, a job shell): no effect
-        self.assertEqual(fresh.SECTIONS['router'], home / '.local/share/compute-router')
+            fresh_spec.loader.exec_module(fresh)
+            self.assertEqual(fresh.SECTIONS['router'], Path(other) / '.local/share/compute-router')
 
 
 class Receive(unittest.TestCase):

@@ -5,7 +5,6 @@ import hashlib
 import hmac
 import json
 import os
-import pwd
 import re
 import socket
 import stat
@@ -110,7 +109,7 @@ def never_sync_pattern(parts, patterns):
 
 
 def _state_dir():
-    return os.environ.get("HEAVY_STATE_DIR") or os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".cache", "heavy")
+    return os.environ.get("HEAVY_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "heavy")
 
 
 def _marker_key(create):

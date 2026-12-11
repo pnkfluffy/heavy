@@ -17,11 +17,11 @@
 set -eu
 # the queue folder holds job command lines: folders 0700, files 0600
 umask 077
-PWHOME="$(/usr/bin/python3 -c 'import os,pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')"
-BASE="${CIQ_DIR:-$PWHOME/.local/share/ciq}"
+account_home="$(/usr/bin/python3 -c 'import os; print(os.path.expanduser("~"))')"
+BASE="${CIQ_DIR:-$account_home/.local/share/ciq}"
 REPO="$(cd "$(dirname "$0")" && pwd)"
-ROUTER_REL=.local/share/compute-router-repo/current/router/heavy.py      # below the passwd home of each host
-ROUTER_HEAVY="${ROUTER_HEAVY:-$PWHOME/$ROUTER_REL}"
+ROUTER_REL=.local/share/compute-router-repo/current/router/heavy.py
+ROUTER_HEAVY="${ROUTER_HEAVY:-$account_home/$ROUTER_REL}"
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 MODULES="ciq.py ciq_rules.py ciq_client.py ciq_scoreboard.py ciq_site.py sampler.py ciq_move.py ciq_feed.py ciq_compare.py fseventsd_watch.py overflow.py"
 refuse_pair() {    # $1: why. CIQ_PAIR_OVERRIDE=<owner message id> lets the deploy go on and logs the id

@@ -185,7 +185,7 @@ class CopyCap(unittest.TestCase):
         request = {'dry': False, 'gone': ['recent-old-client'], 'idle_h': 0,
                    'wt_min_idle_s': 0, 'min_free_gb': 1000000,
                    'reap_e2e': False, 'reap_orphans': False, 'reap_job_roots': False,
-                   'reap_docker_stale': False, 'reap_nmcache': False, 'purge_trash': False}
+                   'reap_docker_stale': False, 'reap_nmcache': False, 'reap_job_temp': False, 'purge_trash': False}
         result = subprocess.run([sys.executable, os.path.join(self.base, 'bin', 'cr_remote.py'), 'cleanup'],
                                 input=json.dumps(request), capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -195,7 +195,7 @@ class CopyCap(unittest.TestCase):
     def copy_passes(self):
         request = {'dry': False, 'idle_h': 0, 'wt_min_idle_s': 1800, 'min_free_gb': 1000000,
                    'reap_e2e': False, 'reap_orphans': False, 'reap_job_roots': False,
-                   'reap_docker_stale': False, 'reap_nmcache': False, 'purge_trash': False}
+                   'reap_docker_stale': False, 'reap_nmcache': False, 'reap_job_temp': False, 'purge_trash': False}
         result = subprocess.run([sys.executable, os.path.join(self.base, 'bin', 'cr_remote.py'), 'cleanup'],
                                 input=json.dumps(request), capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -323,7 +323,7 @@ class CopyCap(unittest.TestCase):
         os.makedirs(os.path.join(self.base, 'wt', 'unknown-scratch'))
         request = {'dry': False, 'idle_h': 0, 'min_free_gb': 0, 'wt_min_idle_s': 1800,
                    'reap_orphans': True, 'reap_e2e': False, 'reap_job_roots': False,
-                   'reap_docker_stale': False, 'reap_nmcache': False, 'purge_trash': False}
+                   'reap_docker_stale': False, 'reap_nmcache': False, 'reap_job_temp': False, 'purge_trash': False}
         with mock.patch.object(cr_remote, 'BASE', self.base), \
              mock.patch.object(cr_remote, 'process_copy_paths', return_value=[path]), \
              mock.patch.object(cr_remote, 'reap_orphans', return_value=[]) as reap, \

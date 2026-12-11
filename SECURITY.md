@@ -135,7 +135,8 @@ A job gets only the variables that you name with `-e NAME=VALUE` or with `env_pa
 - If the command prints a value, the value is in the job log on the job host and in the output on the caller.
 - Heavy versions before this change wrote the values into `input`. That file stays until the cleanup removes the
   job folder. To remove a value sooner, delete the job's `input` file on the job host after the job ends. Heavy then
-  cannot list that job's proof files.
+  cannot list that job's proof files. A plain checkout install puts no `cleanup.py` in the runner's cleanup path,
+  so pre-upgrade `input` files stay until you remove them.
 
 ### Files that never sync
 
@@ -153,6 +154,7 @@ This check skips a name that ends in `.example` or `.sample` (for example `.env.
 (`CREDENTIAL_GLOBS` in `router/git_seed_common.py`), and config cannot remove a name from it.
 `sync.never_sync_untracked_globs` adds names. In a folder without Git, `sync.untracked_allow_paths` names exact paths
 that sync anyway. The rsync file list and the files that a command names in an ignored folder use the same check.
+Credential files synced by earlier versions stay in existing host copies until the next sync of that work tree.
 
 For tracked files, only `sync.never_sync_globs` applies (default: `.env`, `.env.local`, `.env.*.local`, `.envrc`,
 `*.pem`, `*.p12`, `id_rsa*`, `id_ed25519*`). The file list leaves out a match. A job copy seeded from Git history

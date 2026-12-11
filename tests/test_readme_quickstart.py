@@ -1,8 +1,8 @@
 """The README's own-repository path as a stranger runs it: the commands of "Your own repo", "Add machines" and
 "Gate a GitHub PR", in a copy of this tree with no config/site.json, config/routing.json or config/system.json and
-a passwd home with no ~/.config/compute.
+a home folder with no ~/.config/compute.
 
-`heavy` on the PATH is a stand-in that runs router/heavy.py with the passwd home of the test and a stand-in ssh that
+`heavy` on the PATH is a stand-in that runs router/heavy.py with the test home and a stand-in ssh that
 answers the host checks of `heavy host add`. With no host added, and for `heavy gate`, it runs the command as heavy
 does. With a fleet, `heavy <cmd>` runs as `heavy where <cmd>` with probes on this machine: the test places the job
 and starts nothing. The `export PATH` of the link line is left out, so that `heavy` stays the stand-in. gh, node and
@@ -25,13 +25,10 @@ STARTUP_FILES = (".profile", ".bash_profile", ".bash_login", ".bashrc", ".zshenv
                  ".config/fish/config.fish")
 EXPORT = ' && export PATH="$HOME/.local/bin:$PATH"'
 HEAVY = r'''#!/usr/bin/env python3
-import os, pwd, subprocess, sys
+import os, subprocess, sys
 from unittest import mock
 home, tree, bin_dir = os.environ["QS_HOME"], os.environ["QS_TREE"], os.environ["QS_BIN"]
-class P(object):
-    pw_dir = home
-    pw_name = "quickstart"
-pwd.getpwuid = lambda uid: P
+os.environ["HOME"] = home
 sys.path.insert(0, os.path.join(tree, "router"))
 args = sys.argv[1:]
 import no_hosts, onboard

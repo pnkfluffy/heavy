@@ -19,10 +19,9 @@ import log_rotation
 
 SERVER = ROOT / "dashboard" / "factory" / "server.py"
 LAUNCH = """
-import os, pwd, runpy, sys
+import os, runpy, sys
 home, trail = sys.argv[1], os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-real = pwd.getpwuid
-pwd.getpwuid = lambda uid: pwd.struct_passwd(tuple(real(uid))[:5] + (home,) + tuple(real(uid))[6:])
+os.environ["HOME"] = home
 def note(event, args):
     if event == "open" and isinstance(args[0], (str, bytes)):
         os.write(trail, b"open " + os.fsencode(args[0]) + b"\\n")
@@ -48,7 +47,7 @@ def job_row(job, finished_at, **more):
 
 
 class Dashboard:
-    """server.py with the given arguments, on a free port, with home as its passwd home."""
+    """server.py with the given arguments, on a free port, with HOME set to the test folder."""
 
     def __init__(self, test, home, *args):
         self.port, self.trail = free_port(), home.parent / "trail.txt"

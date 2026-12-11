@@ -36,7 +36,6 @@ exit codes: 0 ok, 1 error, 3 not enrolled (--status), 4 drift (--status), 5 shim
 import argparse
 import ast
 import collections
-import pwd
 import shlex
 import contextlib
 import datetime
@@ -57,8 +56,7 @@ import time
 import urllib.request
 
 REPO = Path(__file__).resolve().parent
-# Use the host account's passwd home.
-HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+HOME = Path.home()
 
 def load_module(name, rel):
     spec = importlib.util.spec_from_file_location(name, REPO / rel)

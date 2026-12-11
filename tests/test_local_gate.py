@@ -125,20 +125,26 @@ class Gate(Tree):
         self.assertIn("`heavy project add -- <your test command>`", hint)
 
     def test_a_file_that_the_engine_or_the_pr_gate_refuses_runs_no_check_and_prints_the_problem(self):
+        def error(code, path):
+            run = self.ran([sys.executable, "-c", GATE, ROUTER], 2, None)
+            problem, fix = run.stderr.splitlines()
+            self.assertIn(self.config, problem)
+            self.assertIn("%s %s:" % (code, path), problem)
+            self.assertTrue(fix.startswith("fix: edit .ci/factory.json"), fix)
+            self.assertEqual(run.stdout, "")
+
         self.project(check("unit", "touch ran"), version=3)
-        self.assertRegex(self.gate(code=2)[1], r"^E-VERSION /version: ")
+        error("E-VERSION", "/version")
         with open(self.config, "w", encoding="utf-8") as stream:
             stream.write("{")
-        self.assertRegex(self.gate(code=2)[1], r"^E-JSON /: not valid JSON")
+        error("E-JSON", "/")
         self.project(check("unit", "touch ran"))
         with open(self.config, encoding="utf-8") as stream:
             data = json.load(stream)
         data["gate"]["smoke"] = check("smoke", "touch ran")
         with open(self.config, "w", encoding="utf-8") as stream:
             json.dump(data, stream)
-        lines = self.gate(code=2)
-        self.assertIn(self.config, lines[0])
-        self.assertRegex(lines[1], r"^E-GATE /gate/smoke: ")
+        error("E-GATE", "/gate/smoke")
         self.assertFalse(self.made("ran"))
 
     def test_a_check_past_the_limit_is_stopped_with_all_that_it_started_and_fails(self):

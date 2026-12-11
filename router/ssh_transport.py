@@ -6,7 +6,6 @@ import hashlib
 import io
 import json
 import os
-import pwd
 import re
 import selectors
 import signal
@@ -19,7 +18,7 @@ import time
 from contextlib import contextmanager, nullcontext
 
 SSH = '/usr/bin/ssh'
-ROOT = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, '.local', 'share', 'compute-router', 'ssh')
+ROOT = os.path.join(os.path.expanduser("~"), '.local', 'share', 'compute-router', 'ssh')
 SESSIONS_PER_CONNECTION = 8
 MASTER_CHECK_TTL_S = 20
 MASTER_SLOW_CHECK_S = .5

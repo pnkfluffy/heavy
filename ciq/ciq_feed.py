@@ -37,13 +37,12 @@ Python 3.10 or later, standard library only. It needs `ssh` and `rsync` and an s
 """
 import json
 import os
-import pwd
 import shlex
 import subprocess
 import sys
 import time
 
-REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
+REAL_HOME = os.path.expanduser("~")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sampler      # noqa: E402  (own_connection: the ssh options of a connection of this process's own)
 BASE = os.environ.get("CIQ_DIR") or os.path.join(REAL_HOME, ".local", "share", "ciq")

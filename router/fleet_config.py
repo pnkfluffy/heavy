@@ -18,7 +18,6 @@ Python 3.9, standard library only.
 import argparse
 import json
 import os
-import pwd
 import re
 import sys
 from dataclasses import asdict, dataclass
@@ -29,7 +28,7 @@ import site_config
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONFIG_DIR = os.path.join(os.path.dirname(HERE), "config")
-REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
+REAL_HOME = os.path.expanduser("~")
 LIVE_DIR = os.path.join(REAL_HOME, ".config", "compute")
 DEFAULTS_ENV = "COMPUTE_CONFIG_DEFAULTS"
 ROUTING_ENV = "COMPUTE_ROUTING_CONFIG"

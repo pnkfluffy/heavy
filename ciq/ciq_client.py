@@ -29,11 +29,10 @@ and `overflow_why` (the reason in words) answer. heavy feature-detects API.
 """
 import json
 import os
-import pwd
 import socket
 import time
 
-BASE = os.environ.get("CIQ_DIR") or os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local", "share", "ciq")
+BASE = os.environ.get("CIQ_DIR") or os.path.join(os.path.expanduser("~"), ".local", "share", "ciq")
 SOCK = os.environ.get("CIQ_SOCK") or os.path.join(BASE, "ciq.sock")
 OFF = os.path.join(BASE, "OFF")
 MIRROR = os.path.join(BASE, "MIRROR")

@@ -158,10 +158,10 @@ def main(argv):
             "added over SSH, it needs a GitHub repository and also enrolls it)")
         return 2
     if problems:
-        say("heavy gate: no check ran: %s has a problem" % path)
-        for found in problems:
-            say("%s %s: %s" % (found["code"], found["at"], found["message"]))
-        return 2
+        import site_config
+        details = "; ".join("%s %s: %s" % (p["code"], p["at"], p["message"]) for p in problems)
+        return site_config.system().cli_error("%s: %s" % (path, details),
+                                             "edit %s, then run `heavy gate` again." % CONFIG)
     steps = [Step(step["id"], tuple(step["run"]), step["seconds"], step.get("env", {}))
              for step in plan["steps"] if step["kind"] == "check"]
     tests = "the tests step (gate.tests): the PR gate picks its test files from the diff of a pull request"

@@ -9,7 +9,6 @@ back.
 import collections
 import json
 import os
-import pwd
 import re
 import shlex
 import subprocess
@@ -18,8 +17,8 @@ import uuid
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
-HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-BASE_REL = '.local/share/compute-router-repo'     # BASE on a receiving host, relative to its passwd home
+HOME = Path.home()
+BASE_REL = '.local/share/compute-router-repo'
 TRASH_REL = '.local/share/Trash/files'
 SSH_DESTINATION = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]*')
 COMMIT = re.compile(r'[0-9a-f]{40}')

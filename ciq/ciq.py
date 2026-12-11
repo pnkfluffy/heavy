@@ -26,7 +26,6 @@ import hashlib
 import json
 import math
 import os
-import pwd
 import re
 import signal
 import socket
@@ -81,7 +80,7 @@ def reported_disk_guard(report):
     return reported_guard(report, "disk_guard", "disk gate", allow_empty=True)
 
 
-REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
+REAL_HOME = os.path.expanduser("~")
 BASE = os.environ.get("CIQ_DIR") or os.path.join(REAL_HOME, ".local", "share", "ciq")
 SOCK = os.environ.get("CIQ_SOCK") or os.path.join(BASE, "ciq.sock")
 POLICY = os.path.join(BASE, "policy.json")

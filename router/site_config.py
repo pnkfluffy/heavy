@@ -5,7 +5,7 @@ The code keeps no private value of an installation. It reads them from one JSON 
 1. the file named by COMPUTE_SITE_CONFIG (a caller's file: not read for settings a caller must not steer, such as
    outside_runners);
 2. `config/site.json` beside this module's release or checkout (`<release>/router/..` -> `<release>/config`);
-3. `~/.config/compute/site.json` under the passwd home (the live config folder).
+3. `~/.config/compute/site.json` under the current home (the live config folder).
 
 A site file that is absent but has a system file beside it (`~/.config/compute/system.json`, or `config/system.json`
 of a checkout) reads as the neutral site of that system file (system_config.builtin_site).
@@ -18,15 +18,13 @@ the template, so a new checkout runs its tests. `get("a.b")` returns one value; 
 template and a site file cannot drift without a test failure (tests/test_site_config.py).
 """
 import importlib.util
-import json
 import math
 import os
-import pwd
 
 NAME = "site.json"
 EXAMPLE = "site.example.json"
 ENV = "COMPUTE_SITE_CONFIG"
-REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
+REAL_HOME = os.path.expanduser("~")
 # Sections whose entries are site data, not settings: the template has the section, not its entries.
 TABLES = frozenset({"kit_seals", "dashboard.hosts"})
 
@@ -105,12 +103,11 @@ def load(path=None):
     cached = _CACHE.get(path)
     if cached is None or cached[0] != stamp:
         if os.path.isfile(path):
-            with open(path, encoding="utf-8") as handle:
-                data = json.load(handle, object_pairs_hook=unique_keys)
+            data = system().read_json(path)
         else:
             data = system().builtin_site(system().missing(path))
         if not isinstance(data, dict):
-            raise ValueError("%s: site settings must be a JSON object" % path)
+            raise system().Invalid("%s: site settings must be a JSON object" % path)
         data = system().site(data, path)
         # The stamp is taken before the read: a write during the read leaves a stale stamp, and the next call reads again.
         cached = _CACHE[path] = (stamp, data)
@@ -130,7 +127,7 @@ def get(key, default=_MISSING, data=None):
 
 
 def home_path(key, data=None):
-    """A path setting: absolute as written, else relative to the passwd home."""
+    """A path setting: absolute as written, else relative to the current home."""
     value = get(key, data=data)
     return value if os.path.isabs(value) else os.path.join(REAL_HOME, value)
 

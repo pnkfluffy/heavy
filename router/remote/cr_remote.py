@@ -959,14 +959,6 @@ def storage_path(job):
     return os.path.join(BASE, "owners", job + ".json")
 
 
-def passwd_expanduser(path):
-    if path == "~":
-        return pwd.getpwuid(os.getuid()).pw_dir
-    if path.startswith("~/"):
-        return os.path.join(pwd.getpwuid(os.getuid()).pw_dir, path[2:])
-    return path
-
-
 def save_storage(record):
     path = storage_path(record["job"])
     fd, stage = tempfile.mkstemp(prefix=".owner-", dir=os.path.dirname(path))
@@ -7183,7 +7175,7 @@ def _rm_tree_locked(p, min_idle_s=0, claims_snapshot=None, prerequisite=None, pu
                 raise RuntimeError("copy %s claimed by a job at delete time; kept" % os.path.basename(p))
             if min_idle_s and time.time() - cleanup_last_used(p) < min_idle_s:
                 raise RuntimeError("copy %s recently used at delete time; kept" % os.path.basename(p))
-        if prerequisite and not os.path.exists(passwd_expanduser(prerequisite)):
+        if prerequisite and not os.path.exists(os.path.expanduser(prerequisite)):
             raise RuntimeError("required snapshot is absent")
         if contains_mount(p):
             raise RuntimeError("refusing to remove a tree containing a mount")
@@ -8294,7 +8286,7 @@ def cmd_cleanup(req=None):
                     out.setdefault("ended_copy_holders", []).append({"copy": name, "ended": ended})
             continue
         prerequisite = (req.get("wt_prerequisites") or {}).get(name)
-        if prerequisite and not os.path.exists(passwd_expanduser(prerequisite)):
+        if prerequisite and not os.path.exists(os.path.expanduser(prerequisite)):
             out["kept_busy"].append(name)
             continue
         try:

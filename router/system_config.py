@@ -19,6 +19,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 
 NAME = "system.json"
@@ -61,8 +62,18 @@ def unique_keys(pairs):
 
 
 def read_json(path):
-    with open(path, encoding="utf-8") as handle:
-        return json.load(handle, object_pairs_hook=unique_keys)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle, object_pairs_hook=unique_keys)
+    except (ValueError, PermissionError, IsADirectoryError) as error:
+        problem = "not valid JSON: %s" % error if isinstance(error, ValueError) else error.strerror
+        raise Invalid("%s: %s" % (path, problem)) from None
+
+
+def cli_error(error, fix="edit the config file named above, then retry."):
+    print("[heavy] " + " ".join(str(error).splitlines()), file=sys.stderr)
+    print("fix: " + fix, file=sys.stderr)
+    return 2
 
 
 def same(a, b):
@@ -159,10 +170,7 @@ def load(path):
     stamp = (stat.st_mtime_ns, stat.st_size)
     cached = _CACHE.get(path)
     if cached is None or cached[0] != stamp:
-        try:
-            data = read_json(path)
-        except ValueError as error:
-            raise Invalid("%s: not valid JSON: %s" % (path, error)) from None
+        data = read_json(path)
         found = check(data)
         if found:
             raise Invalid("%s: %s" % (path, "; ".join(found)))
@@ -362,7 +370,7 @@ def first(paths):
 
 
 def installed_first(installed, *others):
-    """The routing.json path to read: installed (the passwd home's file) when it or a system file beside it exists,
+    """The routing.json path to read: installed (the current home's file) when it or a system file beside it exists,
     so no caller's file and no checkout's file replaces an installed fleet; else first(others)."""
     return installed if os.path.isfile(installed) or sibling(installed) else first(others)
 
