@@ -122,6 +122,42 @@ Per-job services:
 Each job's root folder (its `TMPDIR`) is created with mode 0700. The cleanup reaper removes only job roots that the
 CI user owns.
 
+### `-e` values on job hosts
+
+A job gets only the variables that you name with `-e NAME=VALUE` or with `env_passthrough` in `routing.json`.
+
+- Heavy sends the values over the SSH connection. On the job host, the runner gives them to the job through pipes
+  and writes them to no file. The job folder `~/compute-router.noindex/jobs/<id>.remote/` keeps the command and
+  the file list in `input` (mode 0600), without the values. This is true when the command passes, fails, or stops
+  on a signal, and when the caller stops.
+- While the command runs, the values are in the environment of its processes. The CI user and root on the job host
+  can read that environment, for example in `/proc/<pid>/environ` on Linux or with `ps eww` on macOS.
+- If the command prints a value, the value is in the job log on the job host and in the output on the caller.
+- Heavy versions before this change wrote the values into `input`. To remove them, run
+  `rm -f ~/compute-router.noindex/jobs/*.remote/input` on each job host when no job runs.
+
+### Files that never sync
+
+Heavy syncs the tracked files of a Git work tree, plus its untracked files that Git does not ignore. In a folder
+without Git, it syncs all files.
+
+Heavy never syncs a file that Git does not track when the file has one of these names, in any folder:
+
+- `.env`, `.env.*`, `.envrc`, `.npmrc`, `.netrc`, `.git-credentials`, `.pypirc`, `kubeconfig`
+- any file in a `.kube` folder, `.docker/config.json`, `.aws/credentials`, `.aws/config`, `.gem/credentials`
+- `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`
+- `credentials*.json`, `service-account*.json`
+
+A name that ends in `.example` or `.sample` (for example `.env.example`) syncs. The list is built in
+(`CREDENTIAL_GLOBS` in `router/git_seed_common.py`), and config cannot remove a name from it.
+`sync.never_sync_untracked_globs` adds names. In a folder without Git, `sync.untracked_allow_paths` names exact paths
+that sync anyway. The rsync file list and the files that a command names in an ignored folder use the same check.
+
+A tracked file syncs unless it matches `sync.never_sync_globs` (default: `.env`, `.env.local`, `.env.*.local`,
+`.envrc`, `*.pem`, `*.p12`, `id_rsa*`, `id_ed25519*`). Projects often track a `.npmrc` or a test key that their
+tests need, so the built-in list does not apply to tracked files. Do not commit a credential: Git already shares
+it with everyone who can read the repository.
+
 ### Outside runner plugs (optional)
 
 A plug (router/outside.py) is a service of another project that runs as heavy's user and serves one Unix
