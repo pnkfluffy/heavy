@@ -69,7 +69,9 @@ def forget(folder):
 
 
 def say(*lines):
-    sys.stderr.write("".join("[heavy] %s\n" % line for line in lines))
+    """Write LINES on stderr; with no stderr (heavy started with it closed) write nothing."""
+    if sys.stderr is not None:
+        sys.stderr.write("".join("[heavy] %s\n" % line for line in lines))
 
 
 def leading(args):
@@ -145,8 +147,8 @@ def run_here(args, env, notice=None):
       Linux heavy makes itself not dumpable, as a core_pattern pipe ignores RLIMIT_CORE);
     - the notice names only the program (`sh` for a shell line), never its arguments. The command writes straight
       to the stdout and stderr it shares with heavy, so heavy cannot see output that ends with no newline, and the
-      notice then joins that last line. A stderr whose reader has exited drops the notice, and the exit code stays
-      the command's.
+      notice then joins that last line. A stderr that is closed or whose reader has exited drops the notice, and
+      the exit code stays the command's.
     """
     shell = len(args) == 1 and any(c in args[0] for c in " ;&|<>$*`()")
     argv = ["/bin/sh", "-c", args[0]] if shell else args

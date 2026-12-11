@@ -283,6 +283,10 @@ class MinimalFleet(unittest.TestCase):
         run.stdin.close()
         self.assertEqual(run.wait(timeout=60), 0)
 
+    def test_without_any_config_heavy_started_with_stderr_closed_exits_with_the_code_of_the_command(self):
+        run = self.start("echo out; exit 5", stdout=subprocess.PIPE, preexec_fn=lambda: os.close(2))
+        self.assertEqual((run.communicate(timeout=60)[0], run.returncode), (b"out\n", 5))
+
     def test_without_any_config_the_command_inherits_the_open_file_descriptors_above_2(self):
         read, write = os.pipe()
         self.addCleanup(os.close, read)
