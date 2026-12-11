@@ -382,14 +382,36 @@ class Batch(unittest.TestCase):
         first = self.batch()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertEqual(json.loads(self.state.read_text())['green'], green)
-        culprit = self.land(1, 'value', 'bad\n')
-        tip = self.land(2, 'a.txt', 'a\n')
+        self.git(self.repo, 'checkout', '-qb', 'feature')
+        self.write('value', 'bad\n')
+        self.commit('break the check')
+        self.git(self.repo, 'checkout', '-q', 'main')
+        self.git(self.repo, 'merge', '--squash', 'feature')
+        self.commit('squash feature')
+        culprit = self.head()
+        self.write('a.txt', 'a\n')
+        self.commit('later change')
+        tip = self.head()
         result = self.batch('--apply-revert')
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         event = self.sent()['json']
         self.assertEqual((event['event'], event['culprit'], event['failing_specs']), ('reverted', culprit, ['suite']))
         self.assertEqual(self.git(self.repo, 'rev-parse', 'main^'), tip)
         self.assertEqual(self.git(self.repo, 'show', 'main:value'), 'good')
+
+    def test_explicit_rebase_refuses_to_revert_a_red_landing(self):
+        factory = dict(MINIMAL, repo={'branch': 'main', 'merge': 'rebase'})
+        self.write('.ci/factory.json', json.dumps(factory))
+        self.commit('set rebase policy')
+        green = self.head()
+        self.write('value', 'bad\n')
+        self.commit('break the check')
+        culprit = self.head()
+        result = self.batch('--last-green', green, '--apply-revert')
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        event = self.sent()['json']
+        self.assertEqual((event['event'], event['culprit'], self.head('main')), ('escalated', culprit, culprit))
+        self.assertIn('repo.merge', event['reason'])
 
 
 @unittest.skipUnless(TREE, 'a live engine section has no router or examples folder')
