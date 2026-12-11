@@ -16,6 +16,11 @@ machine fails. It adds this machine as a local-only host (no_hosts.LOCAL_ONLY): 
 directly, with no SSH. That first run prints no fix line; `heavy host add` again prints them. The next host that
 passes its checks ends that mode.
 
+The first host added over SSH, on an account with no fleet or a local-only host, keeps this machine in the fleet:
+the same write adds the row "local": {"local": true}, and heavy then runs jobs here with no SSH
+(router/local_host.py) or on the new host, by load. This machine joins only when it passes the same checks, run the
+way heavy runs its jobs here; else the fix lines say why it stays out.
+
 project add enrolls the repository of the checkout it runs in with `pipeline/cli.py enroll` (the repository ID and
 default branch come from gh). When the system file has no pushers, it writes the gh login to pushers and, when the
 file has no gate_publisher, to gate_publisher, and prints both. It never changes a list or a publisher that is set.
@@ -31,6 +36,7 @@ import shlex
 import subprocess
 import sys
 
+import local_host
 import no_hosts
 import site_config
 
@@ -45,6 +51,7 @@ OS_NAMES = {"Linux": "linux", "Darwin": "darwin"}
 PROBE = ("uname -s; test -x /usr/bin/python3 && echo python3=yes; command -v git >/dev/null && echo git=yes; "
          "rsync --version 2>/dev/null | head -n 1")
 STARTER = ".ci/factory.json"
+LOCAL = "local"
 LOCKFILES = (("package-lock.json", ["npm", "ci"]), ("npm-shrinkwrap.json", ["npm", "ci"]),
              ("pnpm-lock.yaml", ["pnpm", "install", "--frozen-lockfile"]),
              ("yarn.lock", ["yarn", "install", "--frozen-lockfile"]))
@@ -94,24 +101,52 @@ def rsync_fix(line, where):
             % (where, (line or "none").strip()))
 
 
+SSH_SERVER = ("start the SSH server (macOS: System Settings > General > Sharing > Remote Login; Linux: the "
+              "openssh-server package)")
+SSH_FIXES = (
+    (("Connection refused",),
+     SSH_SERVER + " on {target}; check the port (Port in ~/.ssh/config, default 22) and that no firewall blocks it"),
+    (("Could not resolve hostname", "Name or service not known", "No route to host", "Connection timed out",
+      "Operation timed out", "Network is unreachable"),
+     "check the address of {target} (or its Host entry in ~/.ssh/config), that the machine is on and on this "
+     "network, and that no firewall blocks the port"),
+    (("Permission denied",), "add your public key to {target}: `ssh-copy-id {target}`"),
+)
+
+
+def ssh_fix(target, why):
+    """The fix for the last error line of a failed `ssh target true`: by the error, else the first-contact steps."""
+    for errors, fix in SSH_FIXES:
+        if any(error in why for error in errors):
+            return fix.format(target=target)
+    if target.rsplit("@", 1)[-1] in ("localhost", "127.0.0.1"):
+        return SSH_SERVER + " and add your public key to ~/.ssh/authorized_keys"
+    return "run `ssh {0}` once to check and accept its host key, then `ssh-copy-id {0}`".format(target)
+
+
 def probe(target):
     """(os or None, [fix line]): one BatchMode ssh call that reads uname, /usr/bin/python3, git and rsync."""
     if not os.path.isfile(SSH_CONFIG):
         return None, ["fix: create %s (it can be empty): heavy passes it to each ssh call (`mkdir -p ~/.ssh && "
                       "touch ~/.ssh/config`)" % SSH_CONFIG]
+    return checked(target, [SSH, "-F", SSH_CONFIG, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target, PROBE])
+
+
+def this_machine():
+    """(row or None, [fix line]): the system.json row of this machine as a local host, checked the way heavy runs
+    its jobs here (router/local_host.py)."""
+    kind, fixes = checked("this machine", local_host.argv(site_config.REAL_HOME) + [LOCAL, PROBE])
+    return (None if fixes else {"local": True, "os": kind}), fixes
+
+
+def checked(target, command):
     try:
-        run = subprocess.run([SSH, "-F", SSH_CONFIG, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target, PROBE],
-                             capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        run = subprocess.run(command, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as error:
         return None, ["fix: ssh %s did not answer (%s)" % (target, error)]
     if run.returncode == 255:
         why = (run.stderr.strip().splitlines() or ["no answer"])[-1]
-        if target.rsplit("@", 1)[-1] in ("localhost", "127.0.0.1"):
-            return None, ["fix: `ssh %s true` must work with no prompt (%s): start the SSH server (macOS: System "
-                          "Settings > General > Sharing > Remote Login; Linux: the openssh-server package) and add "
-                          "your public key to ~/.ssh/authorized_keys" % (target, why)]
-        return None, ["fix: `ssh %s true` must work with no prompt (%s): run `ssh %s` once to check and accept its "
-                      "host key, then `ssh-copy-id %s`" % (target, why, target, target)]
+        return None, ["fix: `ssh %s true` must work with no prompt (%s): %s" % (target, why, ssh_fix(target, why))]
     lines = run.stdout.splitlines()
     kernel = lines[0].strip() if lines else ""
     fixes = []
@@ -152,12 +187,15 @@ def read_system():
 
 
 def host_add(args):
-    name = args.name or "local"
+    name = args.name or LOCAL
     target = args.target or (name if args.name else "localhost")
     if target.startswith("-"):
         raise Refused("%s is not an ssh address" % target)
     hosts = read_system().get("hosts") or {}
     old = hosts.get(name)
+    if not args.name and (old or {}).get("local") and not args.replace:
+        print("already added: %s (%s)" % (name, json.dumps(old)))
+        return 0
     if old is not None and old.get("ssh") != target and not args.replace:
         raise Refused("%s is a host with another row (%s); --replace writes the new one"
                       % (name, json.dumps(old, sort_keys=True)))
@@ -179,11 +217,19 @@ def host_add(args):
     if old is not None and not args.replace:
         raise Refused("%s is a host with another row (%s); --replace writes the new one"
                       % (name, json.dumps(old, sort_keys=True)))
-    system().write(SYSTEM, [(("hosts", name), row)])
+    here, here_fixes = this_machine() if args.state != no_hosts.FLEET and name != LOCAL else (None, [])
+    system().write(SYSTEM, ([(("hosts", LOCAL), here)] if here else []) + [(("hosts", name), row)])
     print("added host %s to %s: %s" % (name, SYSTEM, json.dumps(row)))
     print("next: `heavy where <cmd>` shows the host that heavy picks; `heavy <cmd>` runs the command there")
-    if no_hosts.forget(os.path.dirname(SYSTEM)):
-        print("local-only mode ended: heavy now runs jobs over SSH, on the hosts in %s only" % SYSTEM)
+    left = no_hosts.forget(os.path.dirname(SYSTEM))
+    if here:
+        print("this machine stays a job host as `%s`, with no SSH: heavy runs each job here or on %s, by load "
+              "(to stop jobs here, set \"enabled\": false in its row)" % (LOCAL, name))
+    elif here_fixes or left:
+        print("%sheavy now runs jobs over SSH, on the hosts in %s only" % ("local-only mode ended: " if left else "",
+                                                                          SYSTEM))
+    if here_fixes:
+        print("this machine is not a job host: %s" % "; ".join(here_fixes))
     return 0
 
 

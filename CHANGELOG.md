@@ -7,6 +7,12 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 
 ### Added
 
+- This machine stays in the fleet when you add the first host over SSH. On a machine with no Heavy config or a
+  local-only host, `heavy host add NAME USER@ADDR` also writes `"local": {"local": true, "os": ...}` to
+  `system.json` when this machine passes the same checks. Heavy runs jobs on a local host with no SSH: the runner,
+  copies and job roots are the same as on an SSH host, in the Heavy home (`router/local_host.py`). If this machine
+  fails a check, the command says why it stays out. Before, the fleet became the new host alone.
+- `-v` prints the placement notes that the default output no longer shows.
 - `heavy host add` with no argument adds this machine even when no SSH server answers here. On a machine with no
   Heavy config, a failed check now adds this machine as a local-only host and exits 0 (was 1): `heavy <cmd>` then
   runs the command on this machine directly as the current user, with no SSH. `heavy host add` again
@@ -28,11 +34,25 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 
 ### Fixed
 
+- With no reachable host, the messages name the hosts that heavy checked and the file that lists them
+  (`system.json`, or a `routing.json` without one). Before: `no mini reachable` and `routing.json`.
+- `heavy host add` gives the fix for the SSH error it got: for `Connection refused`, start the SSH server (Remote
+  Login on macOS) and check the port and firewall; for an unknown name or a timeout, check the address; for
+  `Permission denied`, `ssh-copy-id`. Before, each failure said to accept the host key.
+- When Heavy's runner fails on a job host, for example it cannot make the job root, the caller says
+  `Heavy failed ..., not your tests` and exits 98 as an infrastructure failure. Before: `test exit 1`. The runner
+  cancels its storage record, so no reservation is left to refuse the next job.
 - `heavy --version` prints the version line when the site or fleet config that Heavy finds cannot be validated
   (was: a traceback). It now needs no config, as the help says.
 
 ### Changed
 
+- `heavy --version` prints the release in `VERSION` and, in a Git checkout, the commit (`git describe`), for
+  example `heavy 0.1.0 (v0.1.0-10-ge9935991d486)`. Before, it printed two content hashes that are not commits of
+  this repository.
+- Default output leaves out `not Pro: ...`, the peak reservation note and the runner's `commit-git {json}` line;
+  `heavy where -v` shows the notes, and the runner keeps its report in `results/<job>.git-state.json`.
+  `heavy help all` names `~/.config/compute/system.json` and no owner machines.
 - The README lead says that Heavy runs a job on the least busy machine you own, "this one, then more over SSH".
 - The README `Add machines` section now follows "What Heavy does": the two-machine commands and their output are
   above line 85. A new `Scale notes` part says what Heavy does with caches, shards and `-e` values, and "What Heavy

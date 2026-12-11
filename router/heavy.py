@@ -1,10 +1,11 @@
 #!/usr/bin/python3
-"""heavy / pw / browser - run heavy dev jobs on the hosts of a small build fleet (configured in config/routing.json).
+"""heavy / pw / browser - run heavy dev jobs on the hosts of a small build fleet (configured in
+~/.config/compute/system.json).
 
 usage: heavy [opts] <cmd...>        run on the best host (compute class unless the command looks like a browser job)
        pw [opts] <cmd...>           same, forced browser class (prefers the hosts of classes.browser.prefer)
        browser [opts] <cmd...>      alias of pw
-       heavy gate-capacity --repo KEY [--lane gate]  JSON measured Mac capacity; no job starts
+       heavy gate-capacity --repo KEY [--lane gate]  JSON measured capacity of the gate hosts; no job starts
        heavy --version              print the Heavy version (no config needed)
        heavy status                 load / mem / running jobs on every host
        heavy log [N]                last N job records
@@ -39,12 +40,13 @@ opts:  --probe-run     run a diagnostic without cached capability exclusions or 
        --pull PATH   copy PATH (relative to the repo root) back after the run, repeatable
        -e K=V        extra env var          --install-all  npm ci every lockfile dir
        --no-install  skip dependency check  -q            quieter
+       -v            also print the placement notes (CPU reservations, the local lane)
        --ref REF     run the tree of REF (commit, branch, any ref, or a tree id) in a temporary detached work tree
        --git-state   with --ref or --remote-ref: require a private Git HEAD/index for the selected commit
        --git-base ORIGIN_REF  copy a fetched origin tracking ref and its merge base; repeatable with --ref or --remote-ref
        --proof       last stdout line: HEAVY-PROOF v1 tree=.. commit=.. verdict=pass|fail|none ...; a stored pass of the
                      same tree, command and env class is reused (--proof-max-age S, default 86400; --proof-fresh)
-       --remote-ref COMMIT  run the tree of COMMIT (40 hex) with no tree on this machine: the mini or outside runner checks
+       --remote-ref COMMIT  run the tree of COMMIT (40 hex) with no tree on this machine: the job host or outside runner checks
                      it out of its Git mirror and checks its tree id; no fallback upload (exit 75 reason=...)
        --input LOCAL=REL  with --remote-ref: write file LOCAL at REL in the tree before the command (SHA-256 checked;
                      16 MiB each, 64 MiB in sum, 32 files; REL must not exist in the commit); repeatable
@@ -61,15 +63,26 @@ sys.dont_write_bytecode = True
 
 
 def version_line():
-    """The one-line version for `heavy --version`: the commits of the VERSION file beside router/. It needs no
-    config, so a run of this file answers `--version` below, before the imports that read the site and fleet config.
-    cli() answers it for a program that imports this module."""
+    """The one-line version for `heavy --version`: the release in the VERSION file beside router/, then, in a Git
+    checkout, its exact commit (`git describe`: the tag it follows when the clone has tags). It needs no config, so
+    a run of this file answers `--version` below, before the imports that read the site and fleet config. cli()
+    answers it for a program that imports this module."""
+    root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     try:
-        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "VERSION")) as stream:
-            words = stream.read().split()
+        with open(os.path.join(root, "VERSION")) as stream:
+            release = stream.read().strip()
     except OSError:
-        return "heavy (no VERSION file)"
-    return " ".join(["heavy"] + [word[:12] for word in words])
+        release = "(no VERSION file)"
+    if not os.path.exists(os.path.join(root, ".git")):
+        return "heavy " + release
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    try:
+        described = subprocess.run(["git", "-C", root, "describe", "--tags", "--match", "v[0-9]*", "--always",
+                                    "--dirty", "--abbrev=12"], capture_output=True, text=True, timeout=10,
+                                   env=env, stdin=subprocess.DEVNULL).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        described = ""
+    return "heavy %s (%s)" % (release, described) if described else "heavy " + release
 
 
 import site_config
@@ -203,6 +216,7 @@ try:                                   # the one queue (ciq); every call fails o
 except Exception:
     ciq_client = None
 import ssh_transport
+import local_host
 import log_rotation
 from infra_policy import HealthStore, classify as classify_infra
 import copy_back
@@ -311,6 +325,7 @@ def state_open(path):
     return os.fdopen(fd, "a")
 RSYNC = "/opt/homebrew/bin/rsync" if os.path.exists("/opt/homebrew/bin/rsync") else "/usr/bin/rsync"
 QUIET = False
+VERBOSE = False
 _QUEUE_REGISTRATION = None
 _INFRA_ATTEMPT = {"index": 0, "failed_hosts": set(), "root_job": None}
 _CALLER_IDENTITY = {}
@@ -417,7 +432,9 @@ FENCE_POLL_S = 15
 PRIOR_CONTAINED, PRIOR_GROUP_ENDED, PRIOR_FENCED, PRIOR_NOT_STARTED = "contained", "group_ended", "fenced", "not_started"
 RUNNER_END_REASONS = {job_scope.LEASE_EXPIRED: "remote client lease expired",
                       job_scope.CANCELLED: "remote job cancelled",
-                      job_scope.RUNNER_KILLED: "remote runner was killed"}
+                      job_scope.RUNNER_KILLED: "remote runner was killed",
+                      job_scope.RUNNER_ERROR: "Heavy failed on the job host, not your tests: its runner stopped on "
+                                              "an error (the line above names it)"}
 
 
 def start_refused(rc):
@@ -514,6 +531,12 @@ def say(msg):
             sys.stderr.flush()
         except BrokenPipeError:
             pass
+
+
+def verbose_note(msg):
+    """A placement note for `-v`: reservations, the local lane and other internals of the choice."""
+    if VERBOSE:
+        say(msg)
 
 
 def host_pin_notice(reason, *, pin_given=True):
@@ -2823,7 +2846,21 @@ class SSHBackend(Backend):
         return copyback_rsync(self, ["-e", ssh_e, src, os.path.join(root, os.path.dirname(rel.rstrip("/")), "")], rel)
 
 
-BACKENDS = {"ssh": SSHBackend}
+class LocalBackend(SSHBackend):
+    """This machine as a job host (system.json "local": true): every step of an SSH host, with local_host.argv in
+    place of ssh. The runner, its detached jobs and the copies live under the Heavy home, as on an SSH host."""
+    def ssh_base(self, mux=True):
+        return local_host.argv()
+
+    def _ssh(self, remote_cmd, timeout=20, mux=True, lane=None, input=None, env=None):
+        if isinstance(input, str):
+            input = input.encode("utf-8", "surrogateescape")
+        result = run_capture(self.ssh_base() + [self.host, remote_cmd], timeout=timeout, input=input)
+        return subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode("utf-8", "replace"),
+                                           result.stderr.decode("utf-8", "replace"))
+
+
+BACKENDS = {"ssh": SSHBackend, "local": LocalBackend}
 
 
 def backend_for(name, cfg):
@@ -8087,11 +8124,22 @@ def outside_possible():
             and bool(outside_names()))
 
 
-def no_host_message(probes):
+def hosts_file():
+    """The file that lists the job hosts: the system file beside the routing file, a routing file without one, or
+    the system file that `heavy host add` writes."""
+    path = site_routing_path()
+    system = site_config.system()
+    return system.sibling(path) or (path if os.path.isfile(path) else os.path.join(os.path.dirname(path), system.NAME))
+
+
+def checked_hosts(probes):
     names = sorted(probes)
-    return ("no job host is reachable (%s) and no queue (ciq) or outside runner is there; check the machines in %s "
-            "and run `heavy status`" % ("checked: " + ", ".join(names) if names else "no host is configured for this job",
-                                       site_routing_path()))
+    return "checked: " + ", ".join(names) if names else "no host is configured for this job"
+
+
+def no_host_message(probes):
+    return ("no job host is reachable (%s) and no queue (ciq) or outside runner is there; check the hosts in %s "
+            "and run `heavy status`" % (checked_hosts(probes), hosts_file()))
 
 
 def placement_exclusions(names, cfg, role, excluded, no_alternative):
@@ -8326,7 +8374,8 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
         else:
             unreachable_passes = 0
         if not reachable and not hard_pin and not slotless:
-            reason = ("no reachable mini has %s" % ",".join(tools)) if tools else "no mini reachable"
+            reason = ("no reachable job host has %s (%s)" % (",".join(tools), checked_hosts(probes)) if tools
+                      else "no job host is reachable (%s)" % checked_hosts(probes))
             if forced:
                 reason += " (%s preferred)" % forced
             queue_note(reason + "; waiting for an eligible host", qstate)
@@ -10000,7 +10049,7 @@ def mirror_refresh(host, cfg, paths=None, quiet=False):
 
 def cmd_mirrors(cfg, args):
     only = args[args.index("--host") + 1] if "--host" in args and args.index("--host") + 1 < len(args) else None
-    hosts = [only] if only else [h for h, m in cfg["machines"].items() if m.get("backend", "ssh") == "ssh" and h not in cfg.get("never_use_hosts", [])]
+    hosts = [only] if only else [h for h, m in cfg["machines"].items() if m.get("backend", "ssh") in BACKENDS and h not in cfg.get("never_use_hosts", [])]
     paths = [a for a in args if a not in ("--host", only) and os.path.isdir(a)] or None
     for h in hosts:
         try:
@@ -10060,7 +10109,7 @@ def cmd_status(cfg):
         used, cap, per_host = copy_slots_in_use(cfg)
         recent = recent_copy_ins(float(adaptive_cfg(cfg.get("sync") or {})["window_s"]))
         rates = sorted(r["mb"] / max(r["s"], 0.1) for r in recent if float(r.get("mb") or 0) >= 5 and r.get("s"))
-        print("copy-ins: %d/%d total from the Pro (adaptive cap, max %d); per host %s; last %d min: %d copies, median %s MB/s per copy" % (
+        print("copy-ins: %d/%d total from this machine (adaptive cap, max %d); per host %s; last %d min: %d copies, median %s MB/s per copy" % (
             used, cap, int(adaptive_cfg(cfg.get("sync") or {})["max_total"]),
             ", ".join("%s %d/%d" % (n, h, l) for n, (h, l) in sorted(per_host.items())),
             int(adaptive_cfg(cfg.get("sync") or {})["window_s"]) // 60, len(recent),
@@ -11036,7 +11085,7 @@ def finish_failed_placement(rec, why, registration):
 
 
 def _main():
-    global QUIET
+    global QUIET, VERBOSE
     gate = gate_admission.GateOptions(time.time())
     prog = globals().get("_CLI_ALIAS") or os.path.basename(sys.argv[0])
     args, removed_env, removed = outside_job.removed_options(sys.argv[1:], os.environ, agent_inplace.VALUED)
@@ -11164,6 +11213,7 @@ def _main():
         elif a == "-e":
             k, v = args.pop(0).split("=", 1); extra_env[k] = v
         elif a in ("-q", "--quiet"): QUIET = True
+        elif a in ("-v", "--verbose"): VERBOSE = True
         elif not gate.parse(a, args):
             raise SystemExit("[heavy] unknown option %s (see heavy help all)" % a)
     # HEAVY_PROBE_RUN=1 is --probe-run for a probe that starts heavy through another tool
@@ -11460,7 +11510,7 @@ def _main():
     mem_ask_gb, mem_ask_source, mem_ask_samples = plan["mem_ask_gb"], plan["mem_ask_source"], plan["mem_ask_samples"]
     mem_fp_by_host = plan["mem_fp_by_host"]
     for line in plan.get("notes") or ():
-        say(line)
+        verbose_note(line)
     tools = required_tools(cmdstr, cfg)
     browser_services = bool(services) and resource_kind == "browser"
     prof = e2e_profile(root, rel_cwd, args, cfg) if not local and not rr else None     # --remote-ref: no working files read
@@ -11784,7 +11834,7 @@ def _main():
     if pro_try and pro_opt_out(extra_env):
         pro_try = None
         rec["pro_blocked"] = "COMPUTE_PRO_OK=0 (caller opted out)"
-        if dry:
+        if dry and VERBOSE:
             print("not Pro: %s" % rec["pro_blocked"])
     if pro_try and kind == "browser":
         rec["pro_blocked"] = pro_browser_refusal(cmdstr, cfg)
@@ -11792,7 +11842,7 @@ def _main():
             rec["pro_blocked"] = "browser jobs require a Git Pro copy"
         if rec["pro_blocked"]:
             pro_try = None
-            if dry:
+            if dry and VERBOSE:
                 print("not Pro: %s" % rec["pro_blocked"])
     if pro_try and kind in ("medium", "heavy"):
         _pc = pro_cfg(cfg)
@@ -11820,14 +11870,14 @@ def _main():
             pro_try = None
             rec["pro_blocked"] = (("refuse pattern %s" % _ref) if _ref else
                                   "no COMPUTE_PRO_OK=1 (in-place Pro run)" if _in_place_block else "no COMPUTE_PRO_OK=1")
-            if dry:
+            if dry and VERBOSE:
                 print("not Pro: %s" % rec["pro_blocked"])
     if pro_try and kind == "heavy":
         cap = pro_cfg(cfg).get("safety_cap_s")
         if cap and cost.duration_s > float(cap):
             pro_try = None
             rec["pro_blocked"] = "estimated duration %.1fs exceeds Pro safety cap %ss" % (cost.duration_s, cap)
-            if dry:
+            if dry and VERBOSE:
                 print("not Pro: %s" % rec["pro_blocked"])
     pro_copy_candidate = (pro_try and pro_copies_cfg(cfg).get("enabled") and is_git and not install_all
                           and (kind == "browser" or NODE_JOB_RX.search(cmdstr)))
@@ -11865,7 +11915,7 @@ def _main():
     if pro_try and not pro_copy_candidate and (missing := caller_paths.missing_node_modules(cmdstr, cwd, root)):
         pro_try = None
         rec["pro_blocked"] = "missing on Pro: %s" % missing[:120]
-        if dry:
+        if dry and VERBOSE:
             print("not Pro: %s" % rec["pro_blocked"])
     if pro_try and git_bases and not pro_copy_candidate:
         pro_try, rec["pro_blocked"] = None, "--git-base needs a managed copy"

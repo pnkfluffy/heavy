@@ -97,7 +97,7 @@ The second machine runs Linux or macOS and needs an SSH server, Git, rsync 3.1 o
 
 **The second machine.** Turn on Remote Login (macOS: System Settings > General > Sharing) or `sudo apt install openssh-server` (Ubuntu), and add your public key to its `~/.ssh/authorized_keys`. `~/.ssh/config` must exist here, even empty.
 
-**This machine.** `heavy host add` alone checks this machine over SSH at `localhost`. If a check fails and no Heavy config exists, this machine becomes a **local-only host** (exit 0), where `heavy <cmd>` runs directly as your user, with no SSH; with a config, it exits 1. Run it again to list each failed check. Any host added over SSH ends local-only mode.
+**This machine.** `heavy host add` alone checks this machine over SSH at `localhost`. If a check fails and no Heavy config exists, this machine becomes a **local-only host** (exit 0), where `heavy <cmd>` runs directly as your user, with no SSH; with a config, it exits 1. Run it again to list each failed check. The first host added over SSH ends local-only mode and keeps this machine in the fleet as host `local` (`"local": true` in `system.json`): Heavy runs each job here with no SSH, or on the other host, by load. Set `"enabled": false` in that row to stop jobs here.
 
 `heavy host add` makes one `ssh -o BatchMode=yes` call. For a named host, it prints a `fix:` line for each failed check and writes nothing. `--replace` changes the address of a name. Heavy syncs the work tree into `~/compute-router.noindex` on the picked host and copies back the results you request.
 
@@ -156,7 +156,7 @@ toy tests ok
 gate green: 1 check passed in 0.0 s
 ```
 
-- **`heavy <cmd>`** needs no host, SSH, GitHub or config file, and exits with the command's code. The `[heavy]` line goes to stderr, and `-q` leaves it out. Once you add a host, the same line runs on your least busy machine.
+- **`heavy <cmd>`** needs no host, SSH, GitHub or config file, and exits with the command's code. The `[heavy]` line goes to stderr, and `-q` leaves it out; `-v` adds the placement notes. Once you add a host, the same line runs on your least busy machine. When Heavy itself fails, for example no host answers or its runner fails on the host, it says `not your tests` and exits 98.
 - **`heavy project add -- <cmd>`** needs a Git repository. It writes `.ci/factory.json`, a gate with that command as its one check, and keeps a file that exists.
 - **`heavy gate`** runs every check of `gate.checks` in the work tree as it is. It exits 0 for `gate green`, 1 for `gate red`, and 2 if no check ran. The output above leaves out a header line and 2 next-step lines.
 
@@ -295,7 +295,7 @@ A routing or site file reads the `system.json` in its own directory.
 - **Batch (post-merge batch).** The long suites, run on the branch tip for every landing since the last green commit.
 - **Bisect.** The search through those landings for the one that turned a test red.
 - **Revert.** A commit that undoes that landing. It lands only if every batch suite passes on it.
-- **Host.** A machine that Heavy runs jobs on over SSH, listed under `hosts` in `~/.config/compute/system.json`. A **local-only host** is this machine, used without SSH.
+- **Host.** A machine that Heavy runs jobs on over SSH, listed under `hosts` in `~/.config/compute/system.json`. A **local host** (`"local": true`) is this machine in that list, used without SSH. A **local-only host** is this machine with no `system.json`.
 - **Queue (`ciq`).** An optional service that orders waiting jobs by lane and age.
 
 ## Contributing

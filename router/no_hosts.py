@@ -74,6 +74,8 @@ def leading(args):
             local = True
         elif option in ("-q", "--quiet"):
             quiet = True
+        elif option in ("-v", "--verbose"):
+            pass
         elif option == "-e" and args and "=" in args[0]:
             key, value = args.pop(0).split("=", 1)
             env[key] = value
