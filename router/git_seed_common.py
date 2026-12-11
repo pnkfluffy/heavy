@@ -1,5 +1,6 @@
 """Select the mini and lease-provider Git seed delta."""
 import fnmatch
+import functools
 import hashlib
 import hmac
 import json
@@ -82,8 +83,30 @@ def caller_ignore_env():
     return dict(git_copy_env(), **{key: value for key, value in os.environ.items() if is_config_source(key)})
 
 
+CREDENTIAL_GLOBS = (
+    ".env", ".env.*", ".envrc", ".npmrc", ".netrc", ".git-credentials", ".pypirc", "kubeconfig", ".kube",
+    ".docker/config.json", ".aws/credentials", ".aws/config", ".gem/credentials", "id_rsa*", "id_ed25519*",
+    "id_ecdsa*", "*.pem", "*.key", "*.p12", "*.pfx", "credentials*.json", "service-account*.json",
+)
+
+
+@functools.lru_cache(maxsize=64)
+def never_sync_matchers(patterns):
+    groups = {}
+    for pattern in patterns:
+        groups.setdefault(pattern.count("/") + 1, []).append(pattern)
+    return tuple((width, re.compile("|".join(map(fnmatch.translate, group))).match, group)
+                 for width, group in groups.items())
+
+
 def never_sync_pattern(parts, patterns):
-    return next((pattern for part in parts for pattern in patterns if fnmatch.fnmatch(part, pattern)), None)
+    """A pattern that matches one path part, or a run of parts when the pattern has a "/"; else None."""
+    for width, match, group in never_sync_matchers(tuple(patterns)):
+        for start in range(len(parts) - width + 1):
+            window = "/".join(parts[start:start + width])
+            if match(window):
+                return next(pattern for pattern in group if fnmatch.fnmatchcase(window, pattern))
+    return None
 
 
 def _state_dir():

@@ -41,6 +41,7 @@ KNOWN_IMPORTS = {
 KNOWN_PRODUCTS = {
     "router/heavy.py": (5, "copy hygiene requires the .wrangler cache folder; make runtime_stray_dirs a project setting"),
     "router/cleanup.py": (1, "the .wrangler cache folder is skipped by name"),
+    "router/git_seed_common.py": (2, "the CLI credential files that never sync are named by path"),
     "router/remote/cr_remote.py": (6, "the .wrangler folder"),
     "pipeline/engine/config.py": (4, "the cloudflare-worker release driver; move it to a release adapter"),
     "pipeline/engine/schema/factory.v2.schema.json": (4, "the cloudflare-worker release driver schema"),
