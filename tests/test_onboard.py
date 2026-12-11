@@ -278,6 +278,7 @@ class LocalOnlyHost(Onboard):
         self.assertEqual(self.written()["hosts"], {"local": {"local": True, "os": "linux"},
                                                    "mini": {"ssh": "me@mini.local", "os": "linux"}})
         self.assertEqual(system_config.check(self.written()), [])
+        self.assertEqual(system_config.filled(self.written())["primary"]["host"], "mini")
         self.assertIn("this machine stays a job host as `local`, with no SSH", out)
         self.assertFalse(self.local_only())
         code, out = self.heavy("host", "add")
@@ -290,6 +291,21 @@ class LocalOnlyHost(Onboard):
         self.assertEqual(self.written()["hosts"], {"local": {"local": True, "os": "darwin"},
                                                    "mini": {"ssh": "me@mini.local", "os": "linux"}})
         self.assertIn("this machine stays a job host as `local`, with no SSH", out)
+
+    def test_this_machine_over_ssh_is_not_added_twice(self):
+        code, out = self.heavy("host", "add", "box", "me@localhost")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.written()["hosts"], {"box": {"ssh": "me@localhost", "os": "linux"}})
+
+    def test_this_machine_that_cannot_run_a_command_says_so_without_ssh_words(self):
+        script(os.path.join(self.work, "fake-local"), "#!/bin/sh\necho 'cd: no such folder' >&2\nexit 255\n")
+        code, out = self.heavy("host", "add", "mini", "me@mini.local")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(list(self.written()["hosts"]), ["mini"])
+        line = next(line for line in out.splitlines() if line.startswith("this machine is not a job host"))
+        self.assertIn("heavy cannot run a command here", line)
+        self.assertIn("cd: no such folder", line)
+        self.assertNotIn("ssh", line)
 
     def test_this_machine_stays_out_when_it_fails_a_check_and_says_why(self):
         self.here("Linux\ngit=yes\nrsync  version 3.2.7  protocol version 31\n")

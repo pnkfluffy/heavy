@@ -52,6 +52,7 @@ PROBE = ("uname -s; test -x /usr/bin/python3 && echo python3=yes; command -v git
          "rsync --version 2>/dev/null | head -n 1")
 STARTER = ".ci/factory.json"
 LOCAL = "local"
+SELF = ("localhost", "127.0.0.1", "::1")
 LOCKFILES = (("package-lock.json", ["npm", "ci"]), ("npm-shrinkwrap.json", ["npm", "ci"]),
              ("pnpm-lock.yaml", ["pnpm", "install", "--frozen-lockfile"]),
              ("yarn.lock", ["yarn", "install", "--frozen-lockfile"]))
@@ -119,7 +120,7 @@ def ssh_fix(target, why):
     for errors, fix in SSH_FIXES:
         if any(error in why for error in errors):
             return fix.format(target=target)
-    if target.rsplit("@", 1)[-1] in ("localhost", "127.0.0.1"):
+    if target.rsplit("@", 1)[-1] in SELF:
         return SSH_SERVER + " and add your public key to ~/.ssh/authorized_keys"
     return "run `ssh {0}` once to check and accept its host key, then `ssh-copy-id {0}`".format(target)
 
@@ -129,24 +130,29 @@ def probe(target):
     if not os.path.isfile(SSH_CONFIG):
         return None, ["fix: create %s (it can be empty): heavy passes it to each ssh call (`mkdir -p ~/.ssh && "
                       "touch ~/.ssh/config`)" % SSH_CONFIG]
-    return checked(target, [SSH, "-F", SSH_CONFIG, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target, PROBE])
+    return checked(target, [SSH, "-F", SSH_CONFIG, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target, PROBE],
+                   lambda why: "fix: `ssh %s true` must work with no prompt (%s): %s" % (target, why, ssh_fix(target, why)),
+                   "the PATH of a non-interactive ssh")
 
 
 def this_machine():
     """(row or None, [fix line]): the system.json row of this machine as a local host, checked the way heavy runs
     its jobs here (router/local_host.py)."""
-    kind, fixes = checked("this machine", local_host.argv(site_config.REAL_HOME) + [LOCAL, PROBE])
+    kind, fixes = checked("this machine", local_host.argv(site_config.REAL_HOME) + [LOCAL, PROBE],
+                          lambda why: "fix: heavy cannot run a command here in %s (%s)" % (site_config.REAL_HOME, why),
+                          "the PATH of a login shell")
     return (None if fixes else {"local": True, "os": kind}), fixes
 
 
-def checked(target, command):
+def checked(target, command, unreachable, path):
+    """(os or None, [fix line]) of the PROBE that command runs on target; unreachable(why) is the fix when command
+    cannot run it, and path names the PATH that the rsync check reads."""
     try:
         run = subprocess.run(command, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as error:
-        return None, ["fix: ssh %s did not answer (%s)" % (target, error)]
+        return None, [unreachable(str(error))]
     if run.returncode == 255:
-        why = (run.stderr.strip().splitlines() or ["no answer"])[-1]
-        return None, ["fix: `ssh %s true` must work with no prompt (%s): %s" % (target, why, ssh_fix(target, why))]
+        return None, [unreachable((run.stderr.strip().splitlines() or ["no answer"])[-1])]
     lines = run.stdout.splitlines()
     kernel = lines[0].strip() if lines else ""
     fixes = []
@@ -158,7 +164,7 @@ def checked(target, command):
     if "git=yes" not in lines:
         fixes.append("fix: install Git on %s (macOS: `xcode-select --install`; Linux: the git package)" % target)
     rsync = next((line for line in lines if "rsync" in line), None)
-    fixes += filter(None, [rsync_fix(rsync, "on %s, on the PATH of a non-interactive ssh" % target)])
+    fixes += filter(None, [rsync_fix(rsync, "on %s, on %s" % (target, path))])
     return OS_NAMES.get(kernel), fixes
 
 
@@ -217,7 +223,8 @@ def host_add(args):
     if old is not None and not args.replace:
         raise Refused("%s is a host with another row (%s); --replace writes the new one"
                       % (name, json.dumps(old, sort_keys=True)))
-    here, here_fixes = this_machine() if args.state != no_hosts.FLEET and name != LOCAL else (None, [])
+    first = args.state != no_hosts.FLEET and name != LOCAL and target.rsplit("@", 1)[-1] not in SELF
+    here, here_fixes = this_machine() if first else (None, [])
     system().write(SYSTEM, ([(("hosts", LOCAL), here)] if here else []) + [(("hosts", name), row)])
     print("added host %s to %s: %s" % (name, SYSTEM, json.dumps(row)))
     print("next: `heavy where <cmd>` shows the host that heavy picks; `heavy <cmd>` runs the command there")

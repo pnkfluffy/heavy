@@ -14,7 +14,7 @@
   "properties": {
     "version": {"const": 1},
     "primary": {
-      "description": "The host that runs agents, the queue, the gate and deploy. It deploys every release. Default: the first host of hosts.",
+      "description": "The host that runs agents, the queue, the gate and deploy. It deploys every release. Default: the first host of hosts that is not a local host, else the first host.",
       "type": "object", "additionalProperties": false, "required": ["host", "ssh", "hostnames"],
       "properties": {
         "host": {"$ref": "#/$defs/name"},

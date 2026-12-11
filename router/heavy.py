@@ -8348,7 +8348,7 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
             # (CPU, lane rule, missing capability) and not only "down".
             # The reasons go to stderr as `refused` lines (the result text keeps its old shape: tools parse it).
             _GATE_JOB["refusals"] = dict(incapable, **capacity_reasons)
-            return None, "would queue: no eligible measured host" + ("; not Pro: " + pro_why if pro_why else "") + (
+            return None, "would queue: no eligible measured host" + ("; not Pro: " + pro_why if pro_why and VERBOSE else "") + (
                 "; " + _GATE_JOB["ciq_closed"] if _GATE_JOB.get("ciq_closed") else ""), 0
         _GATE_JOB["outside_owned_fallback"] = outside_owned_fallback(cfg, current_names, excluded, role)
         claimed = outside_claim(cfg, placement, want, hard_pin, gate_guard_mode(cfg, _GATE_JOB))
@@ -12345,7 +12345,7 @@ def _main():
                         header["argv"], header["env"] = capped_argv, capped_env
                         header["cpus"] = min(int(cpus), peak_admission.worker_cap(peak_info["cpus"], host_cores))
                         rec["runner_caps"] = cap_notes
-                        say("runner caps for the %.1f-CPU peak reservation: %s" % (peak_info["cpus"], ", ".join(cap_notes)))
+                        verbose_note("runner caps for the %.1f-CPU peak reservation: %s" % (peak_info["cpus"], ", ".join(cap_notes)))
                     apply_vitest_cpu_peak(peak_info, capped_env, header, rec)
                 except Exception as error:
                     warn("runner caps skipped: %s" % error)

@@ -24,9 +24,14 @@ def version_line(root):
         release = stream.read().strip()
     if not os.path.exists(os.path.join(root, ".git")):
         return "heavy %s\n" % release
-    described = subprocess.run(["git", "-C", root, "describe", "--tags", "--match", "v[0-9]*", "--always", "--dirty",
-                                "--abbrev=12"], capture_output=True, text=True, check=True).stdout.strip()
-    return "heavy %s (%s)\n" % (release, described)
+    described = git(root, "describe", "--tags", "--match", "v[0-9]*", "--always", "--dirty", "--abbrev=12")
+    return "heavy %s (%s)\n" % (release, described) if described else "heavy %s\n" % release
+
+
+def git(root, *args):
+    """The output of a git command in root, or "" when git cannot read it (a copy with a partial .git)."""
+    run = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True)
+    return run.stdout.strip() if run.returncode == 0 else ""
 
 
 def run(args, site):
@@ -39,9 +44,8 @@ class VersionIsTheRealRelease(unittest.TestCase):
         with open(os.path.join(ROOT, "VERSION"), encoding="utf-8") as stream:
             self.assertRegex(stream.read(), r"^\d+\.\d+\.\d+\n$")
         line = run(["--version"], os.path.join(ROOT, "config", "site.example.json")).stdout
-        if os.path.exists(os.path.join(ROOT, ".git")):
-            head = subprocess.run(["git", "-C", ROOT, "rev-parse", "HEAD"], capture_output=True, text=True,
-                                  check=True).stdout.strip()
+        head = git(ROOT, "rev-parse", "HEAD") if os.path.exists(os.path.join(ROOT, ".git")) else ""
+        if head and git(ROOT, "describe", "--always"):
             self.assertRegex(line, r"^heavy \d+\.\d+\.\d+ \((v\d+\.\d+\.\d+-\d+-g)?%s(-dirty)?\)\n$" % head[:12])
 
     def test_a_copy_without_git_prints_the_release_alone(self):

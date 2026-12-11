@@ -154,11 +154,12 @@ def rules(system):
 
 
 def filled(system):
-    """A checked system file with the default of each key it may leave out: primary (the first host), pushers and
-    projects (none)."""
+    """A checked system file with the default of each key it may leave out: primary (the first host that is not a
+    local host, else the first host), pushers and projects (none)."""
     out = dict(system, pushers=system.get("pushers", []), projects=system.get("projects", {}))
     if "primary" not in out:
-        name, host = next(iter(system["hosts"].items()))
+        name, host = next(((name, host) for name, host in system["hosts"].items() if not host.get("local")),
+                          next(iter(system["hosts"].items())))
         out["primary"] = {"host": name, "ssh": host.get("ssh", name), "hostnames": list(host.get("hostnames", [name]))}
     return out
 

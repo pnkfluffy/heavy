@@ -6227,12 +6227,14 @@ def cmd_run():
     except Exception as error:
         job, where = context.get("job"), ""
         if job and os.path.isdir(detached_dir(job)):
-            runner_failed(detached_dir(job))
+            if not context.get("command_started"):
+                runner_failed(detached_dir(job))
             where = os.path.join(detached_dir(job), "runner-error")
             with open(where, "w") as stream:
                 traceback.print_exc(file=stream)
             where = " (traceback: %s)" % where
-        log("Heavy failed here, not your tests: %s: %s%s" % (type(error).__name__, error, where))
+        when = "after your command started" if context.get("command_started") else "here, not your tests"
+        log("Heavy failed %s: %s: %s%s" % (when, type(error).__name__, error, where))
         sys.exit(1)
     finally:
         if timing := context.get("command_timing"):
@@ -6603,6 +6605,7 @@ def run_job(context):
                              pass_fds=(() if redis_job_lock_fd is None else (redis_job_lock_fd,)))
         scope.adopt(p, env)
         child["p"] = p
+        context["command_started"] = True
         timing.start()
         gate.after_command_start(directory)
     sampling_done = threading.Event()
