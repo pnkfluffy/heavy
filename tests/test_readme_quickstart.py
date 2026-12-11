@@ -19,6 +19,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 README = os.path.join(ROOT, "README.md")
+GUIDE = os.path.join(ROOT, "docs", "configuration.md")
 LOCAL_CONFIG = ("config/site.json", "config/routing.json", "config/system.json")
 SKIPPED = ("gh auth ", "git push")
 STARTUP_FILES = (".profile", ".bash_profile", ".bash_login", ".bashrc", ".zshenv", ".zprofile", ".zshrc", ".zlogin",
@@ -188,12 +189,14 @@ class ReadmeQuickStartTest(unittest.TestCase):
         self.assertIn(".ci/factory.json", log)
 
     def test_the_wire_your_own_repo_file_is_a_valid_gate(self):
-        found = re.search(r"### Wire your own repo\n.*?```json\n(.*?)\n```", self.readme, re.S)
+        with open(GUIDE, encoding="utf-8") as stream:
+            guide = stream.read()
+        found = re.search(r"## Wire your own repo\n.*?```json\n(.*?)\n```", guide, re.S)
         app = os.path.join(self.home, "code", "myapp")
         os.makedirs(os.path.join(app, ".ci"))
         with open(os.path.join(app, ".ci", "factory.json"), "w", encoding="utf-8") as stream:
             stream.write(found.group(1))
-        result = self.sh(block(self.readme, "Put your own test command in `run`"))
+        result = self.sh(block(guide, "Put your own test command in `run`"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("valid: ", result.stdout)
         self.assertEqual([step["run"] for step in json.loads(result.stdout[result.stdout.index("{"):])["steps"]],

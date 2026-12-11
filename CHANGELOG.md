@@ -35,6 +35,10 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   jobs and what may not, how a remote cache and your runner's shards work, and how jobs share hosts. It answers
   "why not self-hosted GitHub runners" and maps a Buildkite or CircleCI pipeline to Heavy. The new section
   `Caches, sharding and concurrency` holds the limits.
+- The README is 393 words shorter. The smallest `.ci/factory.json` with its dry runs, the details of the 3 own-repo
+  commands, alerts, agent hooks, gate credentials, and caller state and output files moved to
+  `docs/configuration.md`. The own-repo step says to run `~/.local/bin/heavy` when a new shell does not find
+  `heavy`, and no longer names a shell profile.
 - The README says that a run with no host, or on a local-only host, runs here directly as your user, the same as
   typing the command yourself. It states the CI platforms (x86_64 Ubuntu, arm64 macOS) and that the suite also
   passes on ARM64 Linux (GitHub's `ubuntu-24.04-arm` runner; not in the per-PR matrix).

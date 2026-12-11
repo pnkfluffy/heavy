@@ -26,7 +26,7 @@ sh examples/demo/batch.sh
 
 ### Your own repo (2 minutes)
 
-Run line 1 in the Heavy checkout, where the demos ran. It links `heavy` into `~/.local/bin` and puts that folder on PATH for this shell. Heavy writes no shell start file; to keep `heavy` in new shells, add the `export` to your shell profile yourself. The default `~/.profile` of Ubuntu and Debian already puts `~/.local/bin` on PATH at the next login.
+Run line 1 once in the Heavy checkout, where the demos ran. It links `heavy` into `~/.local/bin` and writes no shell start file. If a new shell does not find `heavy`, run it as `~/.local/bin/heavy`.
 
 ```sh
 mkdir -p ~/.local/bin && ln -sf "$PWD/bin/heavy" ~/.local/bin/heavy && export PATH="$HOME/.local/bin:$PATH"
@@ -74,29 +74,7 @@ toy tests ok
 gate green: 1 check passed in 0.0 s
 ```
 
-- **`heavy <cmd>`** needs no host, SSH, GitHub or config file, and exits with the command's code. The `[heavy]` line goes to stderr, and `-q` leaves it out. Once you add a host, the same line runs on your least busy machine.
-- **`heavy project add -- <cmd>`** needs a Git repository. It writes `.ci/factory.json`, a gate with that command as its one check, and keeps a file that exists.
-- **`heavy gate`** runs every check of `gate.checks` in the work tree as it is. It exits 0 for `gate green`, 1 for `gate red`, and 2 if no check ran. The output above leaves out a header line and 2 next-step lines.
-
-### Wire your own repo
-
-Heavy reads one file per repository, `.ci/factory.json`. This is the smallest one:
-
-```json
-{
-  "version": 2, "project": "myapp", "type": "direct",
-  "gate": {"checks": [{"id": "test", "run": ["make", "test"]}]}
-}
-```
-
-Put your own test command in `run`. Two dry runs in the Heavy checkout read the file and run no check:
-
-```sh
-python3 pipeline/cli.py validate --tree ~/code/myapp
-python3 pipeline/cli.py plan gate --tree ~/code/myapp
-```
-
-For a post-merge batch, set `"type": "batch"` and add `batch.suites`, as in [examples/demo/.ci/factory.json](examples/demo/.ci/factory.json). The [config schema](pipeline/engine/schema/factory.v2.schema.json) describes every key.
+`heavy <cmd>` needs no host, SSH, GitHub or config file, and exits with the command's code. `-q` leaves out the `[heavy]` line, which goes to stderr. `heavy project add -- <cmd>` writes `.ci/factory.json`, and `heavy gate` runs its checks here. The output above leaves out a header line and 2 next-step lines. The file, its dry runs and the exit codes: [docs/configuration.md](docs/configuration.md#wire-your-own-repo).
 
 <a id="3-add-your-own-machine-5-minutes"></a>
 <a id="3-add-this-machine-2-minutes"></a>
@@ -258,7 +236,7 @@ Fleet configuration lives in `~/.config/compute/` under the passwd home:
 - `system.json`: the fleet settings. `heavy host add` and `heavy project add` fill `hosts`, `projects`, `pushers` and `gate_publisher`. Larger fleets also set the primary host, plugs, and release hosts (`deploy: true`). Schema: `config/system.schema.json`. Four-host template: `config/system.example.json`.
 - `routing.json` (optional): lanes, admission thresholds, cleanup caps, and provider settings. An omitted key uses its default (`config/defaults.json`, else the code default). Template: `config/routing.example.json`.
 - `site.json` (optional): site-specific values. Without it, Heavy uses the neutral values of `config/site.example.json` with the keys of `system.json`.
-- `.ci/factory.json`: lives in each repository and defines its gate checks.
+- `.ci/factory.json`: lives in each repository and defines its gate checks ([the smallest file](docs/configuration.md#wire-your-own-repo)).
 - `ciq/deploy.conf`: the repository and branch accepted by the queue deploy script. Template: `ciq/deploy.conf.example`.
 
 ### Config lookup order
@@ -268,18 +246,7 @@ A routing or site file reads the `system.json` in its own directory.
 - **Routing config:** installed `~/.config/compute/routing.json` (or `system.json` there alone), then `COMPUTE_ROUTING_CONFIG`, then `config/routing.json` in the checkout. When an installed file exists, Heavy ignores the environment variable.
 - **Site config:** `COMPUTE_SITE_CONFIG`, then `config/site.json` in the checkout, then `~/.config/compute/site.json`.
 
-### Alerts and agent hooks (optional)
-
-- **Alerts:** `router/mini_watch.py` reports a host down, drive and Docker incidents, and a stalled watcher through `router/notify.py`. `site.json` `notify.adapter` picks `stdout`, `webhook` (with `url`), `argv` (a command template of `{channel}`, `{target}` and `{text}`), or your own module with `send()` and `check_target()`. `routing.json` `mini_alerts` holds its settings and target.
-- **Agent hooks:** An agent system running jobs plugs in through `site.json` `agent_hooks.module` (`router/agent_hooks.py`) and `agent_env` (its environment variable names). Without them, the router has less context for failed-output cleanup.
-- **Gate credentials:** The pre-merge gate uses the `gh` login and Git credentials from `site.json` `paths.gate_home` (default: passwd home). `gate_publisher` in `system.json` must match that login: `deploy.py` and the merge batch count only `ci-cd/gate` statuses posted by that account.
-
-### Caller state and output files
-
-- `~/.cache/heavy/` (under the passwd home, mode 0700): probe, gate and busy caches, slot locks, and queue markers. `heavy` refuses it if it is a symlink or another user's folder. `HEAVY_STATE_DIR` overrides it.
-- `~/.local/share/compute-router/`: job log, proof records ([Security](#security)), and staging.
-- An environment path outside the work tree (such as `E2E_REPORT_DIR=/abs/path`) becomes a scratch folder on the host. Heavy copies it back only if it is under the start directory, your private `$TMPDIR`, `~/.local/share/compute-router/output/` (or `HEAVY_OUTPUT_DIR`), or a `sync.env_output_roots` folder.
-- A snapshot folder without `.git` can seed from its source work tree's Git objects: `heavy seed-marker DIR --worktree WT [--commit SHA]` writes `DIR/.heavy-seed.json`. Any folder without its own marker gets a full copy.
+Alerts, agent hooks, gate credentials, caller state and output files are in [docs/configuration.md](docs/configuration.md).
 
 ### Outside runners (optional)
 
