@@ -29,6 +29,10 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   at its planned `seconds`. It works before any machine is added. The word `gate` is now Heavy's own:
   `heavy --local gate` runs a command of that name. After `heavy project add -- <cmd>` writes a starter file on a
   machine with no Heavy config, its `next:` line names `heavy gate` (was `heavy --local <cmd>`).
+- `pr_gate.py run --probe S` (default 5; `0` turns it off): between full passes the gate runs one
+  `git ls-remote` per repository and, when a served branch or a PR head has moved, passes over that repository
+  alone. A push starts its gate within seconds, and the probe uses no GitHub API request. A full pass visits the
+  repositories at once, not one after the other.
 - `bin/heavy`, a link to `router/heavy.py`, runs this checkout's `heavy` from any folder, also through a second
   link.
 

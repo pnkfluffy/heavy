@@ -11,7 +11,11 @@ gate_tests.TEST_SHARDS Heavy jobs (gate_tests.py). Each suite runs in an archive
 every other served branch in `.<side>-src`.
 The gate caches results by tree. Trust, lane, retries and the status context are not in a project file.
 
-usage: pr_gate.py run [--interval S]     the service loop (systemd/cr-pr-gate.service)
+usage: pr_gate.py run [--interval S] [--probe S]
+                                         the service loop (systemd/cr-pr-gate.service): a full pass every
+                                         --interval s (60), and a pass of one repository as soon as one of its
+                                         served branches or PR heads moves, seen by a git ls-remote every
+                                         --probe s (5; 0 turns it off)
        pr_gate.py tick [--pr N]          one pass, waiting for gates; --pr skips settled same-branch PRs; refused
                                          while the service runs (one process owns the state folder)
        pr_gate.py status [PR|SHA]        what the service recorded; PR numbers include base freshness
@@ -72,7 +76,9 @@ SUITE_WORKERS = 32
 PLACEMENT = ('--lane', 'gate', '--no-install', '--retry-infra', '1', '--kind', 'test')
 FAIL_RETRIES = 1
 DRAIN_POLL_S = 1
+PROBE_S = 5         # git ls-remote of the served branches and PR heads between passes; no GitHub API call
 REPAIR_S = 300      # GitHub's ci-cd/gate of a live commit is read again after this delay
+PASS_WORKERS = 8    # repositories whose pass, or whose probe, runs at the same time
 
 FINAL = {'success', 'failure', 'error'}
 HEAD = 'head'           # the role of a branch head; a PR's role is its number
@@ -188,6 +194,7 @@ class Gate:
         self.store = store or Store(self.state_dir / 'results.json')
         self.live_roles = {}    # sha -> {role: label} of the targets of the last pass; their worst is the status
         self.repaired = {}      # sha -> monotonic time of its next GitHub status check (repair)
+        self.skipped = {}       # PR number -> (head, reason) of the skip the log already has
         self.run_cmd = runner
         self.run_suite_cmd = suite_runner or (run_graceful if runner is subprocess.run else runner)
         self.lock = threading.Lock()
@@ -218,6 +225,20 @@ class Gate:
         if result.returncode != 0:
             raise RuntimeError('gh api ' + args[-1 if args[0] != '-X' else 2] + ': ' + (result.stderr or '').strip()[-300:])
         return json.loads(result.stdout) if (result.stdout or '').strip() else None
+
+    def probe(self):
+        """What the served branch tips and the PR heads are now, from one `git ls-remote`: it costs no GitHub API
+        request, so the service can ask every few seconds and start a pass as soon as something is pushed.
+        None when it cannot tell (not enrolled, network); the next full pass still comes."""
+        if self.row is None:
+            return None
+        branches = dict.fromkeys([self.row['branch'], *self.row.get('gate_branches', ())])
+        try:
+            result = self.run_cmd(['git', 'ls-remote', self.origin, *('refs/heads/' + name for name in branches),
+                                   'refs/pull/*/head'], capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return result.stdout if result.returncode == 0 else None
 
     def close(self):
         self.store.close()
@@ -365,7 +386,7 @@ class Gate:
         return self.plans[key]
 
     def eligible_prs(self, repo_id, authors, pr_number, branches):
-        prs = []
+        prs, skipped = [], {}
         page = 1
         while True:
             batch = self.gh(f'repos/{self.slug}/pulls?state=open&per_page=100&page={page}')
@@ -390,8 +411,12 @@ class Gate:
                 if reason is None:
                     prs.append(pr)
                     continue
-                log(f'skip {self.slug} PR #{pr["number"]}: {reason}')
+                # once for each head and reason: a pass comes every few seconds, and the log is read by people
+                skipped[pr['number']] = (head.get('sha'), reason)
+                if self.skipped.get(pr['number']) != skipped[pr['number']]:
+                    log(f'skip {self.slug} PR #{pr["number"]}: {reason}')
             if len(batch) < 100:
+                self.skipped = skipped if pr_number is None else {**self.skipped, **skipped}
                 return prs
             page += 1
 
@@ -891,27 +916,33 @@ def release_of(path):
         return None
 
 
-def serve(interval, gates=None):
+def serve(interval, gates=None, probe=None):
     """The service loop. A deploy that moved `current` to a new release, or SIGTERM (systemctl stop and restart; the
     unit's KillMode=mixed signals this process only, so its Heavy clients go on): start no gate, let the gates in
-    flight post, then exit; systemd starts the new code."""
+    flight post, then exit; systemd starts the new code.
+
+    A full pass visits every repository, each `interval` s. Between full passes a probe that shows a moved head
+    starts a pass of that repository alone, so a push to one repository never waits for the others."""
     gates = gates or [Gate(slug=slug) for slug in ([REPO_OVERRIDE] if REPO_OVERRIDE else REPOS)]
     me = os.path.abspath(sys.argv[0])
     loaded = release_of(me)
     stopping = threading.Event()
     previous = signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+    probe = PROBE_S if probe is None else probe
+    seen = {}       # slug -> the probe taken just before its last pass
     try:
-        log(f'{CONTEXT} service started from {loaded}')
+        log(f'{CONTEXT} service started from {loaded}' + (f'; probing for pushes every {probe:g} s' if probe else ''))
+        due, full_at = gates, time.monotonic() + interval
         while True:
-            for gate in gates:
-                try:
-                    count = gate.tick()
-                    if count:
-                        log(f'{gate.slug}: started {count} gate(s)')
-                except Exception as error:      # GitHub or the network: retry this repository on the next pass
-                    log(f'{gate.slug}: pass failed: ' + str(error)[:300])
-            if release_of(me) != loaded or stopping.wait(interval):
+            run_pass(due, seen, probe)
+            if release_of(me) != loaded:
                 break
+            moved = wait_for_change(gates, max(0.0, full_at - time.monotonic()), probe, stopping, seen)
+            if moved is True:
+                break
+            due = moved or gates
+            if not moved:
+                full_at = time.monotonic() + interval
         log(('SIGTERM' if stopping.is_set() else 'new release installed')
             + ': no new gate; waiting for the gates in flight')
         while any(gate.busy() for gate in gates):
@@ -920,6 +951,76 @@ def serve(interval, gates=None):
         return 0
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+def run_pass(gates, seen, probe):
+    """One pass of these repositories, all at once: a pass is mostly waiting for GitHub, and five repositories one
+    after the other took 10 to 15 s, in which a push to the first one waited for the other four."""
+    if len(gates) == 1:
+        return pass_one(gates[0], seen, probe)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(gates), PASS_WORKERS)) as pool:
+        for future in [pool.submit(pass_one, gate, seen, probe) for gate in gates]:
+            future.result()
+
+
+def pass_one(gate, seen, probe):
+    """One repository's pass. Its probe is taken before the pass, not after: what is pushed while the pass runs
+    differs from that probe and starts the next pass at once. Taken after, the push was the new baseline and waited
+    for the next full pass."""
+    if probe:
+        seen[gate.slug] = gate_probe(gate)
+    try:
+        count = gate.tick()
+        if count:
+            log(f'{gate.slug}: started {count} gate(s)')
+    except Exception as error:      # GitHub or the network: retry this repository on the next pass
+        log(f'{gate.slug}: pass failed: ' + str(error)[:300])
+
+
+def wait_for_change(gates, interval, probe, stopping, seen):
+    """Wait up to `interval` s for the next full pass, ending early when a probe shows a pushed branch or PR head:
+    then the answer is the gates whose repository moved. [] when the interval passed, True when SIGTERM came.
+    `seen` holds each repository's probe from before its last pass; one without it is first recorded here."""
+    deadline = time.monotonic() + interval
+    if probe:
+        unseen = [gate for gate in gates if seen.get(gate.slug) is None]
+        for gate, found in zip(unseen, probe_all(unseen)):
+            seen[gate.slug] = found
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return True if stopping.is_set() else []
+        if stopping.wait(min(left, probe) if probe else left):
+            return True
+        if not probe:
+            continue
+        moved = []
+        for gate, now in zip(gates, probe_all(gates)):
+            if now is None:
+                continue
+            if seen.get(gate.slug) is None:
+                seen[gate.slug] = now       # the first answer after a failed probe only records where it is
+            elif now != seen[gate.slug]:
+                log(f'{gate.slug}: a branch or PR head moved; passing now')
+                moved.append(gate)
+        if moved:
+            return moved
+
+
+def probe_all(gates):
+    """Every repository's probe, asked at once: five `git ls-remote` one after the other took 2 s of each 5."""
+    if len(gates) < 2:
+        return [gate_probe(gate) for gate in gates]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(gates), PASS_WORKERS)) as pool:
+        return list(pool.map(gate_probe, gates))
+
+
+def gate_probe(gate):
+    try:
+        found = gate.probe()
+    except Exception:       # a probe never stops the service; the full pass keeps its interval
+        return None
+    return found if isinstance(found, str) else None
 
 
 def find(store, ref):
@@ -956,7 +1057,8 @@ def main(argv):
         raise SystemExit(f'unknown configured repository: {REPO_OVERRIDE}')
     if command == 'run':
         interval = int(rest[rest.index('--interval') + 1]) if '--interval' in rest else 60
-        return serve(interval)
+        probe = float(rest[rest.index('--probe') + 1]) if '--probe' in rest else None
+        return serve(interval, probe=probe)
     if command == 'tick':
         if rest and (len(rest) != 2 or rest[0] != '--pr' or not rest[1].isdigit() or int(rest[1]) < 1):
             raise SystemExit('usage: pr_gate.py tick [--pr N]')

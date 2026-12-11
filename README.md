@@ -118,6 +118,8 @@ gh auth setup-git
 
 Then start the gate in the Heavy checkout with `python3 gh-tools/pr_gate.py run`. It checks open PRs every 60 seconds and posts the `ci-cd/gate` status. `pr_gate.py tick --pr N` makes one pass, and `pr_gate.py status N` shows the recorded status. `gh auth setup-git` lets Git fetch private repositories. `systemd/cr-pr-gate.service` is an example unit for the loop. The gate runs a PR only under the rules of [PR gate trust](SECURITY.md#pr-gate-trust). In v0, you start a post-merge batch by hand there, with `python3 pipeline/cli.py batch --repo ~/code/myapp`. `PR_GATE_HEAVY` (default `~/.local/bin/heavy`), `PR_GATE_GH` and `PR_GATE_REPO` override the `heavy` and `gh` paths and the repository of a manual tick.
 
+The gate makes a full pass over every enrolled repository each minute (`--interval 60`), all of them at once. Between passes it runs `git ls-remote` on each repository every 5 seconds (`--probe 5`, `0` turns it off) and, when a served branch or a PR head has moved, passes over that repository alone, so a push starts its gate within seconds however many repositories the gate serves. The probe is a Git request, not a GitHub API one, so it uses none of the `gh` rate limit.
+
 ### Two devices: code on one, run CI on the other
 
 On A, where you write code, `heavy host add deviceb me@deviceb.local` sends your jobs to B. On B, always on, link `heavy` and run `heavy host add`, `heavy project add` and `pr_gate.py run`, so PR gates run while A sleeps. When both send jobs to B, add [`ciq`](#share-the-fleet-between-many-agents-optional-ciq) there.
