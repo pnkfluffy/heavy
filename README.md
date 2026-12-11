@@ -192,6 +192,10 @@ python3 dashboard/factory/server.py --sample & sleep 4; python3 -c "import urlli
 
 `--port PORT` (or `PORT`) and `--host ADDR` (or `CIF_BIND`) listen elsewhere. The **Factory** tab shows the flow of the GIF above. The **Time river** tab plots every finished job from `~/.local/share/compute-router/jobs.log`.
 
+The pages update as things happen (server-sent events): a job shows the moment it starts or ends, and a new gate verdict appears without a reload. Without `ciq`, the dashboard reads the running jobs from Heavy's own files in `~/.local/share/compute-router` and each host's load from Heavy's probe cache in `~/.cache/heavy`; while a page is open it runs `heavy status` every 20 seconds (`CIF_PROBE_EVERY`) to keep the hosts current. With `ciq` it asks the queue. The **Machines** tab shows the Machines service (`dashboard/machines/`) when one answers, and else lists the hosts from those probes.
+
+Tabs 4 and 5 are **Gate** and **Logs** (keys 1 to 5 switch tabs; `/gate` and `/logs` open them). **Gate** shows the PR gate over 7, 14 or 30 days, for every repository or for one: verdicts, pass rate, flaky passes, the time to a verdict as the author waited for it (the wait before the gate started, then its checks), what stopped the gates that did not pass, where the checks ran and each check's median on each machine, and what the same runs would cost on hosted runners at list prices. **Logs** lists the gate's check logs, running ones first, and streams the one you pick as the check writes it. Both read the gate's state folder: its `logs/` and `history.jsonl`, one line per verdict. Once the gate has posted a verdict, a strip above the Factory floor shows its numbers. Like the rest of the dashboard these tabs have no sign-in, so keep it on 127.0.0.1 or behind your own access control.
+
 ## What Heavy does not do
 
 - **No build-output cache.** Heavy shares no build outputs between jobs and is no remote cache for Bazel or Nx.
