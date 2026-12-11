@@ -24,21 +24,21 @@ sh examples/demo/batch.sh
 
 *A broken merge caught in the post-merge batch, bisected automatically, and reverted while new PRs keep landing.*
 
+**That dashboard, with a recorded fleet:** `python3 dashboard/factory/server.py --sample`, then open `http://127.0.0.1:43002/`.
+
 ### Your own repo (2 minutes)
 
-Run line 1 in the Heavy checkout, where the demos ran. It installs `heavy` as a link. Keep its `export` in your shell profile.
+Run line 1 once in the Heavy checkout. It links `heavy` into `~/.local/bin` and writes no shell start file. If a new shell does not find `heavy`, run `~/.local/bin/heavy`.
 
 ```sh
-mkdir -p ~/.local/bin && ln -sf "$PWD/router/heavy.py" ~/.local/bin/heavy && export PATH="$HOME/.local/bin:$PATH"
-cd ~/code/myapp && heavy make test                                # runs here, now
+mkdir -p ~/.local/bin && ln -sf "$PWD/bin/heavy" ~/.local/bin/heavy && export PATH="$HOME/.local/bin:$PATH"
+cd ~/code/myapp && heavy make test   # runs here, now
 cd ~/code/myapp && heavy project add -- make test && heavy gate   # writes .ci/factory.json, runs it
 ```
 
 With no host added, `heavy <cmd>` runs here directly as your user, the same as typing the command yourself ([details](#before-you-add-a-machine)).
 
-**That dashboard:** `python3 dashboard/factory/server.py --sample`, then open `http://127.0.0.1:43002/`.
-
-**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,106 Python tests on x86_64 Ubuntu and on arm64 macOS. The suite also passes on ARM64 Linux (aarch64, as on a Raspberry Pi 5): Heavy is Python standard library and POSIX `sh`, with nothing to compile. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
+**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,110 Python tests on x86_64 Ubuntu and on arm64 macOS. The suite also passes on ARM64 Linux (aarch64, as on a Raspberry Pi 5): Heavy is Python standard library and POSIX `sh`, with nothing to compile. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
 
 ## What Heavy does
 

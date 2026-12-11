@@ -23,9 +23,18 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   at its planned `seconds`. It works before any machine is added. The word `gate` is now Heavy's own:
   `heavy --local gate` runs a command of that name. After `heavy project add -- <cmd>` writes a starter file on a
   machine with no Heavy config, its `next:` line names `heavy gate` (was `heavy --local <cmd>`).
+- `bin/heavy`, a link to `router/heavy.py`, runs this checkout's `heavy` from any folder, also through a second
+  link.
+
+### Fixed
+
+- `heavy --version` prints the version line when the site or fleet config that Heavy finds cannot be validated
+  (was: a traceback). It now needs no config, as the help says.
 
 ### Changed
 
+- The README own-repo step links `bin/heavy` into `~/.local/bin`, names no shell profile, and says that it writes
+  no shell start file. The demo dashboard command, with `--sample`, is now directly under the GIF that shows it.
 - The README Quick start clones Heavy on a line that ends in `&&`, then runs each demo on its own short line, so
   the demo commands fit a 390 px phone screen. The clone line scrolls there.
 - The README says that a run with no host, or on a local-only host, runs here directly as your user, the same as
