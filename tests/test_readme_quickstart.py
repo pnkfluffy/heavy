@@ -28,7 +28,7 @@ HEAVY = r'''#!/usr/bin/env python3
 import os, subprocess, sys
 from unittest import mock
 home, tree, bin_dir = os.environ["QS_HOME"], os.environ["QS_TREE"], os.environ["QS_BIN"]
-os.environ["HOME"] = home
+os.environ["HEAVY_HOME"] = home
 sys.path.insert(0, os.path.join(tree, "router"))
 args = sys.argv[1:]
 import no_hosts, onboard

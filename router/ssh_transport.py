@@ -17,8 +17,10 @@ import tempfile
 import time
 from contextlib import contextmanager, nullcontext
 
+from remote.heavy_home import heavy_home
+
 SSH = '/usr/bin/ssh'
-ROOT = os.path.join(os.path.expanduser("~"), '.local', 'share', 'compute-router', 'ssh')
+ROOT = os.path.join(heavy_home(), '.local', 'share', 'compute-router', 'ssh')
 SESSIONS_PER_CONNECTION = 8
 MASTER_CHECK_TTL_S = 20
 MASTER_SLOW_CHECK_S = .5

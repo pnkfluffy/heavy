@@ -556,7 +556,7 @@ def main(argv):
     parser = argparse.ArgumentParser(prog="ciq_rules.py")
     sub = parser.add_subparsers(dest="cmd")
     one = sub.add_parser("replay", help="the cost of each rule over a CIQ log")
-    base = os.environ.get("CIQ_DIR") or os.path.join(os.path.expanduser("~"), ".local", "share", "ciq")
+    base = os.environ.get("CIQ_DIR") or os.path.join(ciq_site.REAL_HOME, ".local", "share", "ciq")
     one.add_argument("--log", action="append", help="CIQ logs (default: the active log and its archives)")
     one.add_argument("--hours", type=float, default=24.0)
     one.add_argument("--until", type=float, help="end of the window (epoch; default: now)")

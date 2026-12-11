@@ -10,7 +10,7 @@ agent_hooks.module; each function below asks it and falls back when the module o
   STATE                  -> the agent system's state folder relative to its home: its task database state.sqlite
                             and its gh wrapper bin/gh (dashboard/factory)
 
-home is the current home of the account that runs the router. The names of the agent runner's environment
+home is the Heavy home of the account that runs the router. The names of the agent runner's environment
 variables are the site setting agent_env (heavy.AGENT_ENV).
 """
 import importlib

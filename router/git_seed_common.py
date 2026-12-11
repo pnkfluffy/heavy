@@ -10,6 +10,8 @@ import socket
 import stat
 import subprocess
 
+from remote.heavy_home import heavy_home
+
 SEED_MARKER = ".heavy-seed.json"
 MARKER_VERSION = "heavy-seed-v1"
 DEFAULT_COMPARISON_REF = "refs/remotes/origin/main"
@@ -109,7 +111,7 @@ def never_sync_pattern(parts, patterns):
 
 
 def _state_dir():
-    return os.environ.get("HEAVY_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "heavy")
+    return os.environ.get("HEAVY_STATE_DIR") or os.path.join(heavy_home(), ".cache", "heavy")
 
 
 def _marker_key(create):

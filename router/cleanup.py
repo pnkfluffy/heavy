@@ -4,7 +4,9 @@
 if __name__ == '__main__' and '--disk-guard' in __import__('sys').argv and '--sysv-only' not in __import__('sys').argv:
     import os
     import sys
-    os.execv(sys.executable, [sys.executable, '-B', os.path.join(os.path.expanduser("~"), '.local', 'share', 'compute-router', 'disk_guard.py')] + [arg for arg in sys.argv[1:] if arg != '--disk-guard'])
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    from remote.heavy_home import heavy_home
+    os.execv(sys.executable, [sys.executable, '-B', os.path.join(heavy_home(), '.local', 'share', 'compute-router', 'disk_guard.py')] + [arg for arg in sys.argv[1:] if arg != '--disk-guard'])
 
 import os, sys, json, time, fcntl, subprocess, shlex, math, re, shutil, io, contextlib, stat
 sys.dont_write_bytecode = True
@@ -388,7 +390,7 @@ for wt in (glob.glob(os.path.join(B, "wt", "*")) if not REQ.get("skip_wt", False
         out["kept_busy"].append(name)
         continue
     prerequisite = (REQ.get("wt_prerequisites") or {}).get(name)
-    if prerequisite and not os.path.exists(os.path.expanduser(prerequisite)):
+    if prerequisite and not os.path.exists(c.passwd_expanduser(prerequisite)):
         out["kept_busy"].append(name)
         continue
     if os.path.islink(wt) or not os.path.isdir(wt) or name in skip:
@@ -505,9 +507,9 @@ os.environ["CR_REMOTE_BASE"] = REQ["base"]
 sys.path.insert(0, os.path.dirname(REQ["runner"]))
 import cr_remote as c
 active = c.BASE
-legacy = os.path.expanduser(REQ["legacy"])
+legacy = c.passwd_expanduser(REQ["legacy"])
 if not os.path.isabs(legacy):
-    legacy = os.path.join(os.path.expanduser("~"), legacy)
+    legacy = os.path.join(c.passwd_expanduser("~"), legacy)
 out = {"deleted": [], "kept_busy": [], "errors": []}
 if not os.path.isdir(legacy) or os.path.realpath(active) == os.path.realpath(legacy):
     print(json.dumps(out)); sys.exit(0)
@@ -542,7 +544,7 @@ for base in (active, legacy):
             out["errors"].append("copy size unavailable: %%s" %% wt)
             print(json.dumps(out)); sys.exit(0)
         prerequisite = (REQ.get("wt_prerequisites") or {}).get(name)
-        protected = bool(prerequisite and not os.path.exists(os.path.expanduser(prerequisite)))
+        protected = bool(prerequisite and not os.path.exists(c.passwd_expanduser(prerequisite)))
         rows.append((c.cleanup_last_used(wt), base, name, wt, size, protected))
 total = sum(row[4] for row in rows)
 removed = set()

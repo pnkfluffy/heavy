@@ -54,7 +54,7 @@ REPOS = site_config.gate_repos()
 DEFAULT_REPO = next(iter(REPOS), '')
 REPO_OVERRIDE = os.environ.get('PR_GATE_REPO', '').lower()
 SLUG = REPO_OVERRIDE or DEFAULT_REPO
-HOME = Path.home()
+HOME = Path(site_config.REAL_HOME)
 STATE_DIR = Path(os.environ.get('PR_GATE_STATE_DIR', HOME / '.local/share/cr-pr-gate'))
 HEAVY = os.environ.get('PR_GATE_HEAVY', str(HOME / '.local/bin/heavy'))
 GH = os.environ.get('PR_GATE_GH', 'gh')
@@ -938,7 +938,7 @@ def find(store, ref):
 
 def gate_home():
     """The HOME whose gh login and Git credentials the gate uses: the site setting paths.gate_home (router/site_config.py
-    of this tree; relative to the current home)."""
+    of this tree; relative to the Heavy home)."""
     router = str(Path(__file__).resolve().parent.parent / 'router')
     if router not in sys.path:
         sys.path.insert(0, router)

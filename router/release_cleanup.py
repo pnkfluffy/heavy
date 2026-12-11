@@ -10,6 +10,7 @@ import time
 
 import release_lease
 from remote.cr_remote import contains_mount, copy_has_process
+from remote.heavy_home import heavy_home
 
 
 def release_pointer(base, name):
@@ -144,7 +145,7 @@ def clean_releases(base, repo, rule, dry=False, now=None, verified_commits=None)
 
 
 if __name__ == '__main__':
-    home = os.path.expanduser("~")
+    home = heavy_home()
     req = json.load(sys.stdin)
     base = os.path.join(home, '.local/share/compute-router-repo')
     print(json.dumps(clean_releases(base, os.path.join(base, 'src'), req['rule'], req.get('dry', False),

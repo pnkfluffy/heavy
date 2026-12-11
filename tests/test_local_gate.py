@@ -2,7 +2,7 @@
 
 Each test runs the command in its own process, with stdout and stderr captured apart, and reads what a user sees:
 the lines, their order, the exit code and the files of the work tree. ThroughHeavy runs it through heavy's own
-entry (heavy.cli) with an empty folder as the passwd home, in each of the three account states.
+entry (heavy.cli) with an empty folder as the Heavy home, in each of the three account states.
 """
 import json
 import os
@@ -35,11 +35,10 @@ os.killpg = killpg
 """ + GATE
 HEAVY = """import os, sys
 home = sys.argv[1]
+os.environ["HEAVY_HOME"] = home
 sys.path.insert(0, sys.argv[2])
-import site_config
-site_config.REAL_HOME = home
 import heavy
-heavy.INSTALLED_CONFIG = heavy.CONFIG = os.path.join(home, ".config", "compute", "routing.json")
+heavy.CONFIG = heavy.INSTALLED_CONFIG
 heavy.CHECKOUT_CONFIG = os.path.join(home, "no-checkout", "routing.json")
 sys.argv = ["heavy", *sys.argv[3:]]
 sys.exit(heavy.cli())

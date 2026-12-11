@@ -56,7 +56,7 @@ import time
 import urllib.request
 
 REPO = Path(__file__).resolve().parent
-HOME = Path.home()
+sys.path.insert(0, str(REPO / 'router'))
 
 def load_module(name, rel):
     spec = importlib.util.spec_from_file_location(name, REPO / rel)
@@ -66,6 +66,7 @@ def load_module(name, rel):
 
 
 SITE = load_module('deploy_site_config', 'router/site_config.py')
+HOME = Path(SITE.REAL_HOME)
 SYSTEM = load_module('deploy_system_config', 'router/system_config.py')
 GATE_STATUS = load_module('deploy_gate_status', 'router/gate_status.py')
 FACTORY_PORT = load_module('deploy_factory_port', 'dashboard/factory/factory_port.py')

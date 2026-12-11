@@ -33,7 +33,9 @@ import os
 import socket
 import time
 
-BASE = os.environ.get("CIQ_DIR") or os.path.join(os.path.expanduser("~"), ".local", "share", "ciq")
+from heavy_home import heavy_home
+
+BASE = os.environ.get("CIQ_DIR") or os.path.join(heavy_home(), ".local", "share", "ciq")
 SOCK = os.environ.get("CIQ_SOCK") or os.path.join(BASE, "ciq.sock")
 OFF = os.path.join(BASE, "OFF")
 MIRROR = os.path.join(BASE, "MIRROR")

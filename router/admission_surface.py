@@ -33,7 +33,9 @@ import re
 import stat
 import sys
 
-HOME = Path.home()
+from remote.heavy_home import heavy_home
+
+HOME = Path(heavy_home())
 SEAL_FILE = HOME / '.config/compute/kit-seals.json'
 # Beside deploy.py's deploy.lock in the live deploy base (deploy.py reads BASE / PIN_FILE.name).
 PIN_FILE = HOME / '.local/share/compute-router-repo/admission-pin.json'

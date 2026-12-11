@@ -42,9 +42,10 @@ import subprocess
 import sys
 import time
 
-REAL_HOME = os.path.expanduser("~")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from heavy_home import heavy_home
 import sampler      # noqa: E402  (own_connection: the ssh options of a connection of this process's own)
+REAL_HOME = heavy_home()
 BASE = os.environ.get("CIQ_DIR") or os.path.join(REAL_HOME, ".local", "share", "ciq")
 FEEDS = os.path.join(BASE, "feeds")
 CONFIG = os.path.join(BASE, "feed.json")

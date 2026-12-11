@@ -74,7 +74,7 @@ def site():
 
 
 def settings():
-    """The site setting history_sync with its paths made absolute (relative ones are under the current home)."""
+    """The site setting history_sync with its paths made absolute (relative ones are under the Heavy home)."""
     config = site()
     cfg = config.table('history_sync')
     for key in ('work_dir', 'gate_store', 'deploy_log'):

@@ -5,7 +5,7 @@ The code keeps no private value of an installation. It reads them from one JSON 
 1. the file named by COMPUTE_SITE_CONFIG (a caller's file: not read for settings a caller must not steer, such as
    outside_runners);
 2. `config/site.json` beside this module's release or checkout (`<release>/router/..` -> `<release>/config`);
-3. `~/.config/compute/site.json` under the current home (the live config folder).
+3. `~/.config/compute/site.json` under the Heavy home (the live config folder).
 
 A site file that is absent but has a system file beside it (`~/.config/compute/system.json`, or `config/system.json`
 of a checkout) reads as the neutral site of that system file (system_config.builtin_site).
@@ -24,7 +24,17 @@ import os
 NAME = "site.json"
 EXAMPLE = "site.example.json"
 ENV = "COMPUTE_SITE_CONFIG"
-REAL_HOME = os.path.expanduser("~")
+
+
+def resolve_home():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "remote", "heavy_home.py")
+    spec = importlib.util.spec_from_file_location("site_heavy_home", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.heavy_home()
+
+
+REAL_HOME = resolve_home()
 # Sections whose entries are site data, not settings: the template has the section, not its entries.
 TABLES = frozenset({"kit_seals", "dashboard.hosts"})
 
@@ -127,7 +137,7 @@ def get(key, default=_MISSING, data=None):
 
 
 def home_path(key, data=None):
-    """A path setting: absolute as written, else relative to the current home."""
+    """A path setting: absolute as written, else relative to the Heavy home."""
     value = get(key, data=data)
     return value if os.path.isabs(value) else os.path.join(REAL_HOME, value)
 

@@ -18,6 +18,12 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from typing import Optional
 
+if "heavy_home" not in globals():
+    if __package__:
+        from .heavy_home import heavy_home
+    else:
+        from heavy_home import heavy_home
+
 # Node heap helper embedded by Heavy.
 if "default_node_heap" not in globals():
     if __package__:
@@ -957,6 +963,14 @@ def storage_path(job):
     if os.path.commonpath((base_real, os.path.realpath(os.path.join(BASE, "owners")))) != base_real:
         raise ValueError("owner storage parent escapes router")
     return os.path.join(BASE, "owners", job + ".json")
+
+
+def passwd_expanduser(path):
+    if path == "~":
+        return heavy_home()
+    if path.startswith("~/"):
+        return os.path.join(heavy_home(), path[2:])
+    return path
 
 
 def save_storage(record):
@@ -7175,7 +7189,7 @@ def _rm_tree_locked(p, min_idle_s=0, claims_snapshot=None, prerequisite=None, pu
                 raise RuntimeError("copy %s claimed by a job at delete time; kept" % os.path.basename(p))
             if min_idle_s and time.time() - cleanup_last_used(p) < min_idle_s:
                 raise RuntimeError("copy %s recently used at delete time; kept" % os.path.basename(p))
-        if prerequisite and not os.path.exists(os.path.expanduser(prerequisite)):
+        if prerequisite and not os.path.exists(passwd_expanduser(prerequisite)):
             raise RuntimeError("required snapshot is absent")
         if contains_mount(p):
             raise RuntimeError("refusing to remove a tree containing a mount")
@@ -8286,7 +8300,7 @@ def cmd_cleanup(req=None):
                     out.setdefault("ended_copy_holders", []).append({"copy": name, "ended": ended})
             continue
         prerequisite = (req.get("wt_prerequisites") or {}).get(name)
-        if prerequisite and not os.path.exists(os.path.expanduser(prerequisite)):
+        if prerequisite and not os.path.exists(passwd_expanduser(prerequisite)):
             out["kept_busy"].append(name)
             continue
         try:

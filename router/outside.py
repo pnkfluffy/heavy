@@ -18,6 +18,8 @@ import sys
 import time
 from typing import Callable, List, NamedTuple, Optional
 
+from remote.heavy_home import heavy_home
+
 V = 1
 INFRA_EXIT = 98                  # heavy's exit code for an infrastructure failure
 TIMEOUT_EXIT = 124               # heavy's exit code of a command stopped at its deadline (reason queue_deadline)
@@ -32,7 +34,7 @@ DEADLINE_GRACE_S = 60.0          # after `accepted`, a run gets deadline_s plus 
 REST_S = 300.0
 STRIKES = 3                      # slow or invalid replies within STRIKE_WINDOW_S put a plug to rest
 STRIKE_WINDOW_S = 300.0
-HOME = os.path.expanduser("~")
+HOME = heavy_home()
 REST_FILE = os.path.join(HOME, ".local", "share", "compute-router", "outside-rest.json")
 NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
 MODULES = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "plugs")

@@ -370,7 +370,7 @@ def first(paths):
 
 
 def installed_first(installed, *others):
-    """The routing.json path to read: installed (the current home's file) when it or a system file beside it exists,
+    """The routing.json path to read: installed (the Heavy home's file) when it or a system file beside it exists,
     so no caller's file and no checkout's file replaces an installed fleet; else first(others)."""
     return installed if os.path.isfile(installed) or sibling(installed) else first(others)
 

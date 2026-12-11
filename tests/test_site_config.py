@@ -159,11 +159,13 @@ class Loader(unittest.TestCase):
     def test_template_fallback(self):
         """A tree with no site.json reads the template."""
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / 'router').mkdir()
+            (Path(tmp) / 'router' / 'remote').mkdir(parents=True)
             (Path(tmp) / 'config').mkdir()
             module = Path(tmp) / 'router' / 'site_config.py'
             module.write_text((ROOT / 'router' / 'site_config.py').read_text())
             (Path(tmp) / 'router' / 'system_config.py').write_text((ROOT / 'router' / 'system_config.py').read_text())
+            helper = 'router/remote/heavy_home.py'
+            (Path(tmp) / helper).write_text((ROOT / helper).read_text())
             (Path(tmp) / 'config' / 'site.example.json').write_text(json.dumps(EXAMPLE))
             import importlib.util
             spec = importlib.util.spec_from_file_location('site_config_copy', module)

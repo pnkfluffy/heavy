@@ -179,7 +179,7 @@ import home_work
 from placement import Cost, History, capability_command, command_family, identity, infer_kind, percentile, positive, read_history, stale_capability_notes, down_hosts, excluded_message, DOWN_GIVE_UP_S, PREFER_NOT_REASON, prefer_other_hosts, rerun_preference
 from placement import capability_block as placement_capability_block, host_node_version, job_capabilities, local_placement_block, merge_gate_verdicts, node_nowhere, node_requirement_block
 import long_job
-from remote import command_timing, copy_stage, gate_admission, job_scope, mirror_cache, node_heap, nested_heavy
+from remote import command_timing, copy_stage, gate_admission, heavy_home, job_scope, mirror_cache, node_heap, nested_heavy
 import headroom_runtime
 import project_git
 import gate_paths
@@ -684,7 +684,7 @@ CODE_FILES = [os.path.join(CODE_DIR, n) for n in
                "infra_policy.py", "copy_back.py", "output_stage.py", "proof_stream.py",
                "staging_budget.py", "peak_admission.py", "home_work.py", "land_dry_policy.py", "outside.py", "outside_job.py", "long_job.py", "git_seed_common.py", "project_git.py", "gate_paths.py")]
 CODE_FILES.extend([REMOTE_SCRIPT, *(os.path.join(CODE_DIR, "remote", name)
-                                    for name in ("node_heap.py", "nested_heavy.py", "gate_admission.py", "command_timing.py", "mirror_cache.py", "copy_stage.py", "job_scope.py"))])
+                                    for name in ("node_heap.py", "nested_heavy.py", "gate_admission.py", "command_timing.py", "mirror_cache.py", "copy_stage.py", "job_scope.py", "heavy_home.py"))])
 
 
 REEXEC_MAX = 20
@@ -1439,6 +1439,9 @@ def runner_site():
 def runner_source(path=None):
     with open(path or REMOTE_SCRIPT) as source:
         body = node_heap.embed_node_heap(source.read())
+    with open(heavy_home.__file__) as source:
+        marker = 'if "heavy_home" not in globals():'
+        body = body.replace(marker, source.read() + "\n" + marker, 1)
     body = gate_admission.embed_gate_admission(copy_stage.embed_copy_stage(nested_heavy.embed_nested_heavy(body)))
     return job_scope.embed_job_scope(mirror_cache.embed_mirror_cache(command_timing.embed_command_timing(body)))
 

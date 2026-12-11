@@ -18,7 +18,9 @@ import shutil
 import time
 from operator import itemgetter
 
-REAL_HOME = os.path.expanduser("~")
+from heavy_home import heavy_home
+
+REAL_HOME = heavy_home()
 HERE = os.path.dirname(os.path.realpath(__file__))
 _CACHE = {}
 

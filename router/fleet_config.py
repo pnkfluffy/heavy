@@ -28,7 +28,7 @@ import site_config
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONFIG_DIR = os.path.join(os.path.dirname(HERE), "config")
-REAL_HOME = os.path.expanduser("~")
+REAL_HOME = site_config.REAL_HOME
 LIVE_DIR = os.path.join(REAL_HOME, ".config", "compute")
 DEFAULTS_ENV = "COMPUTE_CONFIG_DEFAULTS"
 ROUTING_ENV = "COMPUTE_ROUTING_CONFIG"

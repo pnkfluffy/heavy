@@ -1,4 +1,4 @@
-"""The Factory dashboard as a stranger's browser sees it: server.py runs in a child process whose passwd home is a
+"""The Factory dashboard as a stranger's browser sees it: server.py runs in a child process whose Heavy home is a
 temporary folder, and the tests read only what it serves and prints."""
 import json
 import os
@@ -21,7 +21,7 @@ SERVER = ROOT / "dashboard" / "factory" / "server.py"
 LAUNCH = """
 import os, runpy, sys
 home, trail = sys.argv[1], os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-os.environ["HOME"] = home
+os.environ["HEAVY_HOME"] = home
 def note(event, args):
     if event == "open" and isinstance(args[0], (str, bytes)):
         os.write(trail, b"open " + os.fsencode(args[0]) + b"\\n")
@@ -47,7 +47,7 @@ def job_row(job, finished_at, **more):
 
 
 class Dashboard:
-    """server.py with the given arguments, on a free port, with HOME set to the test folder."""
+    """server.py with the given arguments, on a free port, with HEAVY_HOME set to the test folder."""
 
     def __init__(self, test, home, *args):
         self.port, self.trail = free_port(), home.parent / "trail.txt"

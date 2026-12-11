@@ -16,8 +16,10 @@ import sys
 import uuid
 from pathlib import Path
 
+from remote.heavy_home import heavy_home
+
 REPO = Path(__file__).resolve().parent
-HOME = Path.home()
+HOME = Path(heavy_home())
 BASE_REL = '.local/share/compute-router-repo'
 TRASH_REL = '.local/share/Trash/files'
 SSH_DESTINATION = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]*')

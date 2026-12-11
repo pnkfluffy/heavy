@@ -4,7 +4,7 @@
   heavy project add [OWNER/REPO] [--replace] [-- CMD...]
 
 Both run without a routing file. Both edit
-~/.config/compute/system.json under the current home with system_config.write: one atomic edit that keeps every
+~/.config/compute/system.json under the Heavy home with system_config.write: one atomic edit that keeps every
 other byte and refuses a file inside a deployed release.
 
 host add checks the host with one `ssh -o BatchMode=yes` call, the way heavy reaches every host (localhost too). It
