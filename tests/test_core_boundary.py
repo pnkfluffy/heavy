@@ -62,8 +62,17 @@ def tracked_files():
         return sorted(out)
 
 
+def links_to_checked(rel, checked):
+    """A link whose target is a file that this test checks, so the target's own entry checks its text."""
+    path = os.path.join(ROOT, rel)
+    target = os.path.relpath(os.path.realpath(path), os.path.realpath(ROOT)).replace(os.sep, "/")
+    return os.path.islink(path) and target in checked
+
+
 def published_files():
-    return [rel for rel in tracked_files() if not NOT_CORE.search(rel)]
+    core = [rel for rel in tracked_files() if not NOT_CORE.search(rel)]
+    checked = {rel for rel in core if not os.path.islink(os.path.join(ROOT, rel))}
+    return [rel for rel in core if not links_to_checked(rel, checked)]
 
 
 def text_of(rel):
