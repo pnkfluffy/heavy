@@ -18,6 +18,12 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from typing import Optional
 
+if "heavy_home" not in globals():
+    if __package__:
+        from .heavy_home import heavy_home
+    else:
+        from heavy_home import heavy_home
+
 # Node heap helper embedded by Heavy.
 if "default_node_heap" not in globals():
     if __package__:
@@ -961,9 +967,9 @@ def storage_path(job):
 
 def passwd_expanduser(path):
     if path == "~":
-        return pwd.getpwuid(os.getuid()).pw_dir
+        return heavy_home()
     if path.startswith("~/"):
-        return os.path.join(pwd.getpwuid(os.getuid()).pw_dir, path[2:])
+        return os.path.join(heavy_home(), path[2:])
     return path
 
 

@@ -38,7 +38,7 @@ cd ~/code/myapp && heavy project add -- make test && heavy gate   # writes .ci/f
 
 With no host added, `heavy <cmd>` runs here directly as your user, the same as typing the command yourself ([details](#before-you-add-a-machine)).
 
-**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,115 Python tests on x86_64 Ubuntu and on arm64 macOS. The suite also passes on ARM64 Linux (aarch64, as on a Raspberry Pi 5): Heavy is Python standard library and POSIX `sh`, with nothing to compile. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
+**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,126 Python tests on x86_64 Ubuntu and on arm64 macOS. The suite also passes on ARM64 Linux (aarch64, as on a Raspberry Pi 5): Heavy is Python standard library and POSIX `sh`, with nothing to compile. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
 
 ## What Heavy does
 
@@ -242,7 +242,8 @@ flowchart LR
 
 ## Configuration
 
-Fleet configuration lives in `~/.config/compute/` under the passwd home:
+Fleet configuration lives in `~/.config/compute/` under the passwd home. Set `HEAVY_HOME` to an absolute
+directory to use a separate home for Heavy and CIQ configuration and state.
 
 - `system.json`: the fleet settings. `heavy host add` and `heavy project add` fill `hosts`, `projects`, `pushers` and `gate_publisher`. Larger fleets also set the primary host, plugs, and release hosts (`deploy: true`). Schema: `config/system.schema.json`. Four-host template: `config/system.example.json`.
 - `routing.json` (optional): lanes, admission thresholds, cleanup caps, and provider settings. An omitted key uses its default (`config/defaults.json`, else the code default). Template: `config/routing.example.json`.
@@ -284,7 +285,7 @@ A routing or site file reads the `system.json` in its own directory.
 - **No sandbox.** Heavy does not isolate a job in a container or a namespace. On Linux it puts the job in a systemd user scope, only to stop it cleanly.
 - **No host, or a local-only host.** `heavy <cmd>` runs here directly as your user, with no SSH, the same as `heavy --local <cmd>`. It opens no port and writes nothing under `~/.ssh`.
 - **PR gate.** The gate runs a PR head only when the repository's GitHub ID equals the pinned `repo_id`, the base and head are in that repository (no forks), the author is in `pushers`, and a `pushers` account pushed the head.
-- **Secrets.** Proof records keep the names of `-e` variables and a digest, never the values. Heavy never syncs an untracked `.env`, `.npmrc`, `.netrc`, cloud or cluster credential file, or private key ([list](SECURITY.md#files-that-never-sync)).
+- **Secrets.** Proof records keep the names of `-e` variables and a digest, never the values. Heavy excludes untracked files that match the [built-in credential list](SECURITY.md#files-that-never-sync).
 - **Listeners.** The queue listens only on a Unix socket. The dashboard binds to `127.0.0.1` by default and has no authentication.
 
 ## Terms

@@ -20,11 +20,8 @@ import sys as _s, pathlib as _p; _s.path.append(str(next(d / "router" for d in _
 
 DEMO_SYSTEM = os.path.join(ROOT, "examples", "demo", "system.json")
 WHERE = """
-import pwd, subprocess, sys
-class P(object):
-    pw_dir = %r
-    pw_name = "demo"
-pwd.getpwuid = lambda uid: P
+import os, subprocess, sys
+os.environ["HEAVY_HOME"] = %r
 sys.platform = "linux"
 sys.path.insert(0, %r)
 sys.argv = ["heavy", "where", "--", "true"]

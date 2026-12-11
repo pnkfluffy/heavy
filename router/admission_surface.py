@@ -12,7 +12,7 @@ A kit pins the digest of this surface (PIN_FILE) instead of the whole router com
 release or rollback that changes a pinned surface, and release_generic.py refuses a seal change while a pin
 holds. A router commit that leaves the surface alone ships under a pin.
 
-SEAL_FILE is a fixed path under the passwd home; no env names another file. It must be a regular file of
+SEAL_FILE is a fixed path under the current home. It must be a regular file of
 this user that no other user can write. Once it exists it is the whole seal list: the system.json entry is
 not read.
 
@@ -29,12 +29,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import pwd
 import re
 import stat
 import sys
 
-HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+from remote.heavy_home import heavy_home
+
+HOME = Path(heavy_home())
 SEAL_FILE = HOME / '.config/compute/kit-seals.json'
 # Beside deploy.py's deploy.lock in the live deploy base (deploy.py reads BASE / PIN_FILE.name).
 PIN_FILE = HOME / '.local/share/compute-router-repo/admission-pin.json'

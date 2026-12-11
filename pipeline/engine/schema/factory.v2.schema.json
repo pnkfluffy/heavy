@@ -27,7 +27,7 @@
       "properties": {
         "branch": {"type": "string", "minLength": 1, "description": "The landing branch, the enrolled branch when absent; the PR gate refuses a file whose branch differs from the branch it serves."},
         "intake": {"enum": ["pull-request", "branch"], "description": "How agents hand in work: pull-request or branch."},
-        "merge": {"enum": ["merge-commit", "rebase", "squash"], "description": "How a landing joins the branch, merge-commit when absent; the revert planner accepts a one-parent culprit only with squash."},
+        "merge": {"enum": ["merge-commit", "rebase", "squash"], "description": "How a landing joins the branch. When absent, the revert planner uses the culprit's parent count and Heavy merges revert pull requests with a merge commit. Rebase landings require a manual revert."},
         "docsOnly": {"$ref": "#/$defs/globs", "description": "Globs; a change whose every file matches one skips the gate tests step, but not the gate checks."}
       }
     },

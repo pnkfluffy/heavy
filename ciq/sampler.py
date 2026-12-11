@@ -49,7 +49,6 @@ import collections
 import json
 import math
 import os
-import pwd
 import re
 import runpy
 import shlex
@@ -61,7 +60,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
+from heavy_home import heavy_home
+
+REAL_HOME = heavy_home()
 ROUTING = os.environ.get("CIQ_ROUTING") or os.path.join(REAL_HOME, ".config", "compute", "routing.json")
 SSH = os.environ.get("CIQ_SAMPLER_SSH") or "/usr/bin/ssh"
 SSH_CONFIG = os.path.join(REAL_HOME, ".ssh", "config")

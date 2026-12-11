@@ -51,12 +51,11 @@ opts:  --probe-run     run a diagnostic without cached capability exclusions or 
 """
 import base64
 from collections import Counter
-import home_work
 import zlib
 import select
 import threading
 import functools
-import re, os, sys, json, time, subprocess, hashlib, shlex, fcntl, signal, pwd, fnmatch, socket, tempfile, datetime, random, shutil, math, glob, stat
+import re, os, sys, json, time, subprocess, hashlib, shlex, fcntl, signal, fnmatch, socket, tempfile, datetime, random, shutil, math, glob, stat
 
 sys.dont_write_bytecode = True
 
@@ -73,14 +72,114 @@ def version_line():
     return " ".join(["heavy"] + [word[:12] for word in words])
 
 
-if __name__ == "__main__" and sys.argv[1:] == ["--version"]:
-    print(version_line())
-    sys.exit(0)
+import site_config
 
+REAL_HOME = site_config.REAL_HOME
+INSTALLED_CONFIG = os.path.join(REAL_HOME, ".config", "compute", "routing.json")
+CONFIG = os.environ.get("COMPUTE_ROUTING_CONFIG") or INSTALLED_CONFIG
+CHECKOUT_CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "config", "routing.json")
+
+
+def site_routing_path():
+    """The site's routing.json: the installed file (or the installed system.json beside it). COMPUTE_ROUTING_CONFIG
+    names it only where none is installed (a checkout, the published snapshot, a test). On a host with an installed
+    file no caller and no checkout replaces it. Without either, config/routing.json of this checkout when it or a
+    system.json beside it exists (system_config.installed_first, the order of fleet_config.routing_path)."""
+    return site_config.system().installed_first(INSTALLED_CONFIG, CONFIG, CHECKOUT_CONFIG) or CONFIG
+
+
+QUICK_HELP = """heavy - run builds and tests on the least busy machine you own, over SSH.
+
+usage: heavy <command...>
+
+Start here:
+  heavy demo                      try Heavy offline in 1 minute: no SSH, no config, no account
+  heavy host add                  add this machine (needs an SSH server here, Git and rsync)
+  heavy host add NAME USER@ADDR   add another machine you reach over SSH
+  heavy npm test                  run any command on the best host: heavy <cmd...>
+  heavy where npm test            show which host would run it, and run nothing
+  heavy status                    load, memory and running jobs on every host
+  heavy log 20                    the last 20 jobs
+  heavy project add -- npm test   gate the GitHub repository of this checkout with that command
+  heavy gate                      run the gate checks of this checkout here, now: no SSH, no GitHub
+
+More: heavy help all (every command and option), heavy --version
+Dashboard: python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)"""
+HOST_ADD_HELP = ("add this machine (needs an SSH server here, Git and rsync)",
+                 "add this machine (local-only when no SSH server answers here)")
+DASHBOARD_HELP = ("python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)",
+                  "python3 dashboard/factory/server.py --sample in the Heavy checkout (a recorded sample fleet on "
+                  "http://127.0.0.1:43002/)")
+RUN_HELP = ("run any command on the best host: heavy <cmd...>",
+            "run any command, on this machine until you add an SSH host: heavy <cmd...>")
+
+
+def configured():
+    path = site_routing_path()
+    return os.path.isfile(path) or site_config.system().sibling(path) is not None
+
+
+def quick_help():
+    if configured():
+        return QUICK_HELP
+    return QUICK_HELP.replace(*HOST_ADD_HELP).replace(*RUN_HELP).replace(*DASHBOARD_HELP)
+
+
+def standalone(args):
+    if args == ["--version"]:
+        print(version_line())
+        return 0
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__ if args[1:2] == ["all"] else quick_help())
+        return 0
+    if args[:2] == ["host", "add"]:
+        import no_hosts
+        import onboard
+        return onboard.main(args, no_hosts.state(os.path.dirname(INSTALLED_CONFIG), configured()))
+    if args[:1] == ["gate"]:
+        import local_gate
+        return local_gate.main(args[1:])
+    return None
+
+
+if __name__ == "__main__":
+    code = standalone(sys.argv[1:])
+    if code is not None:
+        sys.exit(code)
+
+site_path = None
+try:
+    site_path = site_config.source()
+    site = site_config.load(site_path)
+    AGENT_HOME_HOST = site_config.get("hosts.agent_home", data=site)
+    LOCAL_HOST = site_config.get("hosts.local_alias", data=site)
+    DEFER_RELEASE_HOSTS = tuple(site_config.get("hosts.defer_release", data=site))
+    MINI_HOSTS = tuple(site_config.get("hosts.minis", data=site))
+    AGENT_PROJECTS_DIR = site_config.get("paths.agent_projects_dir", data=site)
+    AGENT_SCRATCH = site_config.home_path("paths.agent_scratch", data=site)
+    GATE_REPO_KEYS = tuple(site_config.get("projects.gate_repo_keys", data=site))
+    LOCAL_JOB_PROJECTS = tuple(site_config.get("projects.local_job_projects", data=site))
+    THIN_TASK_PREFIX = site_config.get("projects.thin_task_prefix", data=site)
+    SITE_REQUIREMENTS = tuple(site_config.get("projects.requirements", data=site))
+    REVERT_GATE_ENV = site_config.get("projects.revert_gate_env", data=site)
+    CALLER_LABELS = site_config.table("projects.caller_labels", data=site)
+    E2E_DB = site_config.get("projects.e2e_db", data=site)
+    BROWSER_WORDS = list(site_config.get("projects.browser_words", data=site))
+    AGENT_ENV = site_config.table("agent_env", data=site)
+    LEGACY_OWNER = site_config.get("hosts.legacy_caller", data=site)
+except (site_config.system().Invalid, KeyError, TypeError, AttributeError, OSError) as error:
+    if __name__ != "__main__":
+        raise
+    if site_path and not isinstance(error, site_config.system().Invalid):
+        error = "%s: %s" % (site_path, error)
+    sys.exit(site_config.system().cli_error(error))
+
+
+import home_work
 from placement import Cost, History, capability_command, command_family, identity, infer_kind, percentile, positive, read_history, stale_capability_notes, down_hosts, excluded_message, DOWN_GIVE_UP_S, PREFER_NOT_REASON, prefer_other_hosts, rerun_preference
 from placement import capability_block as placement_capability_block, host_node_version, job_capabilities, local_placement_block, merge_gate_verdicts, node_nowhere, node_requirement_block
 import long_job
-from remote import command_timing, copy_stage, gate_admission, job_scope, mirror_cache, node_heap, nested_heavy
+from remote import command_timing, copy_stage, gate_admission, heavy_home, job_scope, mirror_cache, node_heap, nested_heavy
 import headroom_runtime
 import project_git
 import gate_paths
@@ -99,7 +198,7 @@ import rerun, test_results
 import release_lease
 CIQ_PROTO = (2, 3)      # queue protocols heavy works with (ciq PROTO); deploy.py and CIQ deploy.sh check the pair
 try:                                   # the one queue (ciq); every call fails open
-    sys.path.insert(1, os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local", "share", "ciq", "current"))
+    sys.path.insert(1, os.path.join(REAL_HOME, ".local", "share", "ciq", "current"))
     import ciq_client
 except Exception:
     ciq_client = None
@@ -112,27 +211,8 @@ from proof_stream import ProofReceiver, _atomic_json as write_durable_proof_mani
 from staging_budget import Budget, DEFAULT_CAP, DEFAULT_RESERVATION, prune_proof_manifests
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 
-REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir          # agents may run with another HOME; ignore it
-import site_config
 import fleet_config
-AGENT_HOME_HOST = site_config.get("hosts.agent_home")     # the Linux caller and job host of agent work (work lane)
-LOCAL_HOST = site_config.get("hosts.local_alias")         # the pseudo host of a job copy on the caller itself (not a machine)
-DEFER_RELEASE_HOSTS = tuple(site_config.get("hosts.defer_release"))
-MINI_HOSTS = tuple(site_config.get("hosts.minis"))             # the Mac job hosts (not callers)
-AGENT_PROJECTS_DIR = site_config.get("paths.agent_projects_dir")
-AGENT_SCRATCH = site_config.home_path("paths.agent_scratch")
-GATE_REPO_KEYS = tuple(site_config.get("projects.gate_repo_keys"))
-LOCAL_JOB_PROJECTS = tuple(site_config.get("projects.local_job_projects"))
-THIN_TASK_PREFIX = site_config.get("projects.thin_task_prefix")
-SITE_REQUIREMENTS = tuple(site_config.get("projects.requirements"))
-REVERT_GATE_ENV = site_config.get("projects.revert_gate_env")
-CALLER_LABELS = site_config.table("projects.caller_labels")
-E2E_DB = site_config.get("projects.e2e_db")
-BROWSER_WORDS = list(site_config.get("projects.browser_words"))
-AGENT_ENV = site_config.table("agent_env")
-INSTALLED_CONFIG = os.path.join(REAL_HOME, ".config", "compute", "routing.json")
-CONFIG = os.environ.get("COMPUTE_ROUTING_CONFIG") or INSTALLED_CONFIG
-CHECKOUT_CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "config", "routing.json")
+
 DATA = os.path.join(REAL_HOME, ".local", "share", "compute-router")
 LOG = os.path.join(DATA, "jobs.log")
 # Measured Node heap budgets per command family ({"families_gib": {family: GiB}}), state of this host, not config.
@@ -176,7 +256,6 @@ RELEASE_LEASE = release_lease.hold(release_lease.__file__, HEAVY_SOURCE)
 REMOTE_SCRIPT = os.path.join(os.path.dirname(HEAVY_SOURCE), "remote", "cr_remote.py")
 LOCAL_RUN = os.path.join(DATA, "running")
 REGISTRATION_TRASH = os.path.join(REAL_HOME, ".Trash")
-# Share state by passwd home. HEAVY_STATE_DIR overrides it.
 CACHE = os.environ.get("HEAVY_STATE_DIR") or os.path.join(REAL_HOME, ".cache", "heavy")
 SSH_CONFIG = os.path.join(REAL_HOME, ".ssh", "config")
 
@@ -605,7 +684,7 @@ CODE_FILES = [os.path.join(CODE_DIR, n) for n in
                "infra_policy.py", "copy_back.py", "output_stage.py", "proof_stream.py",
                "staging_budget.py", "peak_admission.py", "home_work.py", "land_dry_policy.py", "outside.py", "outside_job.py", "long_job.py", "git_seed_common.py", "project_git.py", "gate_paths.py")]
 CODE_FILES.extend([REMOTE_SCRIPT, *(os.path.join(CODE_DIR, "remote", name)
-                                    for name in ("node_heap.py", "nested_heavy.py", "gate_admission.py", "command_timing.py", "mirror_cache.py", "copy_stage.py", "job_scope.py"))])
+                                    for name in ("node_heap.py", "nested_heavy.py", "gate_admission.py", "command_timing.py", "mirror_cache.py", "copy_stage.py", "job_scope.py", "heavy_home.py"))])
 
 
 REEXEC_MAX = 20
@@ -650,7 +729,7 @@ def retire_hold(directory, trash=None):
     if not directory:
         return None
     import pwd, uuid
-    trash = trash or os.path.join(pwd.getpwuid(os.getuid()).pw_dir, '.local', 'share', 'Trash', 'files')
+    trash = trash or os.path.join(REAL_HOME, '.local', 'share', 'Trash', 'files')
     try:
         os.makedirs(trash, mode=0o700, exist_ok=True)
         target = os.path.join(trash, outside_plug() + '-held-output-' + uuid.uuid4().hex)
@@ -1067,14 +1146,6 @@ def routing_env_ignored():
     return bool(installed) and os.path.realpath(CONFIG) != os.path.realpath(INSTALLED_CONFIG)
 
 
-def site_routing_path():
-    """The site's routing.json: the installed file (or the installed system.json beside it). COMPUTE_ROUTING_CONFIG
-    names it only where none is installed (a checkout, the published snapshot, a test). On a host with an installed
-    file no caller and no checkout replaces it. Without either, config/routing.json of this checkout when it or a
-    system.json beside it exists (system_config.installed_first, the order of fleet_config.routing_path)."""
-    return site_config.system().installed_first(INSTALLED_CONFIG, CONFIG, CHECKOUT_CONFIG) or CONFIG
-
-
 _ROUTING_ENV_WARNED = False
 
 
@@ -1273,7 +1344,6 @@ def log_job(rec):
 
 # Caller hosts. Each copy on a mini records the caller host that owns it (.heavy/owner_host); cleanup.py
 # judges "source worktree gone" only for copies of its own host. A copy with no tag was made by the legacy caller.
-LEGACY_OWNER = site_config.get("hosts.legacy_caller")
 
 
 def is_mac():
@@ -1369,6 +1439,9 @@ def runner_site():
 def runner_source(path=None):
     with open(path or REMOTE_SCRIPT) as source:
         body = node_heap.embed_node_heap(source.read())
+    with open(heavy_home.__file__) as source:
+        marker = 'if "heavy_home" not in globals():'
+        body = body.replace(marker, source.read() + "\n" + marker, 1)
     body = gate_admission.embed_gate_admission(copy_stage.embed_copy_stage(nested_heavy.embed_nested_heavy(body)))
     return job_scope.embed_job_scope(mirror_cache.embed_mirror_cache(command_timing.embed_command_timing(body)))
 
@@ -10965,7 +11038,7 @@ def finish_failed_placement(rec, why, registration):
 def _main():
     global QUIET
     gate = gate_admission.GateOptions(time.time())
-    prog = os.path.basename(sys.argv[0])
+    prog = globals().get("_CLI_ALIAS") or os.path.basename(sys.argv[0])
     args, removed_env, removed = outside_job.removed_options(sys.argv[1:], os.environ, agent_inplace.VALUED)
     if removed:
         sys.argv[1:] = args                              # a re-exec and the in-place path read sys.argv
@@ -12441,15 +12514,16 @@ def cmd_config_check(args):
         out("usage: heavy config-check FILE")
         return 2
     path = args[0]
+    config = site_config.system()
     try:
-        with open(path) as stream:
-            data = json.load(stream)
-    except (OSError, ValueError) as error:
-        out("%s: unreadable (%s)" % (path, error))
-        return 2
+        data = config.read_json(path)
+    except config.Invalid as error:
+        return config.cli_error("config-check: %s" % error)
+    except OSError as error:
+        return config.cli_error("config-check: %s: %s" % (path, error.strerror),
+                                "pass the path to a readable routing.json file.")
     if not isinstance(data, dict) or "machines" not in data:
-        out("%s: PROBLEM: not a routing.json (no machines)" % path)
-        return 1
+        return config.cli_error("config-check: %s: PROBLEM: not a routing.json (no machines)" % path, code=1)
     problems = []
     for cname in [None] + sorted(((data.get("callers") or {}).get("hosts") or {}) if isinstance(data.get("callers"), dict) else []):
         import copy
@@ -12459,11 +12533,10 @@ def cmd_config_check(args):
                 trial = apply_caller_overlay(trial)
         problems += ["%s%s" % ("caller %s: " % cname if cname else "", p) for p in config_problems(trial)
                      if "%s%s" % ("caller %s: " % cname if cname else "", p) not in problems]
-    for p in problems:
-        out("%s: PROBLEM: %s" % (path, p))
-    if not problems:
-        out("%s: ok (routing.json, %d machines)" % (path, len(data.get("machines") or {})))
-    return 1 if problems else 0
+    if problems:
+        return config.cli_error("config-check: %s: PROBLEM: %s" % (path, "; ".join(problems)), code=1)
+    out("%s: ok (routing.json, %d machines)" % (path, len(data.get("machines") or {})))
+    return 0
 
 
 @contextmanager
@@ -12752,54 +12825,24 @@ def where_watchdog():
     return write_fd
 
 
-QUICK_HELP = """heavy - run builds and tests on the least busy machine you own, over SSH.
-
-usage: heavy <command...>
-
-Start here:
-  heavy demo                      try Heavy offline in 1 minute: no SSH, no config, no account
-  heavy host add                  add this machine (needs an SSH server here, Git and rsync)
-  heavy host add NAME USER@ADDR   add another machine you reach over SSH
-  heavy npm test                  run any command on the best host: heavy <cmd...>
-  heavy where npm test            show which host would run it, and run nothing
-  heavy status                    load, memory and running jobs on every host
-  heavy log 20                    the last 20 jobs
-  heavy project add -- npm test   gate the GitHub repository of this checkout with that command
-  heavy gate                      run the gate checks of this checkout here, now: no SSH, no GitHub
-
-More: heavy help all (every command and option), heavy --version
-Dashboard: python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)"""
-HOST_ADD_HELP = ("add this machine (needs an SSH server here, Git and rsync)",
-                 "add this machine (local-only when no SSH server answers here)")
-DASHBOARD_HELP = ("python3 dashboard/factory/server.py in the Heavy checkout (--port, default 43002)",
-                  "python3 dashboard/factory/server.py --sample in the Heavy checkout (a recorded sample fleet on "
-                  "http://127.0.0.1:43002/)")
-RUN_HELP = ("run any command on the best host: heavy <cmd...>",
-            "run any command, on this machine until you add an SSH host: heavy <cmd...>")
-
-
-def configured():
-    path = site_routing_path()
-    return os.path.isfile(path) or site_config.system().sibling(path) is not None
-
-
-def quick_help():
-    if configured():
-        return QUICK_HELP
-    return QUICK_HELP.replace(*HOST_ADD_HELP).replace(*RUN_HELP).replace(*DASHBOARD_HELP)
-
-
 def cli():
-    if sys.argv[1:] == ["--version"]:
-        print(version_line())
-        return 0
+    code = standalone(sys.argv[1:])
+    if code is not None:
+        return code
+    try:
+        return dispatch()
+    except (site_config.system().Invalid, fleet_config.ConfigError) as error:
+        return site_config.system().cli_error(error)
+
+
+def dispatch():
     import no_hosts
     state = no_hosts.state(os.path.dirname(INSTALLED_CONFIG), configured())
     args, own = sys.argv[1:], state != no_hosts.FLEET and no_hosts.own_command(sys.argv[1:])
     if own:
         args = own[0]
         os.environ.update(own[1])
-    if args[:2] in (["host", "add"], ["project", "add"]) or own and args[0] in ("host", "project"):
+    if args[:2] == ["project", "add"] or own and args[0] in ("host", "project"):
         import onboard
         return onboard.main(args, state)
     if args[:1] == ["demo"]:

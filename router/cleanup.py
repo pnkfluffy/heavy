@@ -4,8 +4,9 @@
 if __name__ == '__main__' and '--disk-guard' in __import__('sys').argv and '--sysv-only' not in __import__('sys').argv:
     import os
     import sys
-    import pwd   # the passwd home, not a fixed path
-    os.execv(sys.executable, [sys.executable, '-B', os.path.join(pwd.getpwuid(os.getuid()).pw_dir, '.local', 'share', 'compute-router', 'disk_guard.py')] + [arg for arg in sys.argv[1:] if arg != '--disk-guard'])
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    from remote.heavy_home import heavy_home
+    os.execv(sys.executable, [sys.executable, '-B', os.path.join(heavy_home(), '.local', 'share', 'compute-router', 'disk_guard.py')] + [arg for arg in sys.argv[1:] if arg != '--disk-guard'])
 
 import os, sys, json, time, fcntl, subprocess, shlex, math, re, shutil, io, contextlib, stat
 sys.dont_write_bytecode = True

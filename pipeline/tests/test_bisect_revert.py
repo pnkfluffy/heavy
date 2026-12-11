@@ -123,7 +123,8 @@ class Revert(unittest.TestCase):
         self.assertTrue(plan['confirm'])
         self.write('src/c.ts', 'c\n')
         single = self.commit('direct push')
-        self.assertEqual(revert.plan(self.CFG, self.repo, single, single)['code'], 'not-a-merge')
+        merges = dict(self.CFG, repo={'merge': 'merge-commit'})
+        self.assertEqual(revert.plan(merges, self.repo, single, single)['code'], 'not-a-merge')
         undo = self.merge('ci-kit/revert-abcdef12', {'src/c.ts': 'c2\n'}, 'Revert x')
         self.assertEqual(revert.plan(self.CFG, self.repo, undo, undo)['code'], 'revert-of-revert')
 

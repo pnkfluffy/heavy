@@ -17,13 +17,10 @@
 set -eu
 # the queue folder holds job command lines: folders 0700, files 0600
 umask 077
-PWHOME="$(/usr/bin/python3 -c 'import os,pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')"
-BASE="${CIQ_DIR:-$PWHOME/.local/share/ciq}"
 REPO="$(cd "$(dirname "$0")" && pwd)"
-ROUTER_REL=.local/share/compute-router-repo/current/router/heavy.py      # below the passwd home of each host
-ROUTER_HEAVY="${ROUTER_HEAVY:-$PWHOME/$ROUTER_REL}"
+ROUTER_REL=.local/share/compute-router-repo/current/router/heavy.py
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
-MODULES="ciq.py ciq_rules.py ciq_client.py ciq_scoreboard.py ciq_site.py sampler.py ciq_move.py ciq_feed.py ciq_compare.py fseventsd_watch.py overflow.py"
+MODULES="ciq.py ciq_rules.py ciq_client.py ciq_scoreboard.py ciq_site.py sampler.py ciq_move.py ciq_feed.py ciq_compare.py fseventsd_watch.py overflow.py heavy_home.py"
 refuse_pair() {    # $1: why. CIQ_PAIR_OVERRIDE=<owner message id> lets the deploy go on and logs the id
   case "${CIQ_PAIR_OVERRIDE:-}" in
     ''|*[!0-9]*) echo "$1; refused. CIQ_PAIR_OVERRIDE=<owner message id> overrides the pair check" >&2; exit 1 ;;
@@ -71,7 +68,7 @@ compile_modules() {   # $1: a release folder; the modules of the queue must comp
   for NAME in $MODULES; do
     if [ -f "$1/$NAME" ]; then
       set -- "$@" "$1/$NAME"
-    elif [ "$NAME" != ciq_compare.py ]; then
+    elif [ "$NAME" != ciq_compare.py ] && [ "$NAME" != heavy_home.py ]; then
       echo "the source has no $NAME" >&2; return 1
     fi
   done
@@ -144,6 +141,9 @@ if [ "${1:-}" = --receive ]; then         # on a caller, from ship_callers: inco
   echo "current $(readlink "$BASE/current") $(cat "$BASE/current/COMMIT_FULL" 2>/dev/null || cat "$BASE/current/COMMIT")"
   exit 0
 fi
+account_home="$(/usr/bin/python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from heavy_home import heavy_home; print(heavy_home())' "$REPO")"
+BASE="${CIQ_DIR:-$account_home/.local/share/ciq}"
+ROUTER_HEAVY="${ROUTER_HEAVY:-$account_home/$ROUTER_REL}"
 # ORIGIN and SOURCE_REF: the repository and branch of the queue source; CALLERS (deploy.conf; template deploy.conf.example)
 . "$REPO/deploy.conf"
 CALLERS="${CIQ_CALLERS-${CALLERS:-}}"
@@ -193,7 +193,8 @@ REL="$BASE/releases/$COMMIT"
 if [ ! -d "$REL" ]; then
   mkdir "$REL.tmp.$$"
   # the full verified hash: a tag or branch named like the short hash cannot take its place
-  git -C "$REPO" archive "$CANDIDATE" | tar -x -C "$REL.tmp.$$"
+  git -C "$REPO" archive "$CANDIDATE" | tar --exclude=heavy_home.py -xf - -C "$REL.tmp.$$"
+  git -C "$REPO" show "$CANDIDATE:router/remote/heavy_home.py" > "$REL.tmp.$$/heavy_home.py"
   compile_modules "$REL.tmp.$$"
   # Check the candidate against the current policy before switching releases.
   if [ -f "$BASE/policy.json" ]; then

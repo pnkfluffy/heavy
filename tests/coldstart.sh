@@ -1,6 +1,5 @@
 #!/bin/sh
 # Each first-contact command of tests/coldstart-cmds.tsv runs in an empty home on a fresh copy of this checkout.
-# Without bubblewrap the commands share the passwd home, so that mode runs only on a fresh CI runner.
 # Usage: sh tests/coldstart.sh [OUT_DIR]
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -15,7 +14,7 @@ if command -v bwrap >/dev/null 2>&1; then
 elif [ -n "${CI-}" ]; then
   mode=home
 else
-  printf '%s\n' 'coldstart: install bubblewrap (bwrap). Without it the commands would share your passwd home, so this mode runs only in CI.' >&2
+  printf '%s\n' 'coldstart: install bubblewrap (bwrap). The mode without bubblewrap runs only in CI.' >&2
   exit 2
 fi
 
@@ -31,11 +30,12 @@ sandbox() {
     bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
       --ro-bind "$box/passwd" /etc/passwd --proc /proc --dev /dev --tmpfs /tmp \
       --bind "$box/home/stranger" /home/stranger --bind "$box/src/heavy" /home/stranger/heavy \
-      --setenv HOME /home/stranger --setenv PATH /home/stranger/.local/bin:/usr/local/bin:/usr/bin:/bin --setenv TERM dumb \
+      --setenv HOME /home/stranger --setenv HEAVY_HOME /home/stranger \
+      --setenv PATH /home/stranger/.local/bin:/usr/local/bin:/usr/bin:/bin --setenv TERM dumb \
       --unsetenv TMPDIR --unshare-net --unshare-pid --die-with-parent --chdir /home/stranger/heavy \
       timeout 60 sh -c "$1"
   else
-    (cd "$box/src/heavy" && env -i HOME="$box/home/stranger" TMPDIR="$box/tmp" TERM=dumb \
+    (cd "$box/src/heavy" && env -i HOME="$box/home/stranger" HEAVY_HOME="$box/home/stranger" TMPDIR="$box/tmp" TERM=dumb \
       PATH="$box/home/stranger/.local/bin:$host_path" perl -e 'alarm 60; exec @ARGV' sh -c "$1")
   fi
 }

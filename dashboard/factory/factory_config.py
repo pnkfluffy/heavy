@@ -78,9 +78,12 @@ def project_file(row):
     for the sample fleet, whose template projects have no checkout of their own."""
     if SAMPLE:
         return {}
+    env = None
+    if (os.environ.get("HEAVY_HOME") or "").strip():
+        env = {**os.environ, "HOME": str(HOME), "XDG_CONFIG_HOME": str(HOME / ".config")}
     try:
         text = subprocess.run(["git", "-C", row["checkout"], "show", "origin/%s:.ci/factory.json" % row["branch"]],
-                              capture_output=True, text=True, timeout=10).stdout
+                              env=env, capture_output=True, text=True, timeout=10).stdout
         data = json.loads(text)
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}

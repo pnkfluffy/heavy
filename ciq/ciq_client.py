@@ -27,13 +27,15 @@ Wire API 2: heavy reports `overflow_capable` (the provider ids for which it buil
 job key of the same name); the reply's `overflow_go` (the go with its funding source, or None)
 and `overflow_why` (the reason in words) answer. heavy feature-detects API.
 """
+import errno
 import json
 import os
-import pwd
 import socket
 import time
 
-BASE = os.environ.get("CIQ_DIR") or os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local", "share", "ciq")
+from heavy_home import heavy_home
+
+BASE = os.environ.get("CIQ_DIR") or os.path.join(heavy_home(), ".local", "share", "ciq")
 SOCK = os.environ.get("CIQ_SOCK") or os.path.join(BASE, "ciq.sock")
 OFF = os.path.join(BASE, "OFF")
 MIRROR = os.path.join(BASE, "MIRROR")
@@ -178,6 +180,12 @@ def why_of(message):
     return "cpu"
 
 
+def _connect(sock, path):
+    if not os.path.exists(path):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+    sock.connect(path)
+
+
 def event(kind, fields, timeout=None):
     """send one fact to the queue's log (server op `event`), on a connection of its own, with no job.
     -> True when the server wrote it. Never raises."""
@@ -185,7 +193,7 @@ def event(kind, fields, timeout=None):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(reply_limit() if timeout is None else timeout)
         try:
-            sock.connect(SOCK)
+            _connect(sock, SOCK)
             sock.sendall((json.dumps(dict(fields or {}, op="event", ev=kind)) + "\n").encode())
             data = b""
             while not data.endswith(b"\n"):
@@ -219,7 +227,7 @@ def overflow_check(job, path, timeout=None, job_class=None, provider=None):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(left())
         try:
-            sock.connect(SOCK)
+            _connect(sock, SOCK)
             sock.settimeout(left())
             message = {"op": "overflow_check", "job": str(job or "")[:64], "path": str(path)[:40],
                        "class": str(job_class or "unknown")[:24]}
@@ -360,7 +368,7 @@ def _hello(info):
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(reply_limit(began))
-        sock.connect(SOCK)
+        _connect(sock, SOCK)
     except OSError:
         _missed("no connection", time.time() - began)
         _S["dead_at"] = time.time()
@@ -443,7 +451,7 @@ def _mirror(message):
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.settimeout(0.2)
             try:
-                sock.connect(path)
+                _connect(sock, path)
             except OSError:
                 sock.close()
                 _M["dead_at"] = now

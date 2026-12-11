@@ -30,12 +30,13 @@ import asyncio
 import importlib.util
 import json
 import os
-import pwd
 import re
 import socket
 import stat
 import sys
 import time
+
+from heavy_home import heavy_home
 
 LINES = ("cpu", "mem", "disk", "whole", "class", "copy")
 CLOSED = ("inel", "closed")
@@ -407,7 +408,7 @@ a worker thread of the queue (Server loop), never on the event loop. Python 3.10
 API = 1
 NAME = re.compile(r"[a-z][a-z0-9_]{0,40}\Z")
 HERE = os.path.dirname(os.path.realpath(__file__))
-REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
+REAL_HOME = heavy_home()
 _MODULES = {}            # file -> (stamp, module): a changed file is loaded again
 
 
@@ -416,7 +417,7 @@ class Unavailable(Exception):
 
 
 def expand(path):
-    """~ is the passwd home (a service's $HOME may be another folder)."""
+    """Expand ~ under the current home."""
     path = str(path)
     if path == "~" or path.startswith("~/"):
         return os.path.join(REAL_HOME, path[2:])

@@ -588,7 +588,7 @@ class Batch:
             return None
         gate = self.forge.gate(pull['head'])
         if gate == 'success':
-            self.forge.merge(number, pull['head'], MERGE_METHOD[self.cfg['repo']['merge']],
+            self.forge.merge(number, pull['head'], MERGE_METHOD[self.cfg['repo'].get('merge', 'merge-commit')],
                              git(self.repo, 'log', '-1', '--format=%B', done['commit']))
             return 'merged'
         return 'held: its ci-cd/gate is %s' % gate if gate in ('failure', 'error') else None

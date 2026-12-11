@@ -3,9 +3,8 @@
   heavy host add [NAME [USER@ADDR]] [--replace] [--offers ROLE,...]
   heavy project add [OWNER/REPO] [--replace] [-- CMD...]
 
-Both run before heavy reads its routing config, so they work on an account with none (heavy's import reads only
-the site file, which falls back to the template). Both edit
-~/.config/compute/system.json under the passwd home with system_config.write: one atomic edit that keeps every
+Both run without a routing file. Both edit
+~/.config/compute/system.json under the Heavy home with system_config.write: one atomic edit that keeps every
 other byte and refuses a file inside a deployed release.
 
 host add checks the host with one `ssh -o BatchMode=yes` call, the way heavy reaches every host (localhost too). It
@@ -138,11 +137,18 @@ def local_rsync_fix():
 
 def read_system():
     """The system file as written, {} when there is none."""
-    system().refuse_release(SYSTEM)
     try:
-        return system().read_json(SYSTEM)
+        system().refuse_release(SYSTEM)
+    except system().Invalid as error:
+        raise Refused(str(error)) from None
+    try:
+        data = system().read_json(SYSTEM)
     except FileNotFoundError:
         return {}
+    problems = system().errors(data, system().read_json(system().SCHEMA))
+    if problems:
+        raise system().Invalid("%s: %s" % (SYSTEM, "; ".join(problems)))
+    return data
 
 
 def host_add(args):
@@ -407,6 +413,8 @@ def main(argv, state):
         if command and args.noun != "project":
             raise Refused("only heavy project add takes -- CMD")
         return args.func(args)
+    except system().Invalid as error:
+        return system().cli_error(error)
     except (Refused, ValueError, OSError, RuntimeError, TypeError, AttributeError) as error:
         sys.stdout.flush()
         print(tagged(error), file=sys.stderr)

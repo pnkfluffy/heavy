@@ -1,8 +1,8 @@
 """S7 revert, the planning half. Revert-only (rule R080).
 
 What is built: the pure decisions and the revert tree.
-  shape        the culprit is a landing of repo.merge (a two-parent merge; a one-parent commit when it is
-               "squash") and not itself a revert
+  shape        the culprit is a two-parent merge or a one-parent landing when repo.merge allows it,
+               and is not itself a revert
   path class   never-auto (escalate; a revert never undoes a migration), confirm-only, or eligible, from
                .ci/factory.json revert.neverAuto / revert.confirmOnly; `glob#key,key` counts only when one of
                those top-level keys differs between the culprit's first parent and the culprit
@@ -33,11 +33,15 @@ def git(checkout, *args, check=True):
     return result
 
 
-def shape(checkout, culprit, merge='merge-commit'):
-    """A landing of `repo.merge`: a two-parent merge, or with "squash" also a one-parent squash commit."""
+def shape(checkout, culprit, merge=None):
+    """Check the landing against the configured merge method, or use its parent count by default."""
+    if merge == 'rebase':
+        return {'action': 'escalate', 'code': 'rebase-landing',
+                'reason': 'repo.merge is "rebase". Revert the landing manually to account for all its commits.'}
     parents = git(checkout, 'rev-list', '--parents', '-n', '1', culprit).stdout.split()
-    if len(parents) != 3 and not (merge == 'squash' and len(parents) == 2):
-        return {'action': 'escalate', 'code': 'not-a-merge', 'reason': 'culprit %s is not a two-parent merge' % culprit[:8]}
+    if len(parents) != 3 and not (merge in (None, 'squash') and len(parents) == 2):
+        expected = 'a two-parent merge' if merge == 'merge-commit' else 'a one-parent or two-parent landing'
+        return {'action': 'escalate', 'code': 'not-a-merge', 'reason': 'culprit %s is not %s' % (culprit[:8], expected)}
     subject = git(checkout, 'log', '-1', '--format=%s', culprit).stdout
     second = git(checkout, 'log', '-1', '--format=%s', parents[2]).stdout if len(parents) == 3 else ''
     if REVERT_SUBJECT.search(subject) or re.match(r'^revert\b', second, re.I):

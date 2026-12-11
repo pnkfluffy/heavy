@@ -22,11 +22,11 @@ Python 3.10 or later, standard library only.
 import asyncio
 import collections
 import datetime
+import errno
 import hashlib
 import json
 import math
 import os
-import pwd
 import re
 import signal
 import socket
@@ -40,6 +40,8 @@ import ciq_rules
 import ciq_site
 import overflow
 import sampler
+
+from heavy_home import heavy_home
 
 AGENT_HOME_HOST = ciq_site.agent_home()
 HOME_RULE = AGENT_HOME_HOST + "_rule"                 # the room cause of its runner reserve and overflow rule
@@ -81,7 +83,7 @@ def reported_disk_guard(report):
     return reported_guard(report, "disk_guard", "disk gate", allow_empty=True)
 
 
-REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
+REAL_HOME = heavy_home()
 BASE = os.environ.get("CIQ_DIR") or os.path.join(REAL_HOME, ".local", "share", "ciq")
 SOCK = os.environ.get("CIQ_SOCK") or os.path.join(BASE, "ciq.sock")
 POLICY = os.path.join(BASE, "policy.json")
@@ -3178,6 +3180,8 @@ def socket_holder(path, timeout=10.0):
     probe.settimeout(timeout)
     try:
         try:
+            if not os.path.exists(path):
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
             probe.connect(path)
         except OSError:
             return None
@@ -3204,6 +3208,8 @@ def ask(message, timeout=3.0):
     import socket
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
+        if not os.path.exists(SOCK):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), SOCK)
         sock.connect(SOCK)
         sock.sendall((json.dumps(message) + "\n").encode())
         data = b""
