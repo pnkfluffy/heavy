@@ -5746,6 +5746,7 @@ def history_plan_compute(resource_kind, task, cmdstr, cfg, root, is_git, cls, ex
         peak_rows, mem_signature, cls, unknown_asks.get(resource_kind))
     del peak_rows
     mem_fp_by_host = memory_footprint_asks(history_rows, mem_signature)
+    host_speeds = history.host_speeds(task, cmdstr, (peak_info or {}).get("repo"))
     cpu_early, cpu_early_by_host, mem_peak_by_host = start_profiles(history_rows, mem_signature, cfg)
     memory_floor_gb = command_memory_floor(cfg, mem_signature, cmdstr) or 0
     if memory_floor_gb:
@@ -5778,6 +5779,7 @@ def history_plan_compute(resource_kind, task, cmdstr, cfg, root, is_git, cls, ex
             "peak_info": peak_info, "mem_signature": mem_signature, "mac_disk_profile": disk_profile,
             "mem_ask_gb": mem_ask_gb, "mem_ask_source": mem_ask_source,
             "mem_ask_samples": mem_ask_samples, "mem_fp_by_host": mem_fp_by_host, "memory_floor_gb": memory_floor_gb,
+            "host_speeds": host_speeds,
             "cpu_early": cpu_early, "cpu_early_by_host": cpu_early_by_host, "mem_peak_by_host": mem_peak_by_host,
             "notes": notes}
 
@@ -8304,15 +8306,17 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
             else:
                 pro_why = "Pro CPU or memory at least 90% used"
         order = functools.partial(gate_admission.idle_order, probes, cfg, LOCAL_HOST, pro_running, admission_jobs)
+        speeds = _GATE_JOB.get("host_speeds") or {}
+        rank = functools.partial(gate_admission.speed_order, order, speeds, gate_admission.job_cores(_GATE_JOB, want[0]))
         wait_reached = gate_admission.gate_wait_reached(_GATE_JOB)
-        gate_ranked = gate_admission.rank_gate_hosts(_GATE_JOB, candidates, probes, incapable, order, cfg, wait_reached)
+        gate_ranked = gate_admission.rank_gate_hosts(_GATE_JOB, candidates, probes, incapable, rank, cfg, wait_reached)
         placement = ciq_pass(cls, forced, hard_pin, reserve, started, want, candidates, capacity_reasons, incapable,
                              slotless, probes, cfg=cfg)
         drop_router_guard_candidates(candidates, capacity_reasons, placement)
         if (placement or {}).get("home_pressure") is True:
             candidates[:] = [item for item in candidates if item[1] != LOCAL_HOST]
         if not gate_ranked:
-            candidates.sort(key=order)
+            candidates.sort(key=rank)
         for index, (capacity, name) in enumerate(candidates):
             if name != LOCAL_HOST and name not in _GATE_JOB.get("ciq_memory_turns", ()):
                 if blocked := mini_memory_block(name, probes[name], cfg):
@@ -8327,7 +8331,8 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
                     pro_why = why
             else:
                 ok = reserve is None or reserve(name, want[0])
-                why = "measured idle %.2f cores" % -order((capacity, name))[0]
+                why = ("measured idle %.2f cores" % -order((capacity, name))[0]
+                       + gate_admission.speed_note(name, speeds, {host for _, host in candidates}))
             if ok:
                 if reserve is not None and name != LOCAL_HOST:
                     if name not in _GATE_JOB.get("ciq_placement_turns", ()):
@@ -11782,6 +11787,7 @@ def _main():
     _GATE_JOB["cpu_early_by_host"] = plan.get("cpu_early_by_host")
     _GATE_JOB["mem_peak_by_host"] = plan.get("mem_peak_by_host") or {}
     _GATE_JOB["mem_peak_s"] = _GATE_JOB["mem_peak_by_host"].get("*")
+    _GATE_JOB["host_speeds"] = plan.get("host_speeds") or {}     # {host: 1.0 the fastest .. 0.25 four times slower}
     _GATE_JOB['memory_floor_gb'] = plan.get('memory_floor_gb', 0.0)
     _GATE_JOB.pop("startup_cpus", None)
     focused = resource_kind in ("typecheck", "lint") or re.search(r"[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?\b", cmdstr)

@@ -327,6 +327,16 @@ def percentile(values, fraction):
     return ordered[max(0, math.ceil(len(ordered) * fraction) - 1)] if ordered else None
 
 
+def _median(values):
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+
+
+HOST_SPEED_MIN_RUNS = 3     # a host's speed on a task counts from this many passing runs there
+HOST_SPEED_RUNS = 30        # and reads its newest runs only: a host that was upgraded is fast again within days
+
+
 HISTORY_TAIL_BYTES = 32 << 20   # read only the newest bytes of each log (None = whole file); heavy.py sets it from routing.json history_tail_mb
 
 
@@ -603,6 +613,7 @@ class History:
         self.by_family_shape = {}
         self.by_shape = {}
         self.by_kind = {}
+        self.seconds_by_host = {}      # (task, command shape, repository) -> {host: [run seconds, oldest first]}
         def timestamp(row):
             try:
                 return datetime.datetime.fromisoformat(row.get("ts", "").replace("Z", "+00:00")).timestamp()
@@ -625,6 +636,26 @@ class History:
             browser = row.get("class") == "browser"
             kind = bucket[1] if bucket and not browser else infer_kind(row["cmd"], browser=browser)
         self.by_kind.setdefault(kind, []).append(row)
+        seconds, host = positive(row.get("duration_s", row.get("run_s"))), row.get("host")
+        if seconds and isinstance(host, str) and host:
+            self.seconds_by_host.setdefault((task_key(row), shape, row.get("repo")), {}).setdefault(host, []).append(seconds)
+
+    def host_speeds(self, task, command, repo=None, *, minimum=HOST_SPEED_MIN_RUNS, recent=HOST_SPEED_RUNS):
+        """{host: speed} for this job, learned from the passing runs: 1.0 is the fastest host, 0.25 a host that takes
+        four times as long. A host's speed is that of the job's own task, command and repository where it ran there
+        and on another host at least `minimum` times each; else the geometric mean over every task that did. A host
+        with no such run is left out: the caller ranks it as the fastest, so a new host is tried and measured."""
+        def of(hosts):
+            medians = {host: _median(runs[-recent:]) for host, runs in hosts.items() if len(runs) >= minimum}
+            fastest = min(medians.values(), default=0)
+            return {host: fastest / value for host, value in medians.items()} if len(medians) > 1 and fastest > 0 else {}
+        logs = {}
+        for hosts in self.seconds_by_host.values():
+            for host, speed in of(hosts).items():
+                logs.setdefault(host, []).append(math.log(speed))
+        speeds = {host: math.exp(sum(values) / len(values)) for host, values in logs.items()}
+        speeds.update(of(self.seconds_by_host.get((task, command_shape(command), repo), {})))
+        return {host: round(speed, 3) for host, speed in speeds.items()}
 
     def cpu_reservation(self, kind, task, command, settings):
         return self.reservation(kind, task, command, settings, "cpu", "floor_cpus", 0.5, "margin_cpus", DEFAULTS[kind].cpu)

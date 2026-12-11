@@ -13,6 +13,11 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   copies and job roots are the same as on an SSH host, in the Heavy home (`router/local_host.py`). If this machine
   fails a check, the command says why it stays out. Before, the fleet became the new host alone.
 - `-v` prints the placement notes that the default output no longer shows.
+- Placement prefers the host that finishes the job sooner. Among hosts with room, a host's idle cores count
+  times its speed on the job: the median of its passing runs of the same task, or of the tasks it shares with
+  another host, against the fastest host's. A host with fewer than 3 such runs ranks as the fastest, so a new
+  host is tried and measured. The placement line of `heavy where` says by how much a host is faster or slower.
+  Hosts of one speed rank as before.
 - `heavy host add` with no argument adds this machine even when no SSH server answers here. On a machine with no
   Heavy config, a failed check now adds this machine as a local-only host and exits 0 (was 1): `heavy <cmd>` then
   runs the command on this machine directly as the current user, with no SSH. `heavy host add` again
