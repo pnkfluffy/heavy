@@ -6062,12 +6062,20 @@ def detached_reply(request):
             manifest = base64.b64decode(request["manifest"])
             if len(manifest) != header["manifest_len"]:
                 raise ValueError("manifest length mismatch")
-            with open(os.path.join(directory, "input"), "wb") as stream:
+            env = header.pop("env", {})
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(os.path.join(directory, "input"), flags, 0o600), "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
                 stream.write(json.dumps(header).encode() + b"\n" + manifest)
             with open(os.path.join(directory, "log"), "ab", buffering=0) as log_stream:
-                subprocess.Popen([sys.executable, os.path.abspath(__file__), "supervise", job, str(lock.fileno())],
-                                 stdin=subprocess.DEVNULL, stdout=log_stream, stderr=subprocess.STDOUT,
-                                 start_new_session=True, pass_fds=(lock.fileno(),))
+                supervisor = subprocess.Popen([sys.executable, os.path.abspath(__file__), "supervise", job, str(lock.fileno())],
+                                              stdin=subprocess.PIPE, stdout=log_stream, stderr=subprocess.STDOUT,
+                                              start_new_session=True, pass_fds=(lock.fileno(),))
+            try:
+                with supervisor.stdin:
+                    supervisor.stdin.write(json.dumps(env).encode())
+            except BrokenPipeError:
+                pass
             return dict(state="starting")
         cancelling = request["action"] == "cancel"
         alive = supervisor_alive(directory)
@@ -6150,6 +6158,8 @@ def detached_reply(request):
 
 
 def cmd_supervise():
+    """Run the job's runner. The -e values come on stdin and reach the runner through a pipe, never a file."""
+    env = json.loads(sys.stdin.buffer.read() or b"{}")
     job = sys.argv[2]
     directory = detached_dir(job)
     lock = int(sys.argv[3])
@@ -6159,11 +6169,14 @@ def cmd_supervise():
     os.close(lock)
     try:
         with open(os.path.join(directory, "input"), "rb") as stream:
-            child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "run"], stdin=stream, start_new_session=True)
-            rc = child.wait()
-            runner_ended(directory, child.pid, rc)
-            if rc < 0:
-                rc = 128 - rc
+            header, body = json.loads(stream.readline()), stream.read()
+        child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "run"], stdin=subprocess.PIPE,
+                                 start_new_session=True)
+        child.communicate(json.dumps(dict(header, env=env)).encode() + b"\n" + body)
+        rc = child.returncode
+        runner_ended(directory, child.pid, rc)
+        if rc < 0:
+            rc = 128 - rc
     except Exception:
         import traceback
         traceback.print_exc()
