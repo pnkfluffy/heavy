@@ -58,7 +58,7 @@ laptop$ heavy npm test
 
 ## Add machines (5 minutes)
 
-A fleet of two is this machine and one more over SSH, as in the sketch above. Heavy probes both and runs each job on the host with the most idle cores and enough free memory and disk.
+A fleet of two is this machine and one more over SSH, as in the sketch above. Heavy probes both and runs each job on the host with the most idle cores and enough free memory and disk. Among hosts with room it prefers the one that has finished this job soonest before (its own log of passing runs, so a newer machine wins over an older one with as many idle cores, and `heavy where` says by how much).
 
 ```sh
 heavy host add                              # this machine, host "local"

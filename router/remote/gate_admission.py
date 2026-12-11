@@ -230,6 +230,39 @@ def idle_order(probes, cfg, local_host, pro_running, admission_jobs, item):
     return (-round(capacity * cores, 2), running, name)
 
 
+def job_cores(job, asked):
+    """The cores a job can keep busy: its measured CPU peak, else its measured mean, else the cores it asked for."""
+    for value in ((job.get("peak") or {}).get("cpus"), job.get("cpu_mean"), asked):
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+            return float(value)
+    return 1.0
+
+
+def speed_order(order, speeds, cores, item):
+    """Rank a host by the work it gives this job: the idle cores the job can use there (at most `cores`) times the
+    host's speed (placement.History.host_speeds; 1.0 for a host with no history). Among hosts that give the same,
+    the order is idle_order's: most idle cores, fewest jobs, name. So hosts of one speed rank as before, and a host
+    that runs this job three times faster takes it until fewer than a third of the job's cores are idle there."""
+    idle, running, name = order(item)
+    speed = speeds.get(name, 1.0)
+    return (-round(min(-idle, cores) * speed, 2), idle, running, name)
+
+
+def speed_note(name, speeds, among=None):
+    """What the placement line says about a host's speed: nothing while every host is as fast. `among` names the
+    hosts this job could go to, so a browser job is not compared with a host that has no browser."""
+    if among is not None:
+        speeds = {host: speed for host, speed in speeds.items() if host in among}
+    fastest = max(speeds.values(), default=1.0)
+    speed = speeds.get(name, 1.0)
+    if len(speeds) < 2 or fastest <= 0 or all(abs(value - speed) < 0.05 for value in speeds.values()):
+        return ""
+    slower = sorted((other, value) for other, value in speeds.items() if value < speed - 0.05)
+    if not slower:
+        return ", %.1fx slower than %s on this job" % (fastest / speed, max(speeds, key=speeds.get)) if speed > 0 else ""
+    return ", " + ", ".join("%.1fx as fast as %s" % (speed / value, other) for other, value in slower if value > 0) + " on this job"
+
+
 def seed_transport_load(backend, facts, host_overloaded):
     start = getattr(backend, "caller_rec", None) or {}
     if start.get("host_load1") is not None:
