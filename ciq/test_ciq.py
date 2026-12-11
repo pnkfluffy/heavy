@@ -2465,11 +2465,12 @@ class StatusStdout(unittest.TestCase):
             self.assertEqual(stopped.returncode, 1)
             self.assertIn("ciq is not running", stopped.stderr)
 
-    def test_status_without_a_queue_in_a_long_home(self):
+    def test_status_without_a_queue_in_a_long_heavy_home(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = os.path.join(tmp, "h" * 120)
             os.mkdir(home)
-            env = dict(os.environ, HOME=home)
+            os.makedirs(os.path.join(tmp, ".local", "share", "ciq"))
+            env = dict(os.environ, HOME=tmp, HEAVY_HOME=home)
             env.pop("CIQ_DIR", None)
             env.pop("CIQ_SOCK", None)
             result = subprocess.run([sys.executable, os.path.join(HERE, "ciq.py"), "status"],

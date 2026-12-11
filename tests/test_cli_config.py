@@ -38,12 +38,69 @@ class CliConfig(unittest.TestCase):
             "    return pwd.struct_passwd((*row[:5], os.environ['TEST_PASSWD_HOME'], row[6]))\n"
             "pwd.getpwuid = getpwuid\n")
         self.env = {key: value for key, value in os.environ.items() if not key.startswith(("COMPUTE_", "HEAVY_"))}
-        self.env.update(HOME=str(self.home), TEST_PASSWD_HOME=str(self.passwd_home), PYTHONPATH=str(self.home),
-                        PYTHONDONTWRITEBYTECODE="1")
+        self.env.update(HOME=str(self.home), HEAVY_HOME=str(self.home), TEST_PASSWD_HOME=str(self.passwd_home),
+                        PYTHONPATH=str(self.home), PYTHONDONTWRITEBYTECODE="1")
 
     def run_cli(self, *args, entry="bin/heavy"):
-        return subprocess.run([sys.executable, self.tree / entry, *args], env=self.env, cwd=self.home,
+        return self.run_python(self.tree / entry, *args)
+
+    def run_python(self, *args):
+        return subprocess.run([sys.executable, *args], env=self.env, cwd=self.home,
                               capture_output=True, text=True, timeout=30)
+
+    def install_account_fleet(self):
+        config = self.passwd_home / ".config" / "compute"
+        config.mkdir(parents=True)
+        (config / "routing.json").write_text('{"machines":{"account-fleet":{"backend":"ssh"}}}')
+        return config
+
+    def check_account_fleet(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, 'machines.account-fleet.backend = "ssh"\n')
+
+    def test_account_fleet_survives_a_different_home(self):
+        self.install_account_fleet()
+        del self.env["HEAVY_HOME"]
+        self.check_account_fleet(self.run_cli("config", "show", "machines"))
+
+    def test_account_fleet_survives_the_gate_child_home(self):
+        config = self.install_account_fleet()
+        site = json.loads((self.tree / "config" / "site.example.json").read_text())
+        site["enrolled"] = {}
+        site["hosts"]["agent_home"] = "account-fleet"
+        site["paths"]["gate_home"] = "gate-home"
+        (config / "site.json").write_text(json.dumps(site))
+        (self.passwd_home / "gate-home").mkdir()
+        del self.env["HEAVY_HOME"]
+        self.env.update(HOME=str(self.passwd_home), PR_GATE_REPO="")
+        result = self.run_python("-c", """
+import os, subprocess, sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+import pr_gate
+
+def tick(**kwargs):
+    env = pr_gate.Gate.submission_env(SimpleNamespace(slug="test/repo"), None)
+    assert env["HOME"] == sys.argv[2], env["HOME"]
+    child = subprocess.run([sys.executable, sys.argv[3], "config", "show", "machines"], env=env)
+    raise SystemExit(child.returncode)
+
+with patch.object(pr_gate.Gate, "__new__", return_value=SimpleNamespace(tick=tick)):
+    pr_gate.main(["tick"])
+""", self.tree / "gh-tools", self.passwd_home / "gate-home", self.tree / "bin" / "heavy")
+        self.check_account_fleet(result)
+
+    def test_empty_home_and_empty_override_use_the_account_fleet(self):
+        self.install_account_fleet()
+        del self.env["HEAVY_HOME"]
+        for home, override in (("", None), (str(self.home), ""), (str(self.home), "  ")):
+            with self.subTest(home=home, override=override):
+                self.env["HOME"] = home
+                if override is not None:
+                    self.env["HEAVY_HOME"] = override
+                self.check_account_fleet(self.run_cli("config", "show", "machines"))
 
     def check_error(self, result, *parts):
         self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -95,11 +152,12 @@ class CliConfig(unittest.TestCase):
         self.assertEqual(path.read_text(), data)
         self.assertFalse((self.config / "local-only.json").exists())
 
-    def test_host_add_uses_home_and_works_with_an_unrelated_broken_site(self):
+    def test_host_add_uses_heavy_home_and_works_with_an_unrelated_broken_site(self):
         passwd_config = self.passwd_home / ".config" / "compute"
         passwd_config.mkdir(parents=True)
         sentinel = passwd_config / "system.json"
         sentinel.write_text("{")
+        self.env.update(HOME=str(self.passwd_home), HEAVY_HOME="  ./../" + self.home.name + "  ")
         (self.config / "site.json").write_text("{")
         result = self.run_cli("host", "add")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
