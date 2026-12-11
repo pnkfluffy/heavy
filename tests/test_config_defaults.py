@@ -23,10 +23,12 @@ sys.path.insert(0, os.path.join(ROOT, "router"))
 import system_config  # noqa: E402
 
 NOTICE = "[heavy] `%s` ran here directly as your user, with no SSH (no host added: `heavy host add`)\n"
-CATCH = """import signal, sys
-for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2, signal.SIGALRM):
+CATCH = """import os, signal, sys
+for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGUSR1, signal.SIGUSR2, signal.SIGALRM):
     signal.signal(number, lambda number, frame: (print(signal.Signals(number).name, flush=True), sys.exit(3)))
 print("ready", flush=True)
+if sys.argv[1:]:
+    os.write(int(sys.argv[1]), b"r")
 while True:
     signal.pause()
 """
@@ -41,10 +43,24 @@ for _ in range(600):
 time.sleep(1)
 print("INT x%d" % len(got), flush=True)
 """
+STATE = """import signal
+print(sorted(signal.Signals(number).name for number in signal.pthread_sigmask(signal.SIG_BLOCK, [])),
+      signal.getsignal(signal.SIGCHLD).name)
+"""
 
 RUN = r'''import json, os, sys
 from unittest import mock
 tree, home, what, up = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+if what == "late":
+    import subprocess
+    number, ready, up, what = int(up[0]), int(up[1]), up[2:], "cli"
+
+    class Started(subprocess.Popen):
+        def __init__(self, *args, **options):
+            super().__init__(*args, **options)
+            os.read(ready, 1)
+            os.kill(os.getpid(), number)
+    subprocess.Popen = Started
 sys.path.insert(0, os.path.join(tree, "router"))
 import fleet_config, site_config
 site_config.REAL_HOME = home
@@ -223,9 +239,11 @@ class MinimalFleet(unittest.TestCase):
         ran = self.run_here("cli", "echo", "hello")
         self.assertEqual((ran.stdout, ran.stderr), ("hello\n", ""))
 
-    def start(self, *command, **options):
-        """heavy with no config, running COMMAND in a session of its own (no terminal); its group dies at the end."""
-        run = subprocess.Popen([sys.executable, self.script, self.tree, self.home, "cli", *command], env=self.env,
+    def start(self, *command, what="cli", **options):
+        """heavy with no config, running COMMAND in a session of its own (no terminal); its group dies at the end.
+        WHAT "late" takes a signal number and a descriptor first: heavy reads one byte from that descriptor as soon
+        as the command has started, and then sends itself that signal before it waits for the command."""
+        run = subprocess.Popen([sys.executable, self.script, self.tree, self.home, what, *command], env=self.env,
                                start_new_session=True, **options)
 
         def end():
@@ -290,6 +308,30 @@ class MinimalFleet(unittest.TestCase):
         self.assertEqual((code, b"SIGINT\r\n" in seen), (3, True), seen)
         if shutil.which("timeout"):
             self.assertIn(b"SIGINT\r\n", self.ctrl_c("timeout", "30", sys.executable, "-c", CATCH)[1])
+
+    def test_without_any_config_a_signal_that_comes_while_the_command_starts_reaches_it(self):
+        program = os.path.basename(sys.executable)
+        for number in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=number.name):
+                ready, started = os.pipe()
+                self.addCleanup(os.close, ready)
+                self.addCleanup(os.close, started)
+                run = self.start(str(int(number)), str(ready), sys.executable, "-c", CATCH, str(started), what="late",
+                                 pass_fds=(ready, started), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.assertEqual(run.communicate(timeout=60), ("ready\n%s\n" % number.name, NOTICE % program))
+                self.assertEqual(run.returncode, 3)
+
+    def test_without_any_config_heavy_under_a_caller_that_ignores_sigchld_exits_as_exec_would(self):
+        def caller():
+            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+            signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+        ran = self.start("sh", "-c", "exit 7", stderr=subprocess.PIPE, preexec_fn=caller)
+        self.assertEqual((ran.wait(timeout=60), ran.stderr.read()), (7, (NOTICE % "sh").encode()))
+        for options in ([], ["-q"]):
+            with self.subTest(options=options):
+                ran = self.start(*options, sys.executable, "-c", STATE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, text=True, preexec_fn=caller)
+                self.assertEqual(ran.communicate(timeout=60)[0], "['SIGUSR1'] SIG_IGN\n")
 
     def test_without_any_config_a_closed_stderr_keeps_the_exit_code_of_the_command(self):
         run = self.start("cat", stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)

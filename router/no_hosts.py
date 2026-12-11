@@ -135,15 +135,20 @@ def run_here(args, env, notice=None):
     """Run ARGS here. With no notice heavy execs them. With a notice heavy runs them as its child and stands in for
     them until they end, so a caller sees what exec would give:
 
-    - the command inherits every open file descriptor, as `3>file` and a make jobserver need;
-    - a SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 or SIGALRM sent to heavy goes on to the command. So do SIGINT and SIGQUIT,
-      unless the command is in the foreground process group of heavy's controlling terminal: there Ctrl-C and
-      Ctrl-\\ reach the command from the terminal, and heavy drops its own copy so the command sees one. A command
-      that moves to a process group of its own (`timeout`) gets heavy's copy. A `kill -INT` of heavy alone while
-      the command is in the terminal foreground is dropped too, and a signal sent to the whole process group of
-      heavy (`kill %1`, `timeout`) reaches the command twice: from the sender and from heavy;
-    - on Linux the command gets SIGKILL when heavy dies, so a `kill -KILL` of heavy ends both as under exec.
-      Elsewhere the command outlives a killed heavy;
+    - the command inherits every open file descriptor, as `3>file` and a make jobserver need, and starts with the
+      signal mask and the ignored signals heavy got;
+    - heavy waits for the command and gets its exit code also when its caller ignores SIGCHLD;
+    - a SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 or SIGALRM sent to heavy goes on to the command, also one that comes while
+      the command starts. So do SIGINT and SIGQUIT, unless the command is in the foreground process group of heavy's
+      controlling terminal: there Ctrl-C and Ctrl-\\ reach the command from the terminal, and heavy drops its own
+      copy so the command sees one. A command that moves to a process group of its own (`timeout`) gets heavy's
+      copy. A `kill -INT` of heavy alone while the command is in the terminal foreground is dropped too, and a
+      signal sent to the whole process group of heavy (`kill %1`, `timeout`) reaches the command twice: from the
+      sender and from heavy;
+    - on Linux the command gets SIGKILL when heavy dies, so a `kill -KILL` of heavy ends both as under exec, and a
+      command whose heavy died while it started does not run. Elsewhere the command outlives a killed heavy. Linux
+      clears this when the command execs a setuid or file-capability program (`sudo`), which then outlives a
+      killed heavy;
     - a command that a signal ends ends heavy with the same signal, with no notice and no core dump of heavy (on
       Linux heavy makes itself not dumpable, as a core_pattern pipe ignores RLIMIT_CORE);
     - the notice names only the program (`sh` for a shell line), never its arguments. The command writes straight
@@ -153,21 +158,38 @@ def run_here(args, env, notice=None):
     """
     shell = len(args) == 1 and any(c in args[0] for c in " ;&|<>$*`()")
     argv = ["/bin/sh", "-c", args[0]] if shell else args
-    try:
-        if notice is None:
+    if notice is None:
+        try:
             return os.execvpe(argv[0], argv, env)
-        prctl = linux_prctl()
-        child = subprocess.Popen(argv, env=env, close_fds=False, preexec_fn=None if prctl is None else
-                                 lambda: prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0))
+        except OSError as error:
+            return cannot_run(argv[0], error)
+    signals = FROM_TERMINAL + FORWARDED
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+    reaping = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    heavy, prctl = os.getpid(), linux_prctl()
+
+    def start():
+        if prctl is not None:
+            prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        if os.getppid() != heavy:
+            os.kill(os.getpid(), signal.SIGKILL)
+        for number in signals:
+            if callable(signal.getsignal(number)):
+                signal.signal(number, signal.SIG_DFL)
+        signal.signal(signal.SIGCHLD, reaping)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    try:
+        child = subprocess.Popen(argv, env=env, close_fds=False, preexec_fn=start)
     except OSError as error:
-        say("cannot run %s: %s (`heavy help` lists heavy's own commands)" % (argv[0], error.strerror))
-        return 127
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        return cannot_run(argv[0], error)
 
     def forward(number, frame):
         if number not in FROM_TERMINAL or not terminal_foreground(child.pid):
             child.send_signal(number)
-    for number in FROM_TERMINAL + FORWARDED:
+    for number in signals:
         signal.signal(number, forward)
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     code = child.wait()
     if code < 0:
         with contextlib.suppress(OSError):
@@ -183,6 +205,11 @@ def run_here(args, env, notice=None):
     except OSError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stderr.fileno())
     return code
+
+
+def cannot_run(program, error):
+    say("cannot run %s: %s (`heavy help` lists heavy's own commands)" % (program, error.strerror))
+    return 127
 
 
 def main(args, now):

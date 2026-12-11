@@ -32,8 +32,9 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 - The no-host notice of `heavy <cmd>` comes after the output of the command and names its program, not its
   arguments, as in ``[heavy] `make` ran here directly as your user, with no SSH (no host added: `heavy host add`)``
   (was: one line before the output, after an empty line when stderr is not a terminal). Heavy waits for the
-  command: it passes on the signals it gets, the command inherits its open file descriptors, and Heavy exits with
-  the code or signal of the command, also when the reader of stderr has exited.
+  command: it passes on the signals it gets, also Ctrl-C to a command in a process group of its own (`timeout`),
+  the command inherits its open file descriptors and signal mask, and Heavy exits with the code or signal of the
+  command, also when stderr is closed or its reader has exited, or the caller ignores `SIGCHLD`.
 - The README Quick start clones Heavy on a line that ends in `&&`, then runs each demo on its own short line, so
   the demo commands fit a 390 px phone screen. The clone line scrolls there.
 - The README says that a run with no host, or on a local-only host, runs here directly as your user, the same as
