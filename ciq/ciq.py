@@ -22,6 +22,7 @@ Python 3.10 or later, standard library only.
 import asyncio
 import collections
 import datetime
+import errno
 import hashlib
 import json
 import math
@@ -3177,6 +3178,8 @@ def socket_holder(path, timeout=10.0):
     probe.settimeout(timeout)
     try:
         try:
+            if not os.path.exists(path):
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
             probe.connect(path)
         except OSError:
             return None
@@ -3203,6 +3206,8 @@ def ask(message, timeout=3.0):
     import socket
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
+        if not os.path.exists(SOCK):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), SOCK)
         sock.connect(SOCK)
         sock.sendall((json.dumps(message) + "\n").encode())
         data = b""

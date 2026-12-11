@@ -662,10 +662,14 @@ class RerunCapability(unittest.TestCase):
 
     def test_a_queue_that_does_not_announce_reruns_is_not_ready(self):
         replies = iter([{"ok": True, "mode": "order", "proto": 3}])
-        with mock.patch.object(ciq_client, "_call", lambda *a, **k: next(replies)), \
-                mock.patch.object(ciq_client.socket.socket, "connect"), mock.patch.dict(ciq_client._S, sock=None, dead_at=0.0):
-            self.assertTrue(ciq_client._hello({"id": "j", "lane": "gate"}))
-            self.assertFalse(ciq_client.rerun_ready())
+        with mock.patch.object(ciq_client, "SOCK", os.path.join(self.dir, "ciq.sock")), \
+                mock.patch.object(ciq_client, "_call", lambda *a, **k: next(replies)), \
+                mock.patch.dict(ciq_client._S, sock=None, dead_at=0.0):
+            try:
+                self.assertTrue(ciq_client._hello({"id": "j", "lane": "gate"}))
+                self.assertFalse(ciq_client.rerun_ready())
+            finally:
+                ciq_client._drop(failed=False)
 
 
 # ---- the formal audit's CIQ counterexamples -------------------------------

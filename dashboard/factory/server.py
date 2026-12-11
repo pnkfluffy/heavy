@@ -23,6 +23,7 @@ reads no file of this home, no queue socket and no host.
 """
 import argparse
 import datetime as dt
+import errno
 import hashlib
 import html
 import json
@@ -163,6 +164,8 @@ def ciq_status():
     s = socket.socket(socket.AF_UNIX)
     try:
         s.settimeout(QUEUE_LIMIT)
+        if not os.path.exists(CIQ_SOCK):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), CIQ_SOCK)
         s.connect(CIQ_SOCK)
         s.sendall(b'{"op":"status"}\n')
         buf = b""
