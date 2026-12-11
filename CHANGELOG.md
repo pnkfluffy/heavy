@@ -31,6 +31,10 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 - The README Quick start clones Heavy on a line that ends in `&&`, then runs each demo on its own short line, so
   the demo commands fit a 390 px phone screen. The clone line scrolls there.
 - The README own-repo block links `bin/heavy` into `~/.local/bin` and says that Heavy writes no shell start file.
+- The README says how Heavy pairs with the build cache and the test runner you have: what lasts on a host between
+  jobs and what may not, how a remote cache and your runner's shards work, and how jobs share hosts. It answers
+  "why not self-hosted GitHub runners" and maps a Buildkite or CircleCI pipeline to Heavy. The new section
+  `Caches, sharding and concurrency` holds the limits.
 - The README says that a run with no host, or on a local-only host, runs here directly as your user, the same as
   typing the command yourself. It states the CI platforms (x86_64 Ubuntu, arm64 macOS) and that the suite also
   passes on ARM64 Linux (GitHub's `ubuntu-24.04-arm` runner; not in the per-PR matrix).

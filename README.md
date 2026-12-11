@@ -49,11 +49,15 @@ laptop$ heavy npm test
 ```
 
 - **Runs each job on your least busy machine.** `heavy npm test` picks a host from live CPU, memory and disk, syncs the work tree to it, and streams the output back.
-- **Runs jobs in parallel across hosts.** The PR gate checks open PRs together, splits its tests over up to 8 jobs, and reuses a verdict for the same command on the same trees.
+- **Caching: yours, not Heavy's.** Heavy has no build-output cache and moves no cache between hosts. A job runs as the SSH user with that user's home, so a cache your build keeps there (a Bazel `--disk_cache` folder, `sccache`, `~/.cargo`) stays warm on each host, and a remote cache (Bazel `--remote_cache`, Nx Cloud) still works ([details](#caches-sharding-and-concurrency)).
+- **Sharding: one `heavy` call per shard.** `heavy npx jest --shard=1/4` is one job on one host, and Heavy places each call. The PR gate also splits Python and JavaScript test files over up to 8 jobs, and reuses a verdict for the same command on the same trees.
+- **Concurrency: by measured load.** Heavy ranks hosts by measured idle cores and skips one that is short of memory or disk. The PR gate checks open PRs together, and the optional queue, in `order` mode, puts gate jobs before batch and agent work.
 - **Gates PRs fast, then finds and reverts a bad merge.** A short gate lands the PR. The post-merge batch runs the long suites, bisects a red one and reverts the culprit.
 - **Runs any command, with any Git host.** `heavy cargo test`, `heavy pytest` and `heavy gate` work on GitLab too. The PR gate needs GitHub.
 - **Says what runs as whom.** A job runs as the SSH user you name and can do what that user can. Heavy adds no sandbox, uses your own keys, and never accepts a host key ([what runs where](#security)).
 - **Adds no per-minute charge.** GitHub lists hosted runners at $0.006 per minute for Linux 2-core and $0.062 for macOS ([pricing](https://docs.github.com/en/billing/reference/actions-runner-pricing), December 2026). One machine running one job at a time for 30 days gives 43,200 minutes: $259 of Linux 2-core or $2,678 of macOS minutes ([worked example](#cost)).
+- **Why not self-hosted GitHub runners?** Keep them if you only need Actions workflows: Heavy runs no workflow file. Heavy runs any command on your work tree as it is, uncommitted changes included, needs no runner service on a host (plain SSH), and bisects and reverts a bad merge.
+- **From Buildkite or CircleCI?** A pipeline becomes the checks in `.ci/factory.json`, an agent becomes a host from `heavy host add` with no agent process, and the queue is the optional `ciq`.
 
 ## Before you add a machine
 
@@ -189,9 +193,19 @@ python3 dashboard/factory/server.py --sample & sleep 4; python3 -c "import urlli
 
 `--port PORT` (or `PORT`) and `--host ADDR` (or `CIF_BIND`) listen elsewhere. The **Factory** tab shows the flow of the GIF above. The **Time river** tab plots every finished job from `~/.local/share/compute-router/jobs.log`.
 
+## Caches, sharding and concurrency
+
+Heavy places jobs on machines. It replaces neither your build cache nor your test runner.
+
+- **What lasts on a host.** The SSH user's home. Heavy leaves a Bazel `--disk_cache` folder, `sccache` and `~/.cargo` there alone. It trims the npm, pnpm and Playwright caches when a host needs disk space. For a Node.js project, it keeps Node and `node_modules` per lock file and Node version.
+- **What may not last.** The copy of your work tree. A plain `heavy <cmd>` reuses one copy per host and removes a copy that stays idle. For a repository enrolled with `heavy project add`, a job can get a fresh copy that is removed after the job. So keep a cache outside the work tree: in the home, or remote.
+- **Remote caches.** A flag such as `--remote_cache=URL` is part of your command. By default the environment of your shell stays here: `heavy -e NAME=VALUE <cmd>` passes a token. The job host keeps the value in the job's folder until cleanup.
+- **Shards.** Heavy sets no shard index. The PR gate splits only `test_*.py`, `*.test.js` and `*.test.mjs` files, picked by what the diff reaches through imports. It runs only the checks whose `when` matches the diff, and every check when none matches. `heavy gate` on this machine runs every check, leaves out that test split, and reuses no verdict.
+- **Queue.** In `order` mode, `ciq` sorts waiting jobs by lane (hotfix, revert, gate, release, batch, work), then by age. There is no quota per person.
+
 ## What Heavy does not do
 
-- **No build-output cache.** Heavy shares no build outputs between jobs and is no remote cache for Bazel or Nx.
+- **No build-output cache.** Heavy keeps no build-output cache and is no remote cache for Bazel or Nx. A reused copy of a work tree can still hold the outputs of the last job.
 - **No split of a batch suite.** A batch suite runs as one job on one host.
 - **No PR gate outside GitHub.** The PR gate and its enrollment need GitHub and `gh`.
 - **No sandbox, no Windows hosts.** A job can do what its user can, on a Linux or macOS host ([Security](#security)).
