@@ -23,3 +23,4 @@ check-host-add-again	heavy host add
 19-heavy-demo	heavy demo
 20-factory-help	python3 dashboard/factory/server.py --help
 21-gate	mkdir -p /tmp/toyapp && cd /tmp/toyapp && git init -q && printf 'test:\n\t@echo toy tests ok\n' > Makefile && heavy project add -- make test && heavy gate
+22-demo-fleet	sh examples/demo/fleet.sh

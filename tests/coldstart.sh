@@ -127,6 +127,11 @@ check "examples/demo/run.sh exits 0" [ "$(code 01-demo-run)" = 0 ]
 check "examples/demo/run.sh prints 12 lines or fewer ($run_lines)" [ "$run_lines" -le 12 ]
 check "examples/demo/run.sh prints no raw JSON lines ($json_lines)" [ "$json_lines" -eq 0 ]
 check 'examples/demo/batch.sh exits 0' [ "$(code 02-demo-batch)" = 0 ]
+fleet_picks() {
+  [ "$(code 22-demo-fleet)" = 0 ] && [ "$(wc -l < "$1" | tr -d ' ')" -le 12 ] &&
+    [ "$(grep -cE '^   [ab] \(compute class, ' "$1")" = 3 ] && ! grep -qi traceback "$1"
+}
+check 'examples/demo/fleet.sh exits 0 and prints three picks of simulated hosts in 12 lines or fewer' fleet_picks "$out/22-demo-fleet.out"
 check 'every path that examples/demo/batch.sh prints exists after it exits' [ "$(code check-batch-paths)" = 0 ]
 check 'dashboard/factory/server.py answers HTTP 200' grep -q '^200 ' "$out/15-factory.out"
 check "dashboard/factory/server.py starts with no error lines ($dash_errors)" [ "$dash_errors" -eq 0 ]
@@ -205,7 +210,7 @@ check 'after heavy project add writes a starter, heavy gate runs its check here 
   "$(code 21-gate)" "$out/21-gate.out"
 check "first-contact commands that exit 0: $passed of $total (at least $min_ok)" [ "$passed" -ge "$min_ok" ]
 if [ "$fail" != 0 ]; then
-  for label in 01-demo-run 02-demo-batch 06-heavy-noargs 08-heavy-version 09-heavy-status check-echo-before-add \
+  for label in 01-demo-run 02-demo-batch 22-demo-fleet 06-heavy-noargs 08-heavy-version 09-heavy-status check-echo-before-add \
     check-bin-heavy check-exit-before-add 11-host-add 12-heavy-echo 13-heavy-local-echo check-host-add-again \
     14-project-add 21-gate \
     15-factory 16-ciq-help 17-ciq-status 18-hooks-usage 19-heavy-demo check-batch-paths check-readme-try \

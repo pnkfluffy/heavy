@@ -38,7 +38,7 @@ cd ~/code/myapp && heavy project add -- make test && heavy gate   # writes .ci/f
 
 With no host added, `heavy <cmd>` runs here directly as your user, the same as typing the command yourself ([details](#before-you-add-a-machine)).
 
-**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,111 Python tests on x86_64 Ubuntu and on arm64 macOS. The suite also passes on ARM64 Linux (aarch64, as on a Raspberry Pi 5): Heavy is Python standard library and POSIX `sh`, with nothing to compile. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
+**Status: v0, no support promise.** I built Heavy for my own machines. Config and interfaces can change. Every PR runs 2,115 Python tests on x86_64 Ubuntu and on arm64 macOS. The suite also passes on ARM64 Linux (aarch64, as on a Raspberry Pi 5): Heavy is Python standard library and POSIX `sh`, with nothing to compile. Apache-2.0, so change any part of it. Fixes are welcome, and `sh tests/run.sh` runs the suite.
 
 ## What Heavy does
 
@@ -59,6 +59,8 @@ laptop$ heavy npm test
 ## Add machines (5 minutes)
 
 A fleet of two is this machine and one more over SSH, as in the sketch above. Heavy probes both and runs each job on the host with the most idle cores and enough free memory and disk.
+
+To watch the pick before you have a second machine, run `sh examples/demo/fleet.sh`. It runs the real `heavy where` against two simulated hosts, with no SSH and none of your Heavy config.
 
 ```sh
 heavy host add                              # this machine, host "local"

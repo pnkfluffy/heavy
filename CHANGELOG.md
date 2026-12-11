@@ -7,6 +7,10 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 
 ### Added
 
+- `sh examples/demo/fleet.sh` shows Heavy's host pick with no second machine. It runs the real `heavy where`, in a
+  temporary home, against two simulated hosts whose CPU load and Java check the demo sets: the pick follows the idle
+  cores, moves when the load moves, and follows `--needs java`. It refuses any SSH, rsync or network connection and
+  reads none of your Heavy config. `tests/coldstart.sh` runs it in an empty home.
 - `heavy host add` with no argument adds this machine even when no SSH server answers here. On a machine with no
   Heavy config, a failed check now adds this machine as a local-only host and exits 0 (was 1): `heavy <cmd>` then
   runs the command on this machine directly as the current user, with no SSH. `heavy host add` again
