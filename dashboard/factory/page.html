@@ -55,7 +55,7 @@ body:has(#empty:not([hidden])) :is(main,#opts,#age,#wasted){display:none!importa
 main{flex:1;position:relative;min-height:0}
 .view{display:none;position:absolute;inset:0}
 .view.on{display:flex;flex-direction:column}
-#vM iframe{border:0;width:100%;height:100%;display:block;background:var(--bg)}
+.view iframe{border:0;width:100%;height:100%;display:block;background:var(--bg)}
 .fresh.stale{color:var(--acc);font-weight:700}
 /* ---- summary line: counts, then the bottleneck, then the oldest job wait ---- */
 .sum{flex:none;display:flex;align-items:baseline;gap:1rem 3.2rem;padding:1.2rem 3rem .4rem;flex-wrap:wrap;white-space:nowrap}
@@ -360,6 +360,59 @@ svg .op{transform:scale(var(--k));stroke-width:calc(var(--sw,2.1) * 1px / var(--
 #tip{position:fixed;left:0;top:0;z-index:60;max-width:min(40rem,calc(100vw - 1.6rem));background:#2a2d35;border:1px solid #3d414c;color:var(--txt);font-size:1.5rem;line-height:1.35;padding:.6rem .9rem;border-radius:.7rem;box-shadow:0 .6rem 2rem #000b;pointer-events:none;white-space:normal}
 #tip[hidden]{display:none}
 #tip b{font-weight:650}
+/* ---- the gate on the Factory view: its numbers, each verdict as a bar, each machine's speed ---- */
+.gs{flex:none;display:flex;align-items:stretch;gap:1rem 3.6rem;margin:.8rem 3rem 0;padding:1rem 1.8rem;background:var(--card);border:1px solid var(--line);border-radius:1.2rem;min-height:8.6rem}
+.gs[hidden]{display:none}
+.gs .gh{display:flex;flex-direction:column;justify-content:center;gap:.3rem;text-decoration:none;color:var(--txt)}
+.gs .gh b{font-size:2.2rem;font-weight:700;letter-spacing:-.03rem}
+.gs .gh span{font-size:1.4rem;color:var(--dim);white-space:nowrap}
+.gs .gh:hover b{text-decoration:underline}
+.gs .gk{display:flex;flex-direction:column;justify-content:center;gap:.4rem;white-space:nowrap}
+.gs .gk b{font-size:2.8rem;font-weight:700;letter-spacing:-.06rem;line-height:1}
+.gs .gk span{font-size:1.4rem;color:var(--dim)}
+.gs .gc{flex:1;min-width:26rem;display:flex;flex-direction:column;gap:.4rem;justify-content:center}
+.gs .gc .cap{display:flex;justify-content:space-between;gap:2rem;font-size:1.3rem;color:var(--faint);white-space:nowrap}
+.gs .gc .cap i{font-style:normal;display:inline-flex;align-items:center;gap:.5rem;margin-left:1.2rem}
+.gs .gc .cap i::before{content:"";width:.9rem;height:.9rem;border-radius:.2rem;background:var(--c)}
+.gs .gb{display:flex;align-items:flex-end;gap:.25rem;height:4.8rem;border-bottom:1px solid var(--line)}
+.gs .gb a{flex:1;max-width:1.8rem;min-width:.2rem;min-height:.4rem;border-radius:.3rem .3rem 0 0;background:var(--c);opacity:.82}
+.gs .gb a.cut{border-top:.3rem double var(--bg)}
+.gs .gb a:hover,.gs .gb a:focus-visible{opacity:1;outline:.2rem solid var(--ring);outline-offset:.1rem}
+.gs .gm{display:flex;flex-direction:column;justify-content:center;gap:.3rem;font-size:1.5rem;white-space:nowrap}
+.gs .gm div{display:flex;align-items:baseline;gap:1rem}
+.gs .gm b{min-width:10rem;font-weight:600}
+.gs .gm span{color:var(--dim)}
+.gs .gm .fast{color:#4cc38a}
+.gs .gm .cap{font-size:1.3rem;color:var(--faint)}
+#gtip{position:fixed;left:0;top:0;z-index:60;max-width:min(52rem,calc(100vw - 1.6rem));background:#2a2d35;border:1px solid #3d414c;color:var(--txt);font-size:1.5rem;line-height:1.4;padding:.7rem 1rem;border-radius:.7rem;box-shadow:0 .6rem 2rem #000b;pointer-events:none}
+#gtip[hidden]{display:none}
+#gtip b{font-weight:650}
+#gtip span{color:var(--dim)}
+/* ---- the page's own machines list, for a fleet with no Machines service ---- */
+.ml{flex:1;min-height:0;overflow:auto;padding:1.6rem 3rem 3rem}
+.ml .mn{margin:0 0 1.6rem;font-size:1.5rem;color:var(--dim);max-width:120rem}
+.ml .mg{display:grid;grid-template-columns:repeat(auto-fit,minmax(44rem,1fr));gap:1.6rem}
+.mc{background:var(--card);border:1px solid var(--line);border-radius:1.2rem;padding:1.4rem 1.8rem;display:flex;flex-direction:column;gap:1rem;min-width:0}
+.mc.off{opacity:.75}
+.mc .mt{display:flex;align-items:baseline;gap:1rem}
+.mc .mt b{font-size:2.4rem;font-weight:700;letter-spacing:-.03rem}
+.mc .mt em{font-style:normal;font-size:1.5rem;color:#4cc38a;font-weight:600}
+.mc.off .mt em{color:var(--acc)}
+.mc .mt span{font-size:1.4rem;color:var(--dim);margin-left:auto;white-space:nowrap}
+.mc .mr{display:grid;grid-template-columns:8rem minmax(0,1fr) 16rem;align-items:center;gap:1.2rem;font-size:1.5rem}
+.mc .mr>span:first-child{color:var(--dim)}
+.mc .mr>span:last-child{text-align:right;white-space:nowrap}
+.mc .mbar{height:.9rem;border-radius:.5rem;background:#2c3039;overflow:hidden}
+.mc .mbar i{display:block;height:100%;border-radius:.5rem;background:var(--txt)}
+.mc .mbar i.busy{background:var(--warn)}
+.mc .mbar i.high{background:var(--acc)}
+.mc .mf{display:flex;flex-wrap:wrap;gap:.4rem 2.4rem;font-size:1.5rem;color:var(--dim)}
+.mc .mf b{color:var(--txt);font-weight:600}
+.mc .mh{font-size:1.3rem;color:var(--faint);text-transform:uppercase;letter-spacing:.06rem;margin-top:.4rem}
+.mc .mj{display:flex;justify-content:space-between;gap:1.6rem;font-size:1.5rem}
+.mc .mj span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mc .mj span:last-child{color:var(--dim);white-space:nowrap}
+.mc .mj .fast{color:#4cc38a}
 .r.late .tm,.r.late .tm small{color:var(--acc)}
 .r.slow .tm,.r.slow .tm small{color:var(--warn)}
 .r.qrow .lb{color:var(--dim)}
@@ -478,7 +531,13 @@ body.paused *,body.paused *::after{animation-play-state:paused!important}
   .axis span[data-seconds="60"],.axis span[data-seconds="10800"]{display:none}
   main{position:static}
   .view{position:static}
-  #vM{height:calc(100vh - 12.6rem)}
+  #vM,#vG,#vL{height:calc(100vh - 12.6rem)}
+  .gs{flex-wrap:wrap;margin:.8rem 1.4rem 0}
+  .gs .gc .cap{flex-wrap:wrap;white-space:normal;gap:.2rem 2rem}
+  .gs .gc .cap i{margin:0 1.2rem 0 0}
+  .ml{padding:1.4rem}
+  .ml .mg{grid-template-columns:minmax(0,1fr)}
+  .mc .mr{grid-template-columns:7rem minmax(0,1fr) auto}
   .sum{padding:1.4rem 1.4rem .4rem;gap:.6rem 2rem;white-space:normal}
   .sum .n b{font-size:3.6rem}
   .sum .bn{font-size:2.2rem}
@@ -571,6 +630,8 @@ body.paused *,body.paused *::after{animation-play-state:paused!important}
     <button role="tab" data-tab="machines"><kbd>1</kbd><span>Machines</span></button>
     <button role="tab" data-tab="factory"><kbd>2</kbd><span>Factory</span></button>
     <button role="tab" data-tab="river"><kbd>3</kbd><span>Time river</span></button>
+    <button role="tab" data-tab="gate" title="The PR gate: verdicts, times, machines, what stopped it"><kbd>4</kbd><span>Gate</span></button>
+    <button role="tab" data-tab="logs" title="The gate's check logs, live"><kbd>5</kbd><span>Logs</span></button>
   </nav>
   <div id="opts">
     <div class="og" data-for="machines" id="ogMode"><span>View</span><div class="seg" role="group" aria-label="Machines view" data-opt="mode"><button data-v="min">Minimal</button><button data-v="max">Detailed</button></div></div>
@@ -583,12 +644,15 @@ body.paused *,body.paused *::after{animation-play-state:paused!important}
 <!--@FLEET-->
 <main>
 <section class="view" id="vM"></section>
-<section class="view" id="vA"><div class="sum" id="aSum"></div><svg id="aSvg" viewBox="0 0 1920 900" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Factory floor"></svg><div class="leg" id="aLeg"></div><div id="aList"></div></section>
+<section class="view" id="vA"><div class="sum" id="aSum"></div><div class="gs" id="aGate" hidden></div><svg id="aSvg" viewBox="0 0 1920 900" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Factory floor"></svg><div class="leg" id="aLeg"></div><div id="aList"></div></section>
 <section class="view" id="vC"><div class="sum" id="cSum"></div><div class="app" id="cApp"></div></section>
+<section class="view" id="vG"></section>
+<section class="view" id="vL"></section>
 </main>
 <div id="ghosts" aria-hidden="true"></div>
 <aside id="panel" role="dialog" aria-modal="true" aria-labelledby="pTitle"><div class="ph" id="pHead"></div><div class="pb" id="pBody"></div><div id="pKey"><div id="pKeyCard" class="kc" role="region" aria-label="Key: how to read this panel" hidden></div><button id="pKeyBtn" class="kb" type="button" aria-expanded="false" aria-controls="pKeyCard" aria-label="Key: how to read this panel" title="Key"></button></div></aside>
 <div id="tip" role="tooltip" hidden></div>
+<div id="gtip" role="tooltip" hidden></div>
 <script>
 const NM = /*@NAMES*/null || {};   // neutral name -> this installation's name (the site file's names, injected)
 const nm = k => NM[k] || k;
@@ -1427,7 +1491,7 @@ function meters(h) {
   const cw = h.closed ? closeWords(h.closed, true) : null;
   const fl = h.closed ? `<div class="s">${sIc('closed', cw.d, 'h:' + h.id + ':closed', cw.warn ? WARN : null, cw.w)}<span${cw.warn ? ' style="color:var(--warn)"' : ''}>${esc(closeWords(h.closed).text)}</span></div>` :
     h.outside ? `<div class="s">${sIc('busy', 'busy outside the queue', 'h:' + h.id + ':busy')}</div>` : '';
-  return metricRows + fl + wr + (q ? `<div class="s">queue's estimate · no host data</div>` : '');
+  return metricRows + fl + wr + (q ? `<div class="s">${F.queue_source === 'local' ? `Heavy's probe${h.probe_age_s != null ? ' · ' + fmtMS(h.probe_age_s) + ' ago' : ''}` : "queue's estimate · no host data"}</div>` : '');
 }
 
 // ================= summary line (same order on both views) =================
@@ -1685,7 +1749,7 @@ function ciqRail() {
     return `<div class="qi${isLate(j) ? ' late' : ''}${lineOK(j.line) ? '' : ' nf'}" data-key="q:${esc(keyOf(j))}" data-st="${esc(j.station)}" data-job="${esc(keyOf(j))}" tabindex="0" role="button" aria-label="${esc(tip)}" title="${esc(tip)}" style="--a:${a};--b:${b}"><span>${esc(runText(j, false))}</span></div>`;
   });
   const more = wait.length - shown.length;
-  return `<aside class="ciq" aria-label="Queue"><div class="qh"><b>ciq</b><span>queue · lane</span><em>${wait.length}</em></div>` +
+  return `<aside class="ciq" aria-label="Queue"><div class="qh"><b>${F.queue_source === 'local' ? 'Heavy' : 'ciq'}</b><span>queue · lane</span><em>${wait.length}</em></div>` +
     `<div class="ql">${items.join('') || '<div class="qe">queue empty · ready</div>'}${more ? `<div class="qm" data-n="${more}">+${more} more</div>` : ''}</div></aside>`;
 }
 function fitQueue(app) {
@@ -3088,6 +3152,106 @@ function prPhone() {   // the phone: the same stages as one vertical list, each 
   return `<div class="vflow"><div class="ve">Agents</div>${stages.map(id => row(id) + (id === 'merge' ? row('revert') : '')).join('')}<div class="ve">Users</div></div>`;
 }
 
+// ================= the gate on the Factory view, and the page's own machines list =================
+// The gate's numbers are the Gate page's (/factory/gate, 7 days). They are read again when a verdict is added: the
+// page object's gate_stamp changes then. A fleet whose gate never ran has none, and the strip stays hidden.
+let G = null, gateStamp = null, gateBusy = false;
+async function gateLoad() {
+  if (gateBusy) return;
+  gateBusy = true;
+  try {
+    const r = await fetch('/factory/gate?days=7', { cache: 'no-store' });
+    if (r.ok) { G = await r.json(); if (tab === 'factory') paintGate(); if (tab === 'machines') machines(); }
+  } catch (e) { } finally { gateBusy = false; }
+}
+function gateWatch() {
+  if (!F || !('gate_stamp' in F) || F.gate_stamp === gateStamp) return;
+  gateStamp = F.gate_stamp;
+  gateLoad();
+}
+const GATE_KIND = { passed: [GOOD, 'passed'], retried: [WARN, 'passed on retry'], change: [ACC, 'a check failed'], ci: [INFRA, 'stopped by the CI machine'] };
+function gateSecs(s) {
+  if (s == null) return '—';
+  if (s < 90) return Math.round(s) + ' s';
+  if (s < 5400) return Number((s / 60).toFixed(s < 600 ? 1 : 0)) + ' min';
+  return Number((s / 3600).toFixed(1)) + ' h';
+}
+const gateRepo = r => { const it = (G.repos || []).find(x => x.id === (r.repo || '.')); return String(it ? it.label : r.repo || '').split('/').pop(); };
+const gateTarget = r => `${gateRepo(r)} · ${r.pr != null ? 'PR ' + r.pr : r.label || String(r.sha || '').slice(0, 7)}`;
+function gateTipHTML(r) {
+  const [, word] = GATE_KIND[r.kind] || GATE_KIND.ci;
+  const ran = (r.checks || []).filter(c => !c.reused), kept = (r.checks || []).length - ran.length;
+  const hosts = [...new Set(ran.map(c => c.host).filter(Boolean))];
+  const when = new Date(r.at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return `<b>${esc(gateTarget(r))}</b> — ${esc(word)}${r.code ? ' · ' + esc(r.code) : ''}<br>` +
+    `<b>${gateSecs(r.total_s)}</b> ${r.wait_s != null ? `from push: ${gateSecs(r.wait_s)} before the gate started, ${gateSecs(r.wall_s)} of checks` : "from the gate's start"}<br>` +
+    (ran.length ? `<span>${ran.map(c => `${esc(c.id)} ${gateSecs(c.seconds)}${c.verdict === 'pass' ? '' : ' ✕'}`).join(' · ')}${kept ? ` · ${kept} kept` : ''}</span><br>` : '') +
+    `<span>${hosts.length ? 'on ' + esc(hosts.join(', ')) + ' · ' : ''}${esc(when)}</span>`;
+}
+const gateSpeed = m => m.times == null ? '' : m.times <= 1 ? '<span class="fast">fastest</span>' : `<span>${m.times}× slower</span>`;
+function paintGate() {
+  const el = document.getElementById('aGate'), t = G && G.timing, rows = (G && G.timeline) || [];
+  if (!t || !rows.length) { el.hidden = true; return; }
+  const kpi = id => (G.kpis.find(k => k.id === id) || {}).value;
+  const cap = Math.max(60, 3 * (t.median_s || 0));
+  const bars = rows.map((r, i) => {
+    const h = Math.max(6, Math.round(100 * Math.min(1, (r.total_s || 0) / cap)));
+    return `<a href="#gate:repo=${encodeURIComponent(r.repo || '.')}" data-g="${i}" class="${r.total_s > cap ? 'cut' : ''}" style="--c:${(GATE_KIND[r.kind] || GATE_KIND.ci)[0]};height:${h}%" aria-label="${esc(gateTarget(r))}: ${esc((GATE_KIND[r.kind] || GATE_KIND.ci)[1])}, ${gateSecs(r.total_s)}"></a>`;
+  }).join('');
+  const ms = ((G.machines && G.machines.hosts) || []).slice(0, 4);
+  const html = `<a class="gh" href="#gate"><b>Gate</b><span>${G.days} days · open ›</span></a>` +
+    `<div class="gk"><b>${gateSecs(t.median_s)}</b><span>${t.from_push ? 'push → status, median' : "gate's start → status, median"}</span></div>` +
+    `<div class="gk"><b>${kpi('pass_rate') == null ? '—' : kpi('pass_rate') + '%'}</b><span>verdicts green</span></div>` +
+    `<div class="gk"><b>${kpi('verdicts') ?? '—'}</b><span>verdicts</span></div>` +
+    `<div class="gc"><div class="cap"><span>each verdict, ${t.from_push ? 'push → status' : "gate's start → status"} · newest right · scale ${gateSecs(cap)}</span><span>` +
+    Object.values(GATE_KIND).map(([c, w]) => `<i style="--c:${c}">${w}</i>`).join('') + `</span></div><div class="gb">${bars}</div></div>` +
+    (ms.length ? `<div class="gm"><div class="cap">machines · the same checks, median</div>${ms.map(m => `<div><b>${esc(m.host)}</b>${gateSpeed(m)}<span>${m.runs} runs</span></div>`).join('')}</div>` : '');
+  if (el.dataset.h !== html) { el.innerHTML = html; el.dataset.h = html; }
+  el.hidden = false;
+}
+const GTIP = document.getElementById('gtip');
+function gateTipAt(a) {
+  const r = G && G.timeline && G.timeline[+a.dataset.g];
+  if (!r) return;
+  GTIP.innerHTML = gateTipHTML(r);
+  GTIP.hidden = false;
+  const b = a.getBoundingClientRect(), gap = 8, w = GTIP.offsetWidth, h = GTIP.offsetHeight;
+  const x = Math.max(gap, Math.min(innerWidth - w - gap, b.left + b.width / 2 - w / 2));
+  const y = b.bottom + gap + h > innerHeight ? b.top - h - gap : b.bottom + gap;
+  GTIP.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px)`;
+}
+{
+  const el = document.getElementById('aGate');
+  el.addEventListener('mouseover', e => { const a = e.target.closest('[data-g]'); if (a) gateTipAt(a); else GTIP.hidden = true; });
+  el.addEventListener('mouseleave', () => { GTIP.hidden = true; });
+  el.addEventListener('focusin', e => { const a = e.target.closest('[data-g]'); if (a) gateTipAt(a); });
+  el.addEventListener('focusout', () => { GTIP.hidden = true; });
+}
+// A fleet with no Machines service (per-core CPU, network and temperature, pushed by an agent on each machine) still
+// has Heavy's own host probes: the machines as the Factory knows them, with what the gate measured on each.
+function ownMachines(v) {
+  const hs = (F.hosts || []).filter(h => h.src !== 'rented');
+  const gm = Object.fromEntries(((G && G.machines && G.machines.hosts) || []).map(m => [m.host, m]));
+  const checks = (G && G.machines && G.machines.checks) || [];
+  const bar = pct => `<div class="mbar"><i class="${pct > 85 ? 'high' : pct > 60 ? 'busy' : ''}" style="width:${Math.max(0, Math.min(100, pct || 0))}%"></i></div>`;
+  const card = h => {
+    const jobs = F.jobs.filter(j => j.state === 'running' && j.host === h.id), m = gm[h.id];
+    const mine = checks.map(c => [c, c.hosts.find(x => x.host === h.id)]).filter(([, x]) => x).slice(0, 5);
+    return `<div class="mc${h.online ? '' : ' off'}"><div class="mt"><b>${homeStar(h)}${esc(h.name)}</b><em>${h.online ? 'online' : 'offline'}</em>` +
+      `<span>${esc(h.online && h.probe_age_s != null ? 'probed ' + fmtMS(h.probe_age_s) + ' ago' : h.state_why || '')}</span></div>` +
+      `<div class="mr"><span>CPU</span>${bar(h.cpu_pct)}<span>${h.cpu_pct == null ? '—' : `${h.cpu_pct}%${h.cores ? ` · ${Number((h.cpu_busy || 0).toFixed(1))} of ${h.cores} cores` : ''}`}</span></div>` +
+      `<div class="mr"><span>Memory</span>${bar(h.mem_pct)}<span>${h.mem_pct == null ? '—' : h.mem_pct + '% used'}</span></div>` +
+      `<div class="mf">${h.load ? `<span>load <b>${h.load.map(x => x.toFixed(2)).join(' ')}</b></span>` : ''}${h.disk_free_gb != null ? `<span>disk <b>${Math.round(h.disk_free_gb)} GB</b> free</span>` : ''}` +
+      `<span><b>${jobs.length}</b> job${jobs.length === 1 ? '' : 's'} now</span></div>` +
+      (jobs.length ? `<div class="mh">Running now</div>${jobs.map(j => `<div class="mj"><span>${esc(j.caller || j.label)}</span><span>${fmtMS(j.ran_s || 0)}${j.usual_s ? ' of usually ' + fmtMS(j.usual_s) : ''}</span></div>`).join('')}` : '') +
+      (m ? `<div class="mh">In the gate · ${G.days} days</div><div class="mf"><span><b>${m.runs}</b> check runs</span><span><b>${m.share}%</b> of all</span><span><b>${gateSecs(m.seconds)}</b> of checks</span>${m.times == null ? '' : `<span>${m.times <= 1 ? '<b class="fast" style="color:#4cc38a">fastest</b> on the checks it shares' : `<b>${m.times}×</b> the fastest machine's time`}</span>`}</div>` : '') +
+      (mine.length ? mine.map(([c, x]) => `<div class="mj"><span>${esc(c.id)} · ${esc(String(c.repo || (G.repos.find(r => r.id === '.') || {}).label || '').split('/').pop())}</span><span${x.times === 1 && c.hosts.length > 1 ? ' class="fast"' : ''}>${gateSecs(x.median_s)} median · ${x.runs} runs${c.hosts.length > 1 ? (x.times === 1 ? ' · fastest' : ` · ${x.times}× slower`) : ''}</span></div>`).join('') : '') +
+      `</div>`;
+  };
+  const html = `<div class="ml"><p class="mn">Heavy's own probe of each machine, asked again every 20 s while this page is open, with what the gate measured on it. The Machines service (per-core CPU, network, temperature) is not set up on this fleet.</p><div class="mg">${hs.map(card).join('')}</div></div>`;
+  if (v.dataset.h !== html) { v.innerHTML = html; v.dataset.h = html; }
+  machSummary = `Machines · ${hs.filter(h => h.online).length} of ${hs.length} online`;
+}
 // ================= status icon tooltips (rule R112) =================
 // one tooltip for every icon: on hover, on keyboard focus, or on a tap (a tap keeps it open; a second tap, a tap elsewhere
 // or Esc closes it). A refresh rebuilds the rows: the tooltip and the focus move to the same icon in the new rows.
@@ -3156,7 +3320,7 @@ document.addEventListener('click', e => {
 document.addEventListener('scroll', e => { if (e.target !== TIP && tipEl && document.contains(tipEl)) tipAt(tipEl); }, true);
 
 // ================= tabs and options =================
-const TABS = ['machines', 'factory', 'river'];
+const TABS = ['machines', 'factory', 'river', 'gate', 'logs'];
 const projectFilter = document.getElementById('projectFilter');
 const projectSummary = projectFilter.querySelector('summary');
 const projectOptions = document.getElementById('projectOptions');
@@ -3211,15 +3375,55 @@ document.addEventListener('click', e => {
 });
 let tab = null;
 function setHash() {
+  if (tab in EMB) {
+    const h = '#' + tab + (EMB[tab] ? ':' + EMB[tab] : '');
+    if (location.hash !== h) history.replaceState(null, '', h);
+    return;
+  }
   const view = tab === 'factory' && prView() ? 'view=prs' : '';
   const h = panel?.job ? jobHash(panel.st, panel.job, tab) : panel?.pr ? `#factory:pr?${view}&pr=${encodeURIComponent(panel.pr)}` :
     '#' + tab + (panel ? ':' + (panel.st ? panel.st : 'host=' + encodeURIComponent(panel.host)) : '') + (view ? '?' + view : '');
   if (location.hash !== h) history.replaceState(null, '', h);
 }
+// The Gate and Logs tabs: each is its own page (gate.html, logs.html) in a frame, there while its tab is shown.
+// The page tells this one its state (a repository, a period, a filter, an open log), and the address keeps it after
+// the tab's name: #gate:repo=…&days=30, #logs:check=lint&log=<name>. A hidden tab's frame is let go, which closes its
+// live streams: a browser opens six connections to one address, and each open stream holds one.
+const EMB = { gate: '', logs: '' }, EMB_VIEW = { gate: 'vG', logs: 'vL' }, EMB_SHOWN = {};
+function embedded(t) {
+  for (const k of Object.keys(EMB)) {
+    const v = document.getElementById(EMB_VIEW[k]);
+    if (k !== t) { v.textContent = ''; delete EMB_SHOWN[k]; continue; }
+    if (v.firstChild && EMB_SHOWN[k] === EMB[k]) continue;
+    v.textContent = '';
+    const f = document.createElement('iframe');
+    f.title = k === 'gate' ? 'Gate' : 'Logs';
+    f.src = `/${k}?embed=1${EMB[k] ? '&' + EMB[k] : ''}`;
+    f.addEventListener('load', () => { try { f.contentWindow.addEventListener('keydown', onKey); } catch (e) { } });
+    v.appendChild(f);
+    EMB_SHOWN[k] = EMB[k];
+  }
+}
+window.addEventListener('message', e => {
+  const d = e.data;
+  if (e.origin !== location.origin || !d || d.heavy !== 'state' || !(d.tab in EMB) || typeof d.q !== 'string' || d.q.length > 400) return;
+  const f = document.querySelector(`#${EMB_VIEW[d.tab]} iframe`);
+  if (!f || e.source !== f.contentWindow) return;
+  EMB[d.tab] = EMB_SHOWN[d.tab] = new URLSearchParams(d.q).toString();
+  if (tab === d.tab) setHash();
+});
 function frame() { return document.querySelector('#vM iframe'); }
 function machines() {
   const v = document.getElementById('vM');
-  if (v.firstChild) return;
+  if (F && F.machines_service === false) {   // no Machines service on this fleet: the page's own list
+    if (frame()) v.textContent = '';
+    document.getElementById('ogMode').dataset.for = 'none';
+    ownMachines(v);
+    return;
+  }
+  if (frame()) return;
+  v.textContent = '';
+  document.getElementById('ogMode').dataset.for = 'machines';
   const f = document.createElement('iframe');
   f.src = '/machines/'; f.title = 'Machines';
   f.addEventListener('load', () => {
@@ -3275,6 +3479,10 @@ function show(t, keepPanel) {
   document.getElementById('vM').classList.toggle('on', t === 'machines');
   document.getElementById('vA').classList.toggle('on', t === 'factory');
   document.getElementById('vC').classList.toggle('on', t === 'river');
+  document.getElementById('vG').classList.toggle('on', t === 'gate');
+  document.getElementById('vL').classList.toggle('on', t === 'logs');
+  embedded(t);
+  if (t in EMB) panel = null;
   if (!keepPanel) panel = null;
   if (!panel) document.getElementById('panel').classList.remove('on');
   if (t === 'machines') machines();
@@ -3291,7 +3499,7 @@ function onKey(e) {
   }
   if (e.key === 'Escape' && (tipFk || tipLabel)) { tipHide(); e.preventDefault(); return; }   // Esc closes the tooltip first; focus stays
   if (e.ctrlKey || e.metaKey || e.altKey || /input|textarea|select/i.test((e.target && e.target.tagName) || '')) return;
-  if (e.key >= '1' && e.key <= '3') { show(TABS[+e.key - 1]); e.preventDefault(); }
+  if (e.key >= '1' && e.key <= String(TABS.length)) { show(TABS[+e.key - 1]); e.preventDefault(); }
   else if (e.key === 'Escape' && panel && keyOpen) { toggleKey(false); document.getElementById('pKeyBtn').focus(); }
   else if (e.key === 'Escape' && panel) closePanel();
 }
@@ -3299,7 +3507,7 @@ document.addEventListener('keydown', onKey);
 document.getElementById('tabs').addEventListener('click', e => { const b = e.target.closest('button'); if (b) show(b.dataset.tab); });
 document.getElementById('tabs').addEventListener('keydown', e => {
   if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
-  const i = (TABS.indexOf(tab) + (e.key === 'ArrowRight' ? 1 : 2)) % 3;
+  const i = (TABS.indexOf(tab) + (e.key === 'ArrowRight' ? 1 : TABS.length - 1)) % TABS.length;
   show(TABS[i]); document.querySelector(`#tabs [data-tab="${TABS[i]}"]`).focus(); e.preventDefault();
 });
 // an animated status icon off screen (a scrolled list, a folded section) stops its loop; the tab hidden stops all
@@ -3317,12 +3525,13 @@ function render(fresh) {
   if (refreshProjectOptions()) paintOpts();
   const wasted = document.getElementById('wasted');
   const minutes = F.attempt_health?.wasted_job_minutes;
-  wasted.hidden = tab === 'machines' || minutes == null;
+  wasted.hidden = (tab !== 'factory' && tab !== 'river') || minutes == null;
   wasted.textContent = minutes == null ? '' : `wasted: ${minutes} job-minutes in the last hour`;
   const icF = document.activeElement && document.activeElement.matches && document.activeElement.matches('.si') ? document.activeElement.dataset.fk : null;
   // a refresh rebuilds the view: keep keyboard focus on the same station or machine
   const ae = document.activeElement, fk = ae && ae.closest && ae.closest('.view') && (ae.dataset.st ? `[data-st="${ae.dataset.st}"]` : ae.dataset.host ? `[data-host="${ae.dataset.host}"]` : null);
-  if (tab === 'factory') renderA();
+  if (tab === 'factory') { renderA(); paintGate(); }
+  if (tab === 'machines') machines();
   if (tab === 'river') {
     const app = document.getElementById('cApp');
     const before = fresh ? null : snapRows(app);
@@ -3348,6 +3557,8 @@ function render(fresh) {
 function fromHash() {
   panel = null;
   opener = null;
+  const emb = /^(gate|logs)(?::(.*))?$/s.exec(location.hash.slice(1));
+  if (emb) { EMB[emb[1]] = new URLSearchParams(emb[2] || '').toString(); return emb[1]; }
   const [path, query] = location.hash.slice(1).split('?', 2);
   try {
     const [t, p] = decodeURIComponent(path).split(':');
@@ -3367,19 +3578,33 @@ show(fromHash() || (TABS.includes(stored) ? stored : (PHONE() ? 'river' : 'facto
 window.addEventListener('hashchange', () => show(fromHash() || tab, true));
 let rz = 0;
 window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { prevA = null; render(true); }, 150); });
+function take(obj) {
+  F = obj; gotAt = Date.now();
+  // rule R096: a tab opened before a deploy ran old code on new data (blank cells); load the new page
+  if (F.page_v && PAGE_V && F.page_v !== PAGE_V) { location.reload(); return; }
+  render();
+  gateWatch();
+}
 async function poll() {
-  if (document.hidden) return;
+  if (document.hidden || live) return;
   try {
     const r = await fetch('/factory/api', { cache: 'no-store' });
-    if (r.ok) {
-      F = await r.json(); gotAt = Date.now();
-      // rule R096: a tab opened before a deploy ran old code on new data (blank cells); load the new page
-      if (F.page_v && PAGE_V && F.page_v !== PAGE_V) { location.reload(); return; }
-      render();
-    }
+    if (r.ok) take(await r.json());
   } catch (e) { }
 }
+// Live: the server sends each new page object the moment it is built (a job starts, ends or moves); the 5 s poll
+// stays as the fallback while the stream is down, and the stream reconnects by itself.
+let live = false, stream = null;
+function connect() {
+  if (!window.EventSource || stream) return;
+  stream = new EventSource('/factory/stream');
+  stream.onmessage = e => { live = true; if (!document.hidden) { try { take(JSON.parse(e.data)); } catch (err) { } } };
+  stream.onerror = () => { live = false; };
+}
+connect();
+gateWatch();
 setInterval(poll, 5000);
+setInterval(gateLoad, 120000);   // the fallback when no page object says a verdict was added
 setInterval(() => { paintFresh(); tickBars(); watchIcons(); }, 1000);
 document.addEventListener('visibilitychange', () => {
   document.body.classList.toggle('paused', document.hidden);

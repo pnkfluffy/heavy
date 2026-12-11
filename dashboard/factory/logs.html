@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gate logs · Heavy</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<base target="_top">
+<script>
+// This page is the main page's Logs tab, in a frame (?embed). Opened by its own address it goes there, with its state.
+const EMBED = new URLSearchParams(location.search).has('embed');
+if (EMBED) document.documentElement.dataset.embed = '';
+else if (top === self) {
+  const q = new URLSearchParams(location.search);
+  if (location.hash.length > 1) q.set('log', decodeURIComponent(location.hash.slice(1)));
+  location.replace('/#logs' + (String(q) ? ':' + q : ''));
+}
+/* The main page keeps this page's state in its address, after the tab's name */
+function tell(state) {
+  const q = new URLSearchParams(Object.entries(state).filter(([, v]) => v));
+  if (EMBED && parent !== self) parent.postMessage({ heavy: 'state', tab: 'logs', q: String(q) }, location.origin);
+}
+</script>
+<link rel="stylesheet" href="/factory/ui.css">
+<style>
+  body { height: 100vh; display: grid; grid-template-rows: minmax(0, 1fr); }
+  .frame { display: grid; grid-template-columns: minmax(280px, 360px) 1fr; gap: 16px; padding: 16px 20px; min-height: 0; }
+  .side { display: flex; flex-direction: column; min-height: 0; padding: 0; overflow: hidden; }
+  .side .card-head { padding: 14px 16px 0; margin-bottom: 10px; }
+  .filters { display: flex; gap: 8px; padding: 0 16px 10px; border-bottom: 1px solid var(--line); }
+  .filters input { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--soft); border: 1px solid transparent; border-radius: 8px; padding: 5px 9px; }
+  .filters input:focus { outline: none; border-color: var(--blue); background: var(--card); }
+  #list { overflow: auto; }
+  #list button { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 10px; align-items: center; width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); background: none; color: inherit; font: inherit; padding: 10px 16px; cursor: pointer; }
+  #list button:hover { background: var(--soft); }
+  #list button[aria-current="true"] { background: var(--pick); }
+  #list .name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #list .meta { grid-column: 2 / 4; color: var(--mute); font-size: 12px; }
+  .view { display: flex; flex-direction: column; min-height: 0; padding: 0; overflow: hidden; }
+  #bar { display: flex; gap: 10px; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  #bar .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #bar label { margin-left: auto; color: var(--mute); display: flex; gap: 6px; align-items: center; white-space: nowrap; }
+  pre { flex: 1; margin: 0; padding: 14px 16px; overflow: auto; font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; background: var(--card); }
+  @media (max-width: 860px) { .frame { grid-template-columns: 1fr; grid-template-rows: 40vh 1fr; } }
+</style>
+</head>
+<body>
+<div class="frame">
+  <section class="card side" aria-label="Gate check logs">
+    <div class="card-head"><div><h2>Gate check logs</h2><p class="sub" id="count"></p></div></div>
+    <div class="filters"><input id="filter" type="search" placeholder="Filter by check or repository" aria-label="Filter logs"></div>
+    <div id="list"><p class="empty">No gate logs yet.</p></div>
+  </section>
+  <section class="card view" aria-label="Log">
+    <div id="bar"><span id="pill"></span><span class="title" id="state">Pick a log.</span><label><input type="checkbox" id="follow" checked> Follow</label></div>
+    <pre id="out" tabindex="0" aria-live="off"></pre>
+  </section>
+</div>
+<script>
+const list = document.getElementById('list'), out = document.getElementById('out'), state = document.getElementById('state');
+const follow = document.getElementById('follow'), filter = document.getElementById('filter'), pillBox = document.getElementById('pill');
+let current = null, source = null, rows = [];
+const ASKED = new URLSearchParams(location.search);
+filter.value = ASKED.get('check') || '';
+const tellState = () => tell({ check: filter.value.trim(), log: current });
+
+function ago(t) {
+  const s = Math.max(0, Date.now() / 1000 - t);
+  return s < 60 ? Math.round(s) + ' s ago' : s < 3600 ? Math.round(s / 60) + ' min ago' : s < 86400 ? Math.round(s / 3600) + ' h ago' : Math.round(s / 86400) + ' d ago';
+}
+function size(n) { return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' kB' : (n / 1048576).toFixed(1) + ' MB'; }
+function pill(r) {
+  const span = document.createElement('span');
+  let tone = '', word = 'No verdict';
+  if (r.live) { tone = 'info'; word = 'Running'; }
+  else if (r.verdict === 'pass') { tone = r.code ? 'warn' : 'good'; word = r.code ? 'Flaky' : 'Passed'; }
+  else if (r.verdict === 'fail') { tone = 'bad'; word = 'Failed'; }
+  else if (r.verdict === 'timeout') { tone = 'bad'; word = 'Timed out'; }
+  else if (r.verdict) { word = 'CI machine'; }
+  else if (r.exit != null) { tone = r.exit ? 'bad' : ''; word = 'Exit ' + r.exit; }
+  span.className = 'pill ' + tone;
+  span.textContent = word;
+  if (r.code) span.title = r.code;
+  else if (!r.live && !r.verdict) span.title = r.exit != null
+    ? 'The check ended. Its gate posts one verdict when all its checks have ended.'
+    : 'No output for 15 s and no verdict: a quiet step, or a gate that was stopped.';
+  return span;
+}
+
+function draw() {
+  const q = filter.value.trim().toLowerCase();
+  const shown = rows.filter(r => !q || (r.check + ' ' + r.repo).toLowerCase().includes(q));
+  document.getElementById('count').textContent = rows.filter(r => r.live).length + ' running · ' + shown.length + ' shown';
+  if (!shown.length) {
+    const p = document.createElement('p'); p.className = 'empty'; p.textContent = rows.length ? 'No log matches the filter.' : 'No gate logs yet.';
+    list.replaceChildren(p); return;
+  }
+  list.replaceChildren(...shown.map(r => {
+    const b = document.createElement('button');
+    b.setAttribute('aria-current', String(r.name === current));
+    const dot = document.createElement('span'); dot.className = 'dot' + (r.live ? ' live' : '');
+    const name = document.createElement('span'); name.className = 'name';
+    // the repository without its owner: the whole name pushed the check out of the row (the filter reads both)
+    name.textContent = (r.repo ? r.repo.split('/').pop() + ' · ' : '') + r.check + (r.attempt > 1 ? ' · attempt ' + r.attempt : '');
+    if (r.repo) name.title = r.repo + ' · ' + r.check;
+    const meta = document.createElement('span'); meta.className = 'meta';
+    meta.textContent = ago(r.modified) + ' · ' + size(r.bytes);
+    b.append(dot, name, pill(r), meta);
+    b.onclick = () => open(r.name);
+    return b;
+  }));
+}
+
+function take(list) {
+  rows = list;
+  draw();
+  const row = rows.find(r => r.name === current);
+  if (row) pillBox.replaceChildren(pill(row));
+  // nothing open yet: open the check that is running now, so a new gate shows up on its own
+  if (!current) { const running = rows.find(r => r.live && (!filter.value || r.check.includes(filter.value))); if (running) open(running.name); }
+}
+async function refresh() {
+  if (live) return;
+  try { take((await (await fetch('/factory/logs', { cache: 'no-store' })).json()).logs); } catch { return; }
+}
+// Live: the server sends the list the moment a check log starts, grows or ends; the poll is the fallback
+let live = false;
+if (window.EventSource) {
+  const changes = new EventSource('/factory/live');
+  changes.addEventListener('logs', e => { live = true; take(JSON.parse(e.data).logs); });
+  changes.onerror = () => { live = false; };
+  // the first event of each connection is the pages' version: a server restarted on new code sends another one
+  let version = null;
+  changes.addEventListener('version', e => { if (version && e.data !== version) location.reload(); version = e.data; });
+}
+
+function open(name) {
+  current = name;
+  if (source) source.close();
+  out.textContent = '';
+  state.textContent = name + ' · connecting';
+  tellState();
+  source = new EventSource('/factory/logs/stream?name=' + encodeURIComponent(name));
+  source.addEventListener('start', e => { const d = JSON.parse(e.data); out.textContent = ''; state.textContent = name + (d.cut ? ' · showing the end' : ''); });
+  source.addEventListener('chunk', e => {
+    const atEnd = out.scrollTop + out.clientHeight >= out.scrollHeight - 8;
+    out.append(JSON.parse(e.data));
+    if (follow.checked && atEnd) out.scrollTop = out.scrollHeight;
+  });
+  source.addEventListener('end', () => { state.textContent = name + ' · no new output'; source.close(); });
+  source.onerror = () => { if (source.readyState === EventSource.CLOSED) return; state.textContent = name + ' · reconnecting'; };
+  const row = rows.find(r => r.name === name);
+  if (row) pillBox.replaceChildren(pill(row));
+}
+
+filter.addEventListener('input', () => { draw(); tellState(); });
+refresh();
+setInterval(refresh, 3000);
+if (ASKED.get('log')) open(ASKED.get('log'));
+</script>
+</body>
+</html>

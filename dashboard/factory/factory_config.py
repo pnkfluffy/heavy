@@ -16,6 +16,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SAMPLE = os.environ.get("CIF_SAMPLE") == "1"
 if SAMPLE:
     os.environ["COMPUTE_SITE_CONFIG"] = str(ROOT / "config" / "site.example.json")
+    # The sample has no gate of its own, and reads no state of this machine: the Gate and Logs tabs (live_logs.py,
+    # gate_stats.py) get a state folder that is never there, so they show no verdict and no log of this home's gate.
+    os.environ["PR_GATE_STATE_DIR"] = str(ROOT / "examples" / "demo" / "no-gate-state")
 sys.path.insert(0, str(ROOT / "router"))
 import sys as _s, pathlib as _p; _s.path.append(str(next(d / "router" for d in _p.Path(__file__).resolve().parents if (d / "router" / "site_names.py").is_file()))); from site_names import T  # noqa: E402,E702  (real names: the site file's names)
 try:
@@ -131,6 +134,11 @@ def gate_job_labels(gate_repos, projects):
     every repository the gate serves except the first, this router's own."""
     return {row["project"]: project_name(row["project"], projects.get(row["project"], {}))
             for row in list(gate_repos.values())[1:]}
+
+
+def gate_default_repo():
+    """The repository whose gate state is at the top of the gate's state folder: the first one the gate serves."""
+    return next(iter(site_config.gate_repos()), "")
 
 
 PROJECTS = load_projects(site_config.enrolled())

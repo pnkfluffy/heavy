@@ -1,0 +1,63 @@
+/* The look of the Gate and Logs pages: white cards on a soft grey ground, thin borders, small grey labels over
+   large numbers, coloured pills for states. Light and dark follow the system; inside the main page's tabs
+   (<html data-embed>) the look is the dark one on the main page's ground, since that page is always dark. */
+:root {
+  color-scheme: light dark;
+  --ground: #f6f6f7; --card: #ffffff; --fg: #18181b; --mute: #71717a; --faint: #a1a1aa; --line: #e7e7ea;
+  --soft: #f1f1f3; --pick: #eef2ff;
+  --blue: #2f80ed; --green: #16a34a; --amber: #f59e0b; --red: #e5484d; --grey: #8b8d98; --violet: #8e4ec6;
+  --pink: #e93d82; --teal: #12a594;
+  --good-bg: #e9f8ee; --bad-bg: #fdecec; --warn-bg: #fff5e0; --info-bg: #eaf2fe; --grey-bg: #f0f0f3;
+  --radius: 12px;
+  /* charts (chart-kit.js): what tints fade toward, grid lines, the hover band, the tooltip */
+  --mix: #ffffff; --grid: #ececee; --grid-base: #e2e2e5; --axis: #8b8b91; --band: #0d0d12; --tip: #ffffff; --tip-line: #e4e4e6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #0f0f11; --card: #18181b; --fg: #ececee; --mute: #a1a1aa; --faint: #71717a; --line: #2a2a2f;
+    --soft: #222227; --pick: #1e2238;
+    --good-bg: #12301d; --bad-bg: #3a1618; --warn-bg: #3a2a0c; --info-bg: #13243f; --grey-bg: #26262b;
+    --mix: #18181b; --grid: #26262b; --grid-base: #333338; --axis: #8b8b91; --band: #ffffff; --tip: #1f1f23; --tip-line: #303036;
+  }
+}
+:root[data-embed] {
+  color-scheme: dark;
+  --ground: #0e0f12; --card: #17191e; --fg: #e9ebef; --mute: #a1a1aa; --faint: #71717a; --line: #262931;
+  --soft: #20232a; --pick: #1e2238;
+  --good-bg: #12301d; --bad-bg: #3a1618; --warn-bg: #3a2a0c; --info-bg: #13243f; --grey-bg: #26262b;
+  --mix: #17191e; --grid: #23262d; --grid-base: #30333b; --axis: #8b8b91; --band: #ffffff; --tip: #1f2127; --tip-line: #30333b;
+}
+:root[data-embed] .pill.warn { color: var(--amber); }
+* { box-sizing: border-box; }
+body { margin: 0; font: 13px/1.45 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--ground); color: var(--fg); -webkit-font-smoothing: antialiased; }
+a { color: inherit; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; min-width: 0; }
+.card h2 { font-size: 13px; font-weight: 600; margin: 0; }
+.card .sub { color: var(--mute); font-size: 12px; margin: 2px 0 0; }
+.card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 14px; }
+.num { font-variant-numeric: tabular-nums; }
+.pill { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; white-space: nowrap; background: var(--grey-bg); color: var(--mute); }
+.pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.pill.good { background: var(--good-bg); color: var(--green); }
+.pill.bad { background: var(--bad-bg); color: var(--red); }
+.pill.warn { background: var(--warn-bg); color: #b26b00; }
+.pill.info { background: var(--info-bg); color: var(--blue); }
+@media (prefers-color-scheme: dark) { .pill.warn { color: var(--amber); } }
+.pill.plain::before { display: none; }
+.seg { display: inline-flex; background: var(--soft); border-radius: 9px; padding: 2px; }
+.seg button { border: 0; background: none; color: var(--mute); font: inherit; padding: 4px 10px; border-radius: 7px; cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--card); color: var(--fg); font-weight: 600; box-shadow: 0 1px 2px rgb(0 0 0 / .08); }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: none; }
+.dot.live { background: var(--green); animation: pulse 1.2s infinite; }
+@keyframes pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .dot.live { animation: none; } }
+.empty { color: var(--mute); padding: 24px 0; text-align: center; }
+
+/* the tooltip card and the finish of HTML bars (the same as chart-kit.js's SVG bars) */
+.tip { position: absolute; z-index: 5; pointer-events: none; min-width: 160px; background: var(--tip); border: 1px solid var(--tip-line); border-radius: 10px; padding: 9px 12px; box-shadow: 0 8px 20px -4px rgb(13 13 18 / .08), 0 1px 2px rgb(13 13 18 / .05); }
+.tip-title { margin: 0 0 6px; font-size: 11px; color: var(--mute); }
+.tip-row { display: flex; align-items: center; gap: 8px; font-size: 12px; margin-top: 3px; }
+.tip-row .sw { width: 8px; height: 8px; border-radius: 3px; flex: none; }
+.tip-label { flex: 1; color: var(--mute); }
+.fin { background: linear-gradient(180deg, color-mix(in srgb, var(--c), #fff 13%), var(--c)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c), #000 22%), inset 0 1px 0 rgb(255 255 255 / .3), 0 1px 1.4px rgb(13 13 18 / .09); }
+svg .axis { fill: var(--axis); font-size: 11px; }

@@ -23,6 +23,13 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 - `python3 dashboard/factory/server.py --sample` serves the recorded sample fleet on the default port 43002. With
   no Heavy job logged on this machine, the dashboard page says so in one line and names that command, and so do
   the server's start text and, on a machine with no Heavy config, the `Dashboard:` line of `heavy`.
+- The dashboard is live with no `ciq`: it reads the running jobs from Heavy's own files and the hosts from
+  Heavy's probe cache (`"queue_source": "local"` in `/factory/api`), runs `heavy status` every 20 seconds while
+  a page is open, and pushes each change to the page (server-sent events). The Machines tab lists the hosts from
+  those probes when no Machines service answers. Tabs 4 and 5 are new: **Gate** shows the PR gate's verdicts
+  over 7, 14 or 30 days from `history.jsonl` (pass rate, time to a verdict, flaky passes, what stopped a gate,
+  where the checks ran, and what the runs would cost on hosted runners at list prices), and **Logs** lists the gate's
+  check logs and streams one as the check writes it. `/gate` and `/logs` open those tabs.
 - `heavy gate [--tree DIR] [--limit SECONDS]` runs the gate checks of a repository's `.ci/factory.json` on this
   machine, in the work tree as it is, with no SSH, GitHub or sandbox, and prints `gate green` (exit 0) or
   `gate red` (exit 1). It stops a check at `--limit` seconds (default 3600, the shortest limit of the PR gate), not

@@ -127,12 +127,14 @@ class EmptyFleet(Home):
         self.assertEqual(re.findall(r"^\d\d:\d\d:\d\d (.*)$", out, re.M),
                          ["listening on http://127.0.0.1:%d/" % dash.port])
 
-    def test_a_machine_with_a_job_log_shows_a_missing_queue_as_an_error(self):
+    def test_a_machine_with_a_job_log_and_no_queue_reads_heavys_own_files(self):
+        # with no ciq socket the running jobs and the hosts come from Heavy's own files (live_jobs.py,
+        # host_probes.py): a fleet with no queue installed is live, not an error
         self.write_jobs(job_row("a", time.time() - 100))
         dash = Dashboard(self, self.home)
         self.assertFalse(b'id="empty"' in dash.get("/")[1], "the page shows the empty state")
         api = dash.api()
-        self.assertEqual((api["fleet"], api["queue"]["ok"]), ("live", False))
+        self.assertEqual((api["fleet"], api["queue"]["ok"], api["queue_source"]), ("live", True, "local"))
 
     def test_an_installed_fleet_file_with_no_job_yet_shows_the_floor_under_one_note(self):
         live = self.home / ".config/compute"

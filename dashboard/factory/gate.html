@@ -1,0 +1,663 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gate · Heavy</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<base target="_top">
+<script>
+// This page is the main page's Gate tab, in a frame (?embed). Opened by its own address it goes there, with its state.
+const EMBED = new URLSearchParams(location.search).has('embed');
+if (EMBED) document.documentElement.dataset.embed = '';
+else if (top === self) {
+  const q = new URLSearchParams(location.search);
+  location.replace('/#gate' + (String(q) ? ':' + q : ''));
+}
+/* The main page keeps this page's state in its address, after the tab's name */
+function tell(state) {
+  const q = new URLSearchParams(Object.entries(state).filter(([, v]) => v));
+  if (EMBED && parent !== self) parent.postMessage({ heavy: 'state', tab: 'gate', q: String(q) }, location.origin);
+}
+</script>
+<link rel="stylesheet" href="/factory/ui.css">
+<script src="/factory/chart-kit.js"></script>
+<style>
+  main { max-width: 1280px; margin: 0 auto; padding: 20px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .intro { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+  .intro h1 { font-size: 18px; margin: 0; }
+  .intro p { margin: 2px 0 0; color: var(--mute); }
+  .intro > div { min-width: 0; }
+  .intro .side { display: flex; gap: 10px; align-items: center; color: var(--mute); font-size: 12px; flex-wrap: wrap; justify-content: flex-end; }
+  .intro .seg { flex-wrap: wrap; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  .kpi .label { color: var(--mute); font-size: 12px; display: flex; align-items: center; gap: 6px; }
+  .kpi .label::before { content: ""; width: 8px; height: 8px; border-radius: 3px; background: var(--c); }
+  .kpi .row { display: flex; align-items: baseline; gap: 8px; margin-top: 6px; }
+  .kpi .value { font-size: 24px; font-weight: 600; letter-spacing: -.02em; }
+  .chip { font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 6px; background: var(--grey-bg); color: var(--mute); }
+  .chip.good { background: var(--good-bg); color: var(--green); } .chip.bad { background: var(--bad-bg); color: var(--red); }
+  .kpi .note { color: var(--mute); font-size: 12px; margin-top: 2px; }
+  .kpi svg { display: block; margin-top: 12px; }
+  .two { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+  .halves { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .chart { position: relative; }
+  .legend { display: flex; gap: 12px; font-size: 12px; color: var(--mute); flex-wrap: wrap; align-items: center; }
+  .legend span::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 3px; margin-right: 5px; background: var(--c); vertical-align: 0; }
+  .legend span.ghost::before { background: repeating-linear-gradient(45deg, var(--soft) 0 2px, var(--line) 2px 4px); }
+  .legend span.dash::before { height: 0; width: 12px; border-top: 2px dashed var(--c); background: none; border-radius: 0; vertical-align: 3px; }
+  .donut { display: grid; place-items: center; position: relative; margin: 4px 0 12px; }
+  .donut .mid { position: absolute; text-align: center; pointer-events: none; }
+  .donut .mid b { display: block; font-size: 20px; }
+  .donut .mid span { color: var(--mute); font-size: 12px; }
+  .rows { display: grid; gap: 10px; }
+  .share { display: grid; grid-template-columns: 10px 1fr auto auto; gap: 8px; align-items: center; }
+  .share .sw { width: 8px; height: 8px; border-radius: 3px; background: var(--c); }
+  .share .n { color: var(--mute); }
+  .bar-row { display: grid; grid-template-columns: minmax(80px, 120px) 1fr 52px 136px; gap: 12px; align-items: center; }
+  .track { height: 10px; background: var(--soft); border-radius: 5px; }
+  .track i { display: block; height: 100%; border-radius: 5px; }
+  .bar-row .n { color: var(--mute); text-align: right; white-space: nowrap; }
+  .heat { display: grid; grid-template-columns: 34px repeat(24, 1fr); gap: 3px; align-items: center; }
+  .heat .day { color: var(--axis); font-size: 11px; }
+  .heat .cell { aspect-ratio: 1.25; border-radius: 4px; background: var(--soft); }
+  .heat .cell.on { background: linear-gradient(180deg, rgb(253 75 35 / calc(var(--a) * .86)), rgb(253 75 35 / var(--a))), var(--card); box-shadow: inset 0 0 0 1px rgb(202 60 28 / calc(.1 + var(--a) * .2)), inset 0 1px 0 rgb(255 255 255 / .4); }
+  .heat .cell:hover { outline: 2px solid var(--fg); outline-offset: 1px; }
+  .heat .hour { color: var(--axis); font-size: 10px; text-align: left; }
+  .scale { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--mute); }
+  .scale i { width: 14px; height: 10px; border-radius: 3px; background: rgb(253 75 35 / var(--a)); }
+  .cost { display: grid; grid-template-columns: 1fr 1.4fr; gap: 24px; }
+  .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px; }
+  .facts div { background: var(--soft); border-radius: 10px; padding: 10px 12px; }
+  .facts span { display: block; color: var(--mute); font-size: 12px; }
+  .facts b { font-size: 18px; }
+  .prov { display: grid; grid-template-columns: 110px 1fr 96px; gap: 10px; align-items: center; }
+  .prov .what { font-weight: 600; }
+  .prov .what small { display: block; color: var(--mute); font-weight: 400; font-size: 11px; }
+  .prov .usd { text-align: right; }
+  .prov .usd small { display: block; color: var(--mute); font-size: 11px; }
+  .prov .track { height: 14px; border-radius: 6px; }
+  .prov .track i { border-radius: 6px; min-width: 3px; }
+  .sources { color: var(--mute); font-size: 12px; margin: 14px 0 0; }
+  .sources a { color: var(--blue); }
+  .reason { display: grid; grid-template-columns: 10px 1fr auto; gap: 8px; align-items: center; }
+  .reason .line { grid-column: 2 / 4; height: 4px; background: var(--soft); border-radius: 2px; }
+  .reason .line i { display: block; height: 100%; border-radius: 2px; }
+  .reason .sw { width: 8px; height: 8px; border-radius: 3px; background: var(--c); }
+  .reason small { color: var(--mute); }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-weight: 500; color: var(--mute); font-size: 12px; padding: 0 8px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th.r, td.r { text-align: right; }
+  tr:last-child td { border-bottom: 0; }
+  td .checks { display: flex; gap: 4px; flex-wrap: wrap; }
+  td a { text-decoration: none; }
+  td a:hover { text-decoration: underline; }
+  .mute { color: var(--mute); }
+  .now { display: flex; gap: 10px; flex-wrap: wrap; }
+  .now a { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; align-items: center; text-decoration: none; background: var(--soft); border-radius: 10px; padding: 8px 12px; min-width: 170px; }
+  .now a:hover { background: var(--pick); }
+  .now b { font-weight: 600; }
+  .now small { grid-column: 2; color: var(--mute); font-variant-numeric: tabular-nums; }
+  .now .run-bar { grid-column: 1 / 3; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; margin-top: 4px; }
+  .now .run-bar i { display: block; height: 100%; border-radius: 2px; background: #fd4b23; transition: width 1s linear; }
+  .now .run-bar i.over { background: #e5484d; }
+  .live-tag { display: inline-flex; align-items: center; gap: 6px; }
+  .best { font-weight: 600; color: var(--green); }
+  .machines { display: grid; grid-template-columns: 1fr 1.7fr; gap: 28px; align-items: start; }
+  .host-row { display: grid; grid-template-columns: minmax(80px, 120px) 1fr auto; gap: 12px; align-items: center; }
+  .host-row .n { color: var(--mute); white-space: nowrap; }
+  .speed { display: grid; grid-template-columns: minmax(96px, 150px) 1fr; gap: 12px; align-items: center; }
+  .speed .name small { display: block; color: var(--mute); font-size: 11px; }
+  .speed .bars { display: grid; gap: 5px; }
+  .speed .line { display: grid; grid-template-columns: minmax(64px, 104px) 1fr 132px; gap: 10px; align-items: center; font-size: 12px; }
+  .speed .line .track { height: 8px; }
+  .speed .line .n { color: var(--mute); white-space: nowrap; }
+  .speed .line .n b { color: var(--fg); }
+  .more { color: var(--mute); font-size: 12px; }
+  /* narrow: one column that may shrink (a 1fr column is as wide as its widest child), and a wide table scrolls in its card */
+  @media (max-width: 960px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .two, .halves, .cost, .machines { grid-template-columns: minmax(0, 1fr); }
+    .cost > *, .machines > *, .wide { min-width: 0; overflow-x: auto; } .facts { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+</style>
+</head>
+<body>
+<main>
+  <div class="intro">
+    <div><h1>Gate</h1><p>How the PR gate is doing, what stops it, and what its runs would cost on hosted runners.</p></div>
+    <div class="side"><span class="live-tag"><span class="dot" id="live-dot"></span><span id="fresh"></span></span>
+      <div class="seg" id="repos" role="group" aria-label="Repository" hidden></div>
+      <div class="seg" id="period" role="group" aria-label="Period">
+        <button data-days="7" aria-pressed="true">7 days</button><button data-days="14" aria-pressed="false">14 days</button><button data-days="30" aria-pressed="false">30 days</button>
+      </div></div>
+  </div>
+
+  <section class="card" id="now-card">
+    <div class="card-head"><div><h2>Running now</h2><p class="sub" id="now-sub">Checks the gate is running, live</p></div><a class="sub" href="/#logs">Open logs</a></div>
+    <div class="now" id="now"></div>
+  </section>
+
+  <section class="kpis" id="kpis" aria-label="Key numbers"></section>
+
+  <section class="card">
+    <div class="card-head"><div><h2>Each verdict, from push to status</h2><p class="sub" id="each-sub"></p></div>
+      <div class="legend"><span class="ghost">Waiting to start</span><span style="--c:#18b170">Passed</span><span style="--c:#f3c83d">Passed on retry</span><span style="--c:#e5484d">Change failed</span><span style="--c:#8b8b91">CI machine</span><span class="dash" style="--c:#fd4b23">Median</span></div></div>
+    <div class="chart" id="each-box"><svg id="each" width="100%" height="230" role="img" aria-label="The time of each verdict"></svg></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><div><h2>Machines</h2><p class="sub" id="machines-sub"></p></div></div>
+    <div class="machines"><div class="rows" id="hosts"></div><div class="rows" id="speeds"></div></div>
+  </section>
+
+  <section class="two">
+    <div class="card">
+      <div class="card-head"><div><h2>Verdicts per day</h2><p class="sub" id="daily-sub"></p></div>
+        <div class="legend"><span style="--c:#18b170">Passed</span><span style="--c:#f3c83d">Passed on retry</span><span style="--c:#e5484d">Change failed</span><span style="--c:#8b8b91">CI machine</span><span class="ghost">Period before</span></div></div>
+      <div class="chart" id="daily-box"><svg id="daily" width="100%" height="260" role="img" aria-label="Verdicts per day"></svg></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><h2>Check time</h2><p class="sub">Where the gate's minutes go</p></div></div>
+      <div class="donut"><svg id="donut" width="170" height="170" viewBox="0 0 170 170" role="img" aria-label="Check time by check"></svg><div class="mid"><b class="num" id="donut-total"></b><span id="donut-label">check time</span></div></div>
+      <div class="rows" id="shares"></div>
+    </div>
+  </section>
+
+  <section class="halves">
+    <div class="card">
+      <div class="card-head"><div><h2>Time to verdict</h2><p class="sub" id="time-sub"></p></div>
+        <div class="legend"><span style="--c:#fd4b23">Median</span><span class="dash" style="--c:#fd4b23">90th percentile</span><span class="dash" style="--c:#a6a6a6">Median, period before</span></div></div>
+      <div class="chart" id="time-box"><svg id="time" width="100%" height="220" role="img" aria-label="Time to verdict per day"></svg></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><h2>When the gate runs</h2><p class="sub" id="heat-sub"></p></div>
+        <div class="scale" aria-hidden="true">Fewer<i style="--a:.15"></i><i style="--a:.4"></i><i style="--a:.65"></i><i style="--a:.95"></i>More</div></div>
+      <div class="chart" id="heat-box"><div class="heat" id="heat" role="img" aria-label="Gates by weekday and hour"></div></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><div><h2>What these runs would cost on hosted runners</h2><p class="sub" id="cost-sub"></p></div><span class="pill good plain" id="cost-save"></span></div>
+    <div class="cost">
+      <div>
+        <div class="facts" id="cost-facts"></div>
+        <div class="rows" id="cost-providers"></div>
+      </div>
+      <div>
+        <table><thead><tr><th>Check</th><th class="r">Runs</th><th class="r">Minutes</th><th class="r">CPUs</th><th class="r" id="th-mac">GitHub macOS</th><th class="r">GitHub Linux</th></tr></thead><tbody id="cost-checks"></tbody></table>
+      </div>
+    </div>
+    <p class="sources" id="cost-sources"></p>
+  </section>
+
+  <section class="halves">
+    <div class="card">
+      <div class="card-head"><div><h2>Pass rate by check</h2><p class="sub">Runs, and the median / 90th percentile time</p></div></div>
+      <div class="rows" id="checks"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><h2>What stopped the gate</h2><p class="sub" id="reasons-sub"></p></div><a class="sub" href="/#logs">All logs</a></div>
+      <div class="rows" id="reasons"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><div><h2>Recent verdicts</h2><p class="sub">Newest first; a check's pill opens its logs</p></div></div>
+    <div class="wide"><table><thead><tr><th>Status</th><th>Target</th><th>Checks</th><th>Code</th><th class="r">Time</th><th class="r">When</th></tr></thead><tbody id="recent"></tbody></table></div>
+  </section>
+</main>
+<script>
+const PALETTE = ['#4d98fe', '#fd4b23', '#18b170', '#f3c83d', '#ff72ab', '#8e4ec6', '#12a594', '#8b8b91'];
+const SERIES = [['passed', '#18b170', 'Passed'], ['retried', '#f3c83d', 'Passed on retry'], ['change', '#e5484d', 'Change failed'], ['ci', '#8b8b91', 'CI machine']];
+const KPI_COLORS = { verdicts: '#4d98fe', pass_rate: '#18b170', median_s: '#fd4b23', flaky: '#f3c83d' };
+const KIND = { passed: ['good', 'Passed'], retried: ['warn', 'Flaky'], change: ['bad', 'Failed'], ci: ['', 'CI machine'] };
+const CODE_COLORS = { 'HV-201': '#e5484d', 'HV-211': '#ff72ab', 'HV-221': '#f3c83d', 'HV-101': '#8b8b91', 'HV-102': '#8b8b91', 'HV-103': '#8e4ec6' };
+const PROVIDER_COLORS = { github_macos: '#4d98fe', github_linux: '#8e4ec6' };
+const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const KIND_COLORS = Object.fromEntries(SERIES.map(([k, c]) => [k, c]));
+const SHARES = 7;       // the Check time list names this many checks, then counts the rest
+const ASKED = new URLSearchParams(location.search);
+let days = [14, 30].includes(Number(ASKED.get('days'))) ? Number(ASKED.get('days')) : 7, repo = ASKED.get('repo');
+const tellState = () => tell({ repo, days: days === 7 ? null : days });
+
+function secs(s) {
+  if (s == null) return '–';
+  if (s < 90) return Math.round(s) + ' s';
+  if (s < 5400) return (s / 60).toFixed(s < 600 ? 1 : 0) + ' min';
+  return (s / 3600).toFixed(1) + ' h';
+}
+function usd(v) { return v == null ? '–' : '$' + (v < 100 ? v.toFixed(2) : Math.round(v).toLocaleString()); }
+function ago(t) {
+  const s = Math.max(0, Date.now() / 1000 - t);
+  return s < 60 ? 'just now' : s < 3600 ? Math.round(s / 60) + ' min ago' : s < 86400 ? Math.round(s / 3600) + ' h ago' : Math.round(s / 86400) + ' d ago';
+}
+function day(t) { return new Date(t * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); }
+function longDay(t) { return new Date(t * 1000).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }); }
+function niceStep(max, rows) { const raw = max / rows, mag = 10 ** Math.floor(Math.log10(raw || 1)); return [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= raw) || raw; }
+function timeStep(max) { return [15, 30, 60, 90, 120, 180, 300, 600, 900, 1800, 3600, 7200].find(s => s * 4 >= max) || Math.ceil(max / 14400) * 3600; }
+function hh(h) { return String(h).padStart(2, '0') + ':00'; }
+function clock(t) { return new Date(t * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); }
+function short(name) { return name.split('/').pop(); }
+/* A row's repository, named only while the page shows more than one */
+function repoName(id) {
+  if (!last || last.repo || last.repos.length < 2) return '';
+  const found = last.repos.find(r => r.id === (id || '.'));
+  return found ? short(found.label) : id;
+}
+function target(r) { const name = repoName(r.repo); return (name ? name + ' · ' : '') + (r.label || '') + (r.sha ? ' · ' + r.sha.slice(0, 7) : ''); }
+function checkColor(c) { return c.verdict === 'pass' ? (c.code ? '#f3c83d' : '#18b170') : c.code && c.code.startsWith('HV-1') ? '#8b8b91' : '#e5484d'; }
+
+/* The repository filter: every repository with a verdict, and All */
+function repoFilter(list) {
+  const node = document.getElementById('repos');
+  node.hidden = list.length < 2;
+  const button = (id, label, title) => {
+    const b = el('button', { 'aria-pressed': String((last.repo ?? null) === id), title, text: label });
+    b.addEventListener('click', () => {
+      repo = id;
+      tellState();
+      refresh();
+    });
+    return b;
+  };
+  node.replaceChildren(button(null, 'All', 'Every repository'), ...list.map(r => button(r.id, short(r.label), `${r.label}: ${r.verdicts} verdicts`)));
+}
+
+/* KPI tiles: value, change chip, and one capsule bar per day (the newest solid, the rest tinted) */
+function kpis(list) {
+  document.getElementById('kpis').replaceChildren(...list.map(k => {
+    const color = KPI_COLORS[k.id];
+    const value = k.value == null ? '–' : k.unit === 's' ? secs(k.value) : k.value + k.unit;
+    let chip = el('span', { class: 'chip', text: k.change == null ? 'new' : '±0' + k.change_unit });
+    if (k.change) {
+      const up = k.change > 0;
+      chip = el('span', { class: 'chip ' + (up === (k.good === 'up') ? 'good' : 'bad'), text: (up ? '↑ +' : '↓ ') + k.change + k.change_unit });
+    }
+    const width = 240, height = 34, n = k.spark.length, gap = n > 14 ? 2 : 4, w = (width - gap * (n - 1)) / n;
+    const max = Math.max(1, ...k.spark.filter(v => v != null));
+    const [defs, ids] = chartDefs({ k: color });
+    const svg = el('svg:svg', { viewBox: `0 0 ${width} ${height}`, width: '100%', height, preserveAspectRatio: 'none', 'aria-hidden': 'true' }, defs);
+    k.spark.forEach((v, i) => {
+      const h = v ? Math.max(4, (height - 2) * v / max) : 3;
+      svg.append(v ? bar(ids, { x: i * (w + gap), y: height - h, w, h, r: Math.min(3, w / 2), color, key: 'k', tint: i !== n - 1 })
+        : el('svg:rect', { x: i * (w + gap), y: height - 3, width: w, height: 3, rx: 1.5, style: 'fill: var(--soft)' }));
+    });
+    return el('div', { class: 'card kpi', style: '--c:' + color },
+      el('div', { class: 'label', text: k.label }),
+      el('div', { class: 'row' }, el('span', { class: 'value num', text: value }), chip),
+      el('div', { class: 'note', text: k.note }), svg);
+  }));
+}
+
+/* Verdicts per day: stacked rounded blocks with a 3px gap, the period before as a hatched tint bar behind */
+function daily(rows) {
+  const box = document.getElementById('daily-box'), svg = document.getElementById('daily');
+  const width = svg.clientWidth || 700, height = 260, left = 30, bottom = 24, top = 6, plot = height - bottom - top;
+  const totals = rows.map(r => SERIES.reduce((n, [k]) => n + r[k], 0));
+  const step = niceStep(Math.max(4, ...totals, ...rows.map(r => r.before)), 4), max = step * 4;
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  const [defs, ids] = chartDefs(Object.fromEntries(SERIES.map(([k, c]) => [k, c])));
+  const kids = [defs, gridLines(width, top, plot, 4, left, [0, 1, 2, 3, 4].map(i => String(step * i)))];
+  const slot = (width - left) / rows.length, w = Math.max(6, Math.min(34, slot * 0.62)), g = 3;
+  const band = el('svg:rect', { y: top, height: plot, rx: 6, style: 'fill: var(--band)', opacity: 0, 'pointer-events': 'none' });
+  kids.push(band);
+  const tip = box.tip || (box.tip = tipCard(box));
+  rows.forEach((r, i) => {
+    const x = left + slot * i + (slot - w) / 2;
+    if (r.before) {
+      const h = plot * r.before / max;
+      kids.push(bar(ids, { x, y: top + plot - h, w, h, r: 5, color: '#8b8b91', key: 'ci', tint: true, hatch: true, opacity: 0.8 }));
+    }
+    let y = top + plot;
+    SERIES.forEach(([k, c]) => {
+      if (!r[k]) return;
+      const h = Math.max(3, plot * r[k] / max - g);
+      y -= h;
+      kids.push(bar(ids, { x: x + 3, y, w: w - 6, h, r: 4, color: c, key: k }));
+      y -= g;
+    });
+    const every = Math.ceil(rows.length / 8);
+    if (i % every === 0 || i === rows.length - 1) kids.push(el('svg:text', { x: x + w / 2, y: height - 6, 'text-anchor': 'middle', class: 'axis', text: day(r.at) }));
+    const hit = el('svg:rect', { x: left + slot * i, y: top, width: slot, height: plot, fill: 'transparent' });
+    hit.addEventListener('mouseenter', () => {
+      band.setAttribute('x', left + slot * i + 2); band.setAttribute('width', slot - 4); band.setAttribute('opacity', 0.04);
+      const delta = r.before ? Math.round(100 * (totals[i] - r.before) / r.before) : null;
+      const scale = box.clientWidth / width;
+      tip.show(longDay(r.at) + ' · ' + totals[i] + ' verdicts' + (delta == null ? '' : ` (${delta >= 0 ? '+' : ''}${delta}% vs before)`),
+        [...SERIES.map(([k, c, label]) => ({ label, value: String(r[k]), color: c })), { label: 'Period before', value: String(r.before), color: soft('#8b8b91', 0.6) }],
+        (left + slot * (i + 1)) * scale, top + 60);
+    });
+    kids.push(hit);
+  });
+  svg.onmouseleave = () => { band.setAttribute('opacity', 0); tip.hide(); };
+  svg.replaceChildren(...kids);
+  const sum = totals.reduce((a, b) => a + b, 0), before = rows.reduce((a, r) => a + r.before, 0);
+  document.getElementById('daily-sub').textContent = `${sum} verdicts · ${before} in the ${days} days before`;
+}
+
+/* Each verdict that ran a check, oldest first: one bar from the push to the status. The hatched foot is the wait
+   before the gate started; the rest is its checks, in the verdict's colour. A bar past the scale is cut, with a notch. */
+function timeline(rows, parts) {
+  const box = document.getElementById('each-box'), svg = document.getElementById('each');
+  document.getElementById('each-sub').textContent = !rows.length ? 'No verdict ran a check in this period'
+    : (rows.length === 1 ? 'The newest verdict' : `The newest ${rows.length} verdicts`) + ` that ran a check · median ${secs(parts.median_s)}`
+      + (!parts.measured ? ' from the gate\'s start'
+        : parts.measured === parts.ran ? `: ${secs(parts.wait_median_s)} waiting to start, ${secs(parts.checks_median_s)} of checks`
+        : ` · the wait before the gate is known for ${parts.measured} of them: median ${secs(parts.wait_median_s)}`);
+  const width = svg.clientWidth || 1200, height = 230, left = 48, bottom = 22, top = 12, plot = height - bottom - top;
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  const tip = box.tip || (box.tip = tipCard(box));
+  if (!rows.length) { svg.replaceChildren(); return; }
+  const totals = rows.map(r => r.total_s ?? 0), sorted = [...totals].sort((a, b) => a - b);
+  // the scale fits the usual verdict: three quarters of them fill at most half of it, and a rare long one is cut
+  const usual = sorted[Math.min(sorted.length - 1, Math.floor(0.75 * sorted.length))];
+  const step = timeStep(Math.max(30, Math.min(sorted.at(-1), usual * 2.2))), max = step * 4;
+  const slot = (width - left) / Math.max(rows.length, 30), w = Math.max(3, Math.min(22, slot * 0.72));
+  const x = i => width - slot * (rows.length - i), tall = v => plot * Math.min(v, max) / max;
+  const [defs, ids] = chartDefs(KIND_COLORS);
+  const kids = [defs, gridLines(width, top, plot, 4, left, [0, 1, 2, 3, 4].map(i => secs(step * i)))];
+  const band = el('svg:rect', { y: top, height: plot, rx: 5, style: 'fill: var(--band)', opacity: 0, 'pointer-events': 'none' });
+  kids.push(band);
+  const every = Math.ceil(rows.length / 9);
+  let labelled = null;
+  rows.forEach((r, i) => {
+    const total = totals[i], color = KIND_COLORS[r.kind] || '#8b8b91', x0 = x(i) + (slot - w) / 2;
+    const all = Math.max(3, tall(total)), wait = Math.min(all - 2, tall(Math.min(r.wait_s || 0, total)));
+    kids.push(bar(ids, { x: x0, y: top + plot - all, w, h: all - wait - (wait > 2 ? 1.5 : 0), r: 3, color, key: r.kind }));
+    if (wait > 2) kids.push(bar(ids, { x: x0, y: top + plot - wait, w, h: wait, r: 3, color: '#8b8b91', key: 'ci', tint: true, hatch: true }));
+    if (total > max) kids.push(el('svg:path', { d: `M${x0 - 1} ${top + 8}l${w / 2 + 1} -4l${w / 2 + 1} 4`, fill: 'none', style: 'stroke: var(--card)', 'stroke-width': 2.5 }));
+    if (i % every === 0 && x0 > left + 20) {
+      const date = day(r.at);
+      kids.push(el('svg:text', { x: x0 + w / 2, y: height - 6, 'text-anchor': 'middle', class: 'axis', text: date === labelled ? clock(r.at) : date + ' ' + clock(r.at) }));
+      labelled = date;
+    }
+    const hit = el('svg:rect', { x: x(i), y: top, width: slot, height: plot, fill: 'transparent' });
+    hit.addEventListener('mouseenter', () => {
+      band.setAttribute('x', x(i) + 1); band.setAttribute('width', Math.max(2, slot - 2)); band.setAttribute('opacity', 0.05);
+      const lines = r.wait_s == null ? [{ label: 'Gate start to status', value: secs(r.total_s), color }]
+        : [{ label: 'Push to status', value: secs(r.total_s), color }, { label: 'Waiting to start', value: secs(r.wait_s), color: soft('#8b8b91', 0.5) },
+          { label: 'Checks', value: secs(r.wall_s), color }];
+      tip.show(target(r) + ' · ' + day(r.at) + ' ' + clock(r.at), [...lines, ...r.checks.map(c => ({ label: c.id + (c.host ? ' on ' + c.host : ''),
+        value: c.reused ? 'kept' : secs(c.seconds), color: checkColor(c) }))], (x(i) + slot) * box.clientWidth / width, top + 80);
+    });
+    kids.push(hit);
+  });
+  if (parts.median_s != null && parts.median_s <= max) {
+    const y = top + plot - tall(parts.median_s);
+    kids.push(el('svg:line', { x1: left, x2: width, y1: y, y2: y, stroke: '#fd4b23', 'stroke-width': 1.2, 'stroke-dasharray': '5 4', 'pointer-events': 'none' }));
+  }
+  svg.onmouseleave = () => { band.setAttribute('opacity', 0); tip.hide(); };
+  svg.replaceChildren(...kids);
+}
+
+/* Time to verdict: the median line over a soft area; the 90th percentile and the period before dashed */
+function timeChart(rows) {
+  const box = document.getElementById('time-box'), svg = document.getElementById('time');
+  document.getElementById('time-sub').textContent = 'Per day, ' + (last.timing.from_push ? 'from push to status' : 'from the gate\'s start to status');
+  const width = svg.clientWidth || 560, height = 220, left = 48, bottom = 24, top = 10, plot = height - bottom - top;
+  const values = rows.flatMap(r => [r.median_s, r.p90_s, r.before_median_s]).filter(v => v != null);
+  const step = timeStep(Math.max(60, ...values)), max = step * 4;
+  const color = '#fd4b23', span = width - left - 8;
+  const x = i => left + (rows.length > 1 ? i * span / (rows.length - 1) : span / 2);
+  const y = v => top + plot - plot * v / max;
+  const path = key => {
+    let d = '', open = false;
+    rows.forEach((r, i) => { if (r[key] == null) { open = false; return; } d += (open ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(r[key]).toFixed(1); open = true; });
+    return d;
+  };
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  const [defs, ids] = chartDefs({ a: color });
+  const kids = [defs, gridLines(width, top, plot, 4, left, [0, 1, 2, 3, 4].map(i => secs(step * i)))];
+  const known = rows.map((r, i) => [i, r.median_s]).filter(([, v]) => v != null);
+  if (known.length) {
+    const area = known.map(([i, v], j) => (j ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(v).toFixed(1)).join('') + `L${x(known.at(-1)[0])} ${top + plot}L${x(known[0][0])} ${top + plot}Z`;
+    kids.push(el('svg:path', { d: area, fill: `url(#${ids.area('a')})` }));
+  }
+  kids.push(el('svg:path', { d: path('before_median_s'), fill: 'none', style: 'stroke:' + soft('#8b8b91', 0.3), 'stroke-width': 1.4, 'stroke-dasharray': '4 4' }));
+  kids.push(el('svg:path', { d: path('p90_s'), fill: 'none', style: 'stroke:' + soft(color, 0.45), 'stroke-width': 1.4, 'stroke-dasharray': '4 4' }));
+  kids.push(el('svg:path', { d: path('median_s'), fill: 'none', stroke: color, 'stroke-width': 1.8, 'stroke-linejoin': 'round', style: `filter: drop-shadow(0 2px 3px ${mix(color, 0.5)}66)` }));
+  known.forEach(([i, v]) => kids.push(el('svg:circle', { cx: x(i), cy: y(v), r: 2.6, fill: color })));
+  const every = Math.ceil(rows.length / 6);
+  rows.forEach((r, i) => { if (i % every === 0 || i === rows.length - 1) kids.push(el('svg:text', { x: x(i), y: height - 6, 'text-anchor': i === rows.length - 1 ? 'end' : i === 0 ? 'start' : 'middle', class: 'axis', text: day(r.at) })); });
+  const cross = el('svg:g', { opacity: 0, 'pointer-events': 'none' });
+  kids.push(cross);
+  const tip = box.tip || (box.tip = tipCard(box));
+  svg.onmousemove = e => {
+    const rect = svg.getBoundingClientRect(), px = (e.clientX - rect.left) * width / rect.width;
+    const i = Math.max(0, Math.min(rows.length - 1, Math.round((px - left) / (span / Math.max(1, rows.length - 1)))));
+    const r = rows[i], v = r.median_s;
+    cross.replaceChildren(
+      el('svg:rect', { x: x(i) - 10, y: v == null ? top : y(v), width: 20, height: v == null ? plot : top + plot - y(v), fill: color, opacity: 0.07, rx: 4 }),
+      el('svg:line', { x1: x(i), x2: x(i), y1: top, y2: top + plot, stroke: color, 'stroke-dasharray': '2 3' }),
+      el('svg:line', { x1: x(i) - 6, x2: x(i) + 6, y1: top + plot, y2: top + plot, stroke: color, 'stroke-width': 2, 'stroke-linecap': 'round' }),
+      ...(v == null ? [] : [el('svg:circle', { cx: x(i), cy: y(v), r: 4.5, style: 'fill: var(--card)', stroke: color, 'stroke-width': 2 })]));
+    cross.setAttribute('opacity', 1);
+    tip.show(longDay(r.at), [{ label: 'Median', value: secs(r.median_s), color }, { label: '90th percentile', value: secs(r.p90_s), color: soft(color, 0.45) },
+      ...(r.wait_median_s == null ? [] : [{ label: 'Of the median, waiting to start', value: secs(r.wait_median_s), color: soft('#8b8b91', 0.5) }]),
+      { label: 'Median, before', value: secs(r.before_median_s), color: soft('#8b8b91', 0.3) }], x(i) * rect.width / width, 40);
+  };
+  svg.onmouseleave = () => { cross.setAttribute('opacity', 0); tip.hide(); };
+  svg.replaceChildren(...kids);
+}
+
+/* When the gate runs: weekday x hour tiles, deeper orange for more gates */
+function heat(grid) {
+  const box = document.getElementById('heat-box'), node = document.getElementById('heat');
+  const max = Math.max(1, ...grid.flat().map(c => c.runs));
+  const tip = box.tip || (box.tip = tipCard(box));
+  let best = null;
+  const kids = [];
+  grid.forEach((hours, d) => {
+    kids.push(el('span', { class: 'day', text: WEEKDAYS[d] }));
+    hours.forEach((c, h) => {
+      if (!best || c.runs > best.runs) best = { ...c, d, h };
+      const cell = el('div', { class: 'cell' + (c.runs ? ' on' : ''), style: c.runs ? '--a:' + (0.14 + 0.82 * c.runs / max).toFixed(2) : null });
+      cell.addEventListener('mouseenter', () => tip.show(`${WEEKDAYS[d]} ${hh(h)}–${hh(h + 1)}`,
+        [{ label: 'Gates', value: String(c.runs), color: '#fd4b23' }, { label: 'Not green', value: String(c.failed), color: '#e5484d' }],
+        cell.offsetLeft + cell.offsetWidth, cell.offsetTop));
+      cell.addEventListener('mouseleave', () => tip.hide());
+      kids.push(cell);
+    });
+  });
+  kids.push(el('span'));
+  for (let h = 0; h < 24; h++) kids.push(el('span', { class: 'hour', text: h % 6 === 0 ? String(h).padStart(2, '0') : '' }));
+  node.replaceChildren(...kids);
+  document.getElementById('heat-sub').textContent = best && best.runs
+    ? `Busiest: ${WEEKDAYS[best.d]} ${hh(best.h)}, ${best.runs} gates · the dashboard machine's clock` : 'No gates in this period';
+}
+
+/* Check time: a donut of finished segments; hover one to read it in the middle */
+function donut(checks) {
+  const svg = document.getElementById('donut'), total = checks.reduce((n, c) => n + c.seconds, 0);
+  const r = 68, len = 2 * Math.PI * r;
+  const [defs, ids] = chartDefs(Object.fromEntries(checks.map((c, i) => [i, PALETTE[i % PALETTE.length]])));
+  const kids = [defs, el('svg:circle', { cx: 85, cy: 85, r, fill: 'none', style: 'stroke: var(--soft)', 'stroke-width': 18 })];
+  const mid = document.getElementById('donut-total'), label = document.getElementById('donut-label');
+  const reset = () => { mid.textContent = total ? secs(total) : '–'; label.textContent = 'check time'; };
+  let at = 0;
+  checks.forEach((c, i) => {
+    const part = total ? c.seconds / total : 0;
+    if (part <= 0) return;
+    const gap = checks.length > 1 ? Math.min(5, len * part / 3) : 0;
+    const seg = el('svg:circle', { cx: 85, cy: 85, r, fill: 'none', stroke: `url(#${ids.grad(i)})`, 'stroke-width': 18,
+      'stroke-dasharray': `${Math.max(0.5, len * part - gap)} ${len}`, 'stroke-dashoffset': -at, transform: 'rotate(-90 85 85)' });
+    seg.addEventListener('mouseenter', () => { mid.textContent = c.share + '%'; label.textContent = c.id + ' · ' + secs(c.seconds); seg.setAttribute('stroke-width', 22); });
+    seg.addEventListener('mouseleave', () => { reset(); seg.setAttribute('stroke-width', 18); });
+    kids.push(seg);
+    at += len * part;
+  });
+  svg.replaceChildren(...kids);
+  reset();
+  const rest = checks.slice(SHARES), restSeconds = rest.reduce((n, c) => n + c.seconds, 0);
+  document.getElementById('shares').replaceChildren(...(checks.length ? [...checks.slice(0, SHARES).map((c, i) => el('div', { class: 'share', style: '--c:' + PALETTE[i % PALETTE.length] },
+    el('span', { class: 'sw' }), el('span', { text: c.id }), el('span', { class: 'n num', text: secs(c.seconds) }), el('b', { class: 'num', text: c.share + '%' }))),
+    ...(rest.length ? [el('div', { class: 'share', style: '--c: var(--line)', title: rest.map(c => `${c.id} ${secs(c.seconds)}`).join(', ') },
+      el('span', { class: 'sw' }), el('span', { class: 'mute', text: `${rest.length} more ${rest.length === 1 ? 'check' : 'checks'}` }), el('span', { class: 'n num', text: secs(restSeconds) }),
+      el('b', { class: 'num', text: (total ? Math.round(1000 * restSeconds / total) / 10 : 0) + '%' }))] : [])]
+    : [el('p', { class: 'empty', text: 'No checks in this period.' })]));
+}
+
+/* Machines: where the check runs went, and each check's median on each machine, the fastest first */
+const HOST_COLORS = ['#4d98fe', '#fd4b23', '#18b170', '#8e4ec6', '#f3c83d', '#12a594', '#ff72ab', '#8b8b91'];
+function machines(card) {
+  const colors = Object.fromEntries(card.hosts.map((h, i) => [h.host, HOST_COLORS[i % HOST_COLORS.length]]));
+  const runs = card.hosts.reduce((n, h) => n + h.runs, 0);
+  document.getElementById('machines-sub').textContent = runs
+    ? `Where the ${runs} check runs went, and each check's median on each machine: the whole check, with the copy there and back`
+    : 'No check ran on a machine in this period';
+  document.getElementById('hosts').replaceChildren(...(card.hosts.length ? card.hosts.map(h => el('div', { class: 'host-row', style: '--c:' + colors[h.host] },
+    el('b', { text: h.host }), el('div', { class: 'track' }, el('i', { class: 'fin', style: 'width:' + h.share + '%' })),
+    el('span', { class: 'n num', text: `${h.share}% · ${h.runs} ${h.runs === 1 ? 'run' : 'runs'} · ${secs(h.seconds)}` })))
+    : [el('p', { class: 'empty', text: 'No runs yet.' })]));
+  document.getElementById('speeds').replaceChildren(...card.checks.map(c => {
+    const slowest = Math.max(...c.hosts.map(h => h.median_s), 0.1), name = repoName(c.repo);
+    return el('div', { class: 'speed' },
+      el('span', { class: 'name' }, el('span', { text: c.id }), ...(name ? [el('small', { text: name })] : [])),
+      el('div', { class: 'bars' }, ...c.hosts.map(h => el('div', { class: 'line', style: '--c:' + (colors[h.host] || '#8b8b91'), title: `${h.runs} passing ${h.runs === 1 ? 'run' : 'runs'} · 90th percentile ${secs(h.p90_s)}` },
+        el('span', { class: 'mute', text: h.host }), el('div', { class: 'track' }, el('i', { class: 'fin', style: 'width:' + Math.max(2, 100 * h.median_s / slowest) + '%' })),
+        el('span', { class: 'n num' }, el('b', { text: secs(h.median_s) }), el('span', { text: c.hosts.length < 2 ? '' : h.times > 1.05 ? ` · ${h.times}× slower` : ' · fastest' }))))));
+  }));
+}
+
+/* The cost card: minutes and CPUs of the runs, each provider as a finished bar, then the cost per check */
+function cost(card) {
+  const providers = card.providers, top = Math.max(0.01, ...providers.map(p => p.usd));
+  document.getElementById('cost-sub').textContent =
+    `${card.runs} check runs on Heavy in the last ${days} days, each priced on the hosted runner with at least as many CPUs`;
+  document.getElementById('cost-facts').replaceChildren(
+    el('div', {}, el('span', { text: 'Minutes' }), el('b', { class: 'num', text: card.minutes.toLocaleString() })),
+    el('div', {}, el('span', { text: 'CPU minutes' }), el('b', { class: 'num', text: card.cpu_minutes.toLocaleString() })),
+    el('div', {}, el('span', { text: 'CPUs per run' }), el('b', { class: 'num', text: [...new Set(card.sizes.map(s => s.cpus))].sort((a, b) => a - b).join(' · ') || '–' }),
+      el('small', { class: 'mute', text: ' ' + [...new Set(card.sizes.map(s => s.os === 'darwin' ? 'macOS' : 'Linux'))].join(', ') })));
+  const heavy = el('div', { class: 'prov', style: '--c:#18b170' },
+    el('span', { class: 'what' }, el('span', { text: 'Heavy' }), el('small', { text: 'your machines' })),
+    el('div', { class: 'track' }),
+    el('span', { class: 'usd num' }, el('b', { text: '$0' }), el('small', { text: 'no hosted fee' })));
+  document.getElementById('cost-providers').replaceChildren(heavy, ...providers.map(p => el('div', { class: 'prov', style: '--c:' + PROVIDER_COLORS[p.id] },
+    el('span', { class: 'what' }, el('span', { text: p.label }), el('small', { text: p.id === 'github_macos' ? 'same OS as the runs' : 'Linux x64' })),
+    el('div', { class: 'track', title: p.note }, el('i', { class: 'fin', style: 'width:' + Math.max(1, 100 * p.usd / top) + '%' })),
+    el('span', { class: 'usd num' }, el('b', { text: usd(p.usd) }), el('small', { text: '≈ ' + usd(p.month_usd) + ' a month' })))));
+  const mac = providers.some(p => p.id === 'github_macos');
+  document.getElementById('th-mac').hidden = !mac;
+  document.getElementById('cost-checks').replaceChildren(...(card.checks.length ? card.checks.map(c => {
+    const cells = [['github_macos', c.github_macos], ['github_linux', c.github_linux]].filter(([k]) => mac || k !== 'github_macos');
+    const low = Math.min(...cells.map(([, v]) => v));
+    return el('tr', {}, el('td', { text: c.id }), el('td', { class: 'r num', text: String(c.runs) }), el('td', { class: 'r num', text: c.minutes.toLocaleString() }),
+      el('td', { class: 'r num', text: c.cpus.join(', ') }), ...cells.map(([, v]) => el('td', { class: 'r num' + (cells.length > 1 && v === low ? ' best' : ''), text: usd(v) })));
+  }) : [el('tr', {}, el('td', { colspan: 6, class: 'empty', text: 'No check ran on a Heavy host in this period.' }))]));
+  const most = providers.reduce((a, p) => Math.max(a, p.month_usd), 0);
+  const pill = document.getElementById('cost-save');
+  pill.textContent = most ? 'Hosted, this would be up to ' + usd(most) + ' a month' : '';
+  pill.hidden = !most;
+  const sizes = card.sizes.map(s => `${s.cpus} CPUs ${s.os === 'darwin' ? 'macOS' : 'Linux'} as ${Object.values(s.runners).join(' / ')}`).join('; ');
+  document.getElementById('cost-sources').replaceChildren(
+    el('span', { text: `List prices read ${card.prices_as_of}: ` }),
+    el('a', { href: card.sources.github, target: '_blank', rel: 'noopener', text: 'GitHub-hosted runners' }),
+    el('span', { text: `. Priced: ${sizes || 'no runs'}. GitHub bills each job by the minute, rounded up. Free minutes are left out (a public repository runs GitHub's standard runners free). A month is this period scaled to 30 days.` +
+      (card.unknown_minutes ? ` ${card.unknown_minutes} minutes ran on hosts without a CPU count in system.json and are priced at 2 CPUs.` : '') }));
+}
+
+function checkRows(checks) {
+  const sorted = [...checks].sort((a, b) => (a.pass_rate ?? 0) - (b.pass_rate ?? 0));
+  document.getElementById('checks').replaceChildren(...(sorted.length ? sorted.map(c => {
+    const rate = c.pass_rate ?? 0, color = rate >= 95 ? '#18b170' : rate >= 80 ? '#4d98fe' : rate >= 60 ? '#f3c83d' : '#e5484d';
+    return el('div', { class: 'bar-row', style: '--c:' + color },
+      el('span', { text: c.id }), el('div', { class: 'track' }, el('i', { class: 'fin', style: 'width:' + rate + '%' })),
+      el('b', { class: 'num', text: (c.pass_rate ?? '–') + '%' }),
+      el('span', { class: 'n num', title: 'runs · median / 90th percentile', text: `${c.runs} · ${secs(c.median_s)} / ${secs(c.p90_s)}` }));
+  }) : [el('p', { class: 'empty', text: 'No checks in this period.' })]));
+}
+
+function reasons(list) {
+  const total = list.reduce((n, r) => n + r.count, 0);
+  document.getElementById('reasons-sub').textContent = total + ' gates did not pass cleanly · ' + days + ' days';
+  document.getElementById('reasons').replaceChildren(...(list.length ? list.map(r => {
+    const worst = Object.entries(r.checks).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, n]) => `${k} ${n}`).join(', ');
+    return el('div', { class: 'reason', style: '--c:' + (CODE_COLORS[r.code] || '#8b8b91') },
+      el('span', { class: 'sw' }), el('span', {}, el('span', { text: r.title + ' ' }), el('small', { text: r.code + (worst ? ' · ' + worst : '') })),
+      el('b', { class: 'num', text: String(r.count) }),
+      el('div', { class: 'line' }, el('i', { class: 'fin', style: 'width:' + (100 * r.count / list[0].count) + '%' })));
+  }) : [el('p', { class: 'empty', text: 'Every gate passed cleanly.' })]));
+}
+
+function recent(rows) {
+  const body = document.getElementById('recent');
+  if (!rows.length) { body.replaceChildren(el('tr', {}, el('td', { colspan: 6, class: 'empty', text: 'No verdicts yet: the gate writes one line per verdict from now on.' }))); return; }
+  body.replaceChildren(...rows.map(r => {
+    const [tone, word] = KIND[r.kind] || ['', r.state];
+    const checks = el('div', { class: 'checks' }, ...r.checks.map(c => {
+      const t = c.verdict === 'pass' ? (c.code ? 'warn' : 'good') : c.code && c.code.startsWith('HV-1') ? '' : 'bad';
+      return el('a', { href: '/#logs:check=' + encodeURIComponent(c.id), class: 'pill ' + t,
+        title: `${c.id}: ${c.verdict}${c.seconds != null ? ', ' + secs(c.seconds) : ''}${c.host ? ' on ' + c.host : ''}${c.reused ? ' (kept from an earlier verdict)' : ''}`, text: c.id });
+    }));
+    const time = !r.ran ? el('td', { class: 'r mute', title: 'No check ran: the gate had each result for these files already', text: 'kept' })
+      : el('td', { class: 'r num', title: r.wait_s == null ? null : `${secs(r.wait_s)} waiting to start, ${secs(r.wall_s)} of checks`, text: secs(r.total_s) });
+    return el('tr', {},
+      el('td', {}, el('span', { class: 'pill ' + tone, text: word })),
+      el('td', { text: target(r) }), el('td', {}, checks),
+      el('td', { class: 'mute', text: r.code || '–' }), time,
+      el('td', { class: 'r mute', text: ago(r.at) }));
+  }));
+}
+
+/* Running now: one tile per check log the gate is writing, with its time against the check's median */
+let liveRows = [];
+function nowCard() {
+  const running = liveRows.filter(r => r.live);
+  const medians = Object.fromEntries((last?.checks || []).map(c => [c.id, c.median_s]));
+  const box = document.getElementById('now');
+  document.getElementById('now-sub').textContent = running.length
+    ? running.length + (running.length === 1 ? ' check' : ' checks') + ' running · updates as they write'
+    : 'Nothing running. A new gate shows here the moment its first check starts.';
+  box.replaceChildren(...running.map(r => {
+    const ran = r.started ? Math.max(0, Date.now() / 1000 - r.started) : null, usual = medians[r.check];
+    const width = ran != null && usual ? Math.min(100, 100 * ran / usual) : 0;
+    return el('a', { href: '/#logs:log=' + encodeURIComponent(r.name) },
+      el('span', { class: 'dot live' }), el('b', { text: (r.repo ? short(r.repo) + ' · ' : '') + r.check + (r.attempt > 1 ? ' · attempt ' + r.attempt : '') }),
+      el('small', { text: (ran != null ? secs(ran) : 'running') + (usual ? ' of usually ' + secs(usual) : '') }),
+      el('span', { class: 'run-bar' }, el('i', { class: ran > (usual || Infinity) ? 'over' : '', style: 'width:' + width + '%' })));
+  }));
+}
+
+let last = null;
+async function refresh() {
+  try {
+    const res = await fetch('/factory/gate?days=' + days + (repo ? '&repo=' + encodeURIComponent(repo) : ''), { cache: 'no-store' });
+    last = await res.json();
+    repo = last.repo;
+  } catch { document.getElementById('fresh').textContent = 'The dashboard is not answering'; return; }
+  draw();
+}
+function draw() {
+  if (!last) return;
+  repoFilter(last.repos);
+  kpis(last.kpis); daily(last.daily); timeline(last.timeline, last.timing); timeChart(last.daily); heat(last.heat); donut(last.checks);
+  machines(last.machines); cost(last.cost); checkRows(last.checks); reasons(last.reasons); recent(last.recent);
+  document.getElementById('fresh').textContent = 'Updated ' + new Date(last.at * 1000).toLocaleTimeString();
+}
+document.querySelectorAll('#period button').forEach(b => b.addEventListener('click', () => {
+  days = Number(b.dataset.days);
+  document.querySelectorAll('#period button').forEach(o => o.setAttribute('aria-pressed', String(o === b)));
+  tellState();
+  refresh();
+}));
+document.querySelectorAll('#period button').forEach(o => o.setAttribute('aria-pressed', String(Number(o.dataset.days) === days)));
+addEventListener('resize', () => { if (last) { daily(last.daily); timeline(last.timeline, last.timing); timeChart(last.daily); } });
+// Live: `gate` the moment a verdict is written, `logs` the moment a check log starts, grows or ends. The minute
+// poll is only the fallback while the stream is down; the stream reconnects by itself.
+const dot = document.getElementById('live-dot');
+if (window.EventSource) {
+  const changes = new EventSource('/factory/live');
+  changes.onopen = () => dot.classList.add('live');
+  changes.onerror = () => dot.classList.remove('live');
+  changes.addEventListener('gate', refresh);
+  changes.addEventListener('logs', e => { liveRows = JSON.parse(e.data).logs; nowCard(); });
+  // the first event of each connection is the pages' version: a server restarted on new code sends another one
+  let version = null;
+  changes.addEventListener('version', e => { if (version && e.data !== version) location.reload(); version = e.data; });
+}
+refresh();
+setInterval(refresh, 60000);
+setInterval(nowCard, 1000);
+</script>
+</body>
+</html>

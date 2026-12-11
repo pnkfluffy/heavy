@@ -30,6 +30,7 @@ ALLOWED_HOSTS = {
     "www.w3.org": "an SVG namespace, never fetched",
     "www.apple.com": "a property list DTD identifier, never fetched",
     "www.apache.org": "the licence text",
+    "docs.github.com": "GitHub's runner price page, a link on the Gate page's cost card, never fetched",
     "127.0.0.1": "this machine",
     "0.0.0.0": "this machine",
 }
