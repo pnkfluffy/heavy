@@ -4,9 +4,12 @@ MinimalFleet copies the code to a folder with an empty home and runs fleet_confi
 placement, heavy's first run, and the PR gate's settings there, each in its own process. The system file is in the
 checkout's config/ or in ~/.config/compute/. SystemDefaults checks the built-in keys on synthetic files: a partial
 routing.json keeps the never-sync lists, a host offer makes its class, and a set key keeps its value."""
+import contextlib
 import json
 import os
 import pty
+import resource
+import select
 import shutil
 import signal
 import socket
@@ -18,6 +21,26 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "router"))
 import system_config  # noqa: E402
+
+NOTICE = "[heavy] `%s` ran here directly as your user, with no SSH (no host added: `heavy host add`)\n"
+CATCH = """import signal, sys
+for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2, signal.SIGALRM):
+    signal.signal(number, lambda number, frame: (print(signal.Signals(number).name, flush=True), sys.exit(3)))
+print("ready", flush=True)
+while True:
+    signal.pause()
+"""
+COUNT = """import signal, time
+got = []
+signal.signal(signal.SIGINT, lambda number, frame: got.append(number))
+print("ready", flush=True)
+for _ in range(600):
+    if got:
+        break
+    time.sleep(0.05)
+time.sleep(1)
+print("INT x%d" % len(got), flush=True)
+"""
 
 RUN = r'''import json, os, sys
 from unittest import mock
@@ -168,19 +191,18 @@ class MinimalFleet(unittest.TestCase):
         self.assertFalse(got["queue_optional"])
         self.assertEqual(got["host"], "box")
 
-    def test_without_any_config_a_command_runs_here_and_then_one_notice_line_on_stderr_names_it(self):
-        notice = "[heavy] `%s` ran here directly as your user, with no SSH (no host added: `heavy host add`)\n"
+    def test_without_any_config_a_command_runs_here_and_then_one_notice_line_on_stderr_names_its_program(self):
         ran = self.run_here("cli", "-e", "GREETING=hello", "sh", "-c", 'echo "$GREETING"; exit 3', code=3)
-        self.assertEqual((ran.stdout, ran.stderr), ("hello\n", notice % """sh -c 'echo "$GREETING"; exit 3'"""))
+        self.assertEqual((ran.stdout, ran.stderr), ("hello\n", NOTICE % "sh"))
         merged = subprocess.run([sys.executable, self.script, self.tree, self.home, "cli", "echo out; echo err >&2"],
                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
-        self.assertEqual(merged.stdout, "out\nerr\n" + notice % "echo out; echo err >&2")
+        self.assertEqual(merged.stdout, "out\nerr\n" + NOTICE % "sh")
         screen, terminal = pty.openpty()
         self.addCleanup(os.close, screen)
         self.addCleanup(os.close, terminal)
         subprocess.run([sys.executable, self.script, self.tree, self.home, "cli", "echo", "hello"], env=self.env,
                        stdout=subprocess.PIPE, stderr=terminal, timeout=120, check=True)
-        self.assertEqual(os.read(screen, 4096).decode().splitlines(), [(notice % "echo hello").rstrip()])
+        self.assertEqual(os.read(screen, 4096).decode().splitlines(), [(NOTICE % "echo").rstrip()])
         for options in (["-q"], ["--quiet"], ["--local"]):
             ran = self.run_here("cli", *options, "echo", "hello")
             self.assertEqual((ran.stdout, ran.stderr), ("hello\n", ""))
@@ -200,6 +222,96 @@ class MinimalFleet(unittest.TestCase):
         self.run_here("cli", "host", "add")
         ran = self.run_here("cli", "echo", "hello")
         self.assertEqual((ran.stdout, ran.stderr), ("hello\n", ""))
+
+    def start(self, *command, **options):
+        """heavy with no config, running COMMAND in a session of its own (no terminal); its group dies at the end."""
+        run = subprocess.Popen([sys.executable, self.script, self.tree, self.home, "cli", *command], env=self.env,
+                               start_new_session=True, **options)
+
+        def end():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(run.pid, signal.SIGKILL)
+            for stream in (run.stdin, run.stdout, run.stderr):
+                if stream:
+                    stream.close()
+            run.wait()
+        self.addCleanup(end)
+        return run
+
+    def test_without_any_config_a_signal_sent_to_heavy_alone_reaches_the_command(self):
+        program = os.path.basename(sys.executable)
+        for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2, signal.SIGALRM):
+            with self.subTest(signal=number.name):
+                run = self.start(sys.executable, "-c", CATCH, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True)
+                self.assertEqual(run.stdout.readline(), "ready\n")
+                run.send_signal(number)
+                self.assertEqual(run.communicate(timeout=30), (number.name + "\n", NOTICE % program))
+                self.assertEqual(run.returncode, 3)
+
+    def test_without_any_config_ctrl_c_at_the_terminal_reaches_the_command_once(self):
+        for stdin in ("terminal", os.devnull):
+            with self.subTest(stdin=stdin):
+                pid, screen = pty.fork()
+                if pid == 0:
+                    try:
+                        if stdin != "terminal":
+                            os.dup2(os.open(stdin, os.O_RDONLY), 0)
+                        os.execve(sys.executable, [sys.executable, self.script, self.tree, self.home, "cli",
+                                                   sys.executable, "-c", COUNT], self.env)
+                    finally:
+                        os._exit(127)
+                self.addCleanup(os.close, screen)
+                seen = b""
+                while select.select([screen], [], [], 60)[0]:
+                    try:
+                        chunk = os.read(screen, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    seen += chunk
+                    if seen.endswith(b"ready\r\n"):
+                        os.write(screen, b"\x03")
+                self.assertEqual(os.waitpid(pid, 0)[1], 0, seen)
+                self.assertIn(b"INT x1\r\n", seen)
+
+    def test_without_any_config_a_closed_stderr_keeps_the_exit_code_of_the_command(self):
+        run = self.start("cat", stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        run.stderr.close()
+        run.stdin.write(b"x")
+        run.stdin.close()
+        self.assertEqual(run.wait(timeout=60), 0)
+
+    def test_without_any_config_the_command_inherits_the_open_file_descriptors_above_2(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        run = self.start("echo inherited >&%d" % write, pass_fds=(write,), stderr=subprocess.DEVNULL)
+        os.close(write)
+        self.assertEqual(run.wait(timeout=60), 0)
+        self.assertEqual(os.read(read, 100), b"inherited\n")
+
+    def test_without_any_config_a_command_that_dumps_core_ends_heavy_with_its_signal_and_no_second_core(self):
+        hard = resource.getrlimit(resource.RLIMIT_CORE)[1]
+        if hard == 0:
+            self.skipTest("core dumps are off for this user")
+        work = tempfile.mkdtemp(prefix="core-")
+        self.addCleanup(shutil.rmtree, work)
+        run = self.start("ulimit -c 0; kill -ABRT $$", cwd=work, stderr=subprocess.PIPE,
+                         preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (hard, hard)))
+        status = os.waitpid(run.pid, 0)[1]
+        run.returncode = -signal.SIGABRT
+        self.assertEqual((os.WIFSIGNALED(status) and os.WTERMSIG(status), os.WCOREDUMP(status), run.stderr.read()),
+                         (signal.SIGABRT, False, b""))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the command outlives a killed heavy where Linux has no "
+                         "parent-death signal")
+    def test_without_any_config_the_command_dies_with_a_killed_heavy(self):
+        run = self.start("sh", "-c", "echo ready; exec sleep 60", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.assertEqual(run.stdout.readline(), b"ready\n")
+        run.kill()
+        self.assertTrue(select.select([run.stdout], [], [], 30)[0], "the command still runs after heavy was killed")
+        self.assertEqual(run.stdout.read(), b"")
 
     def test_without_any_config_a_word_that_needs_a_fleet_says_why_it_stopped_and_what_to_run_next(self):
         result = self.run_here("cli", "log", code=1)

@@ -29,9 +29,11 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 - `sh examples/demo/run.sh` and `heavy demo` show 2 more lines after `gate passed`: the `ci-cd/gate` status that the
   PR gate would post on a GitHub PR, and which of 2 simulated hosts would run the check. `--json` prints the same as
   before.
-- The no-host notice of `heavy <cmd>` comes after the output of the command and names it, as in
-  ``[heavy] `make test` ran here directly as your user, with no SSH (no host added: `heavy host add`)`` (was: one
-  line before the output, after an empty line when stderr is not a terminal).
+- The no-host notice of `heavy <cmd>` comes after the output of the command and names its program, not its
+  arguments, as in ``[heavy] `make` ran here directly as your user, with no SSH (no host added: `heavy host add`)``
+  (was: one line before the output, after an empty line when stderr is not a terminal). Heavy waits for the
+  command: it passes on the signals it gets, the command inherits its open file descriptors, and Heavy exits with
+  the code or signal of the command, also when the reader of stderr has exited.
 - The README Quick start clones Heavy on a line that ends in `&&`, then runs each demo on its own short line, so
   the demo commands fit a 390 px phone screen. The clone line scrolls there.
 - The README says that a run with no host, or on a local-only host, runs here directly as your user, the same as

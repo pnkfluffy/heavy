@@ -137,7 +137,7 @@ class ReadmeQuickStartTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(os.path.realpath(os.path.join(self.home, ".local/bin/heavy")),
                          os.path.realpath(os.path.join(self.tree, "router", "heavy.py")))
-        notice = "[heavy] `make test` ran here directly as your user, with no SSH (no host added: `heavy host add`)"
+        notice = "[heavy] `make` ran here directly as your user, with no SSH (no host added: `heavy host add`)"
         self.assertEqual(result.stderr.splitlines(), [notice])
         out = result.stdout.splitlines()
         self.assertEqual(out[0], "toy tests ok")

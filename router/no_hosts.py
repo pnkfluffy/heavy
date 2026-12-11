@@ -18,6 +18,7 @@ words of ISOLATION, and the notice says it in the same words after the run.
 import contextlib
 import json
 import os
+import resource
 import shlex
 import signal
 import subprocess
@@ -29,6 +30,9 @@ OWN_WORDS = ("status", "where", "help", "log", "mirrors", "gate-capacity", "long
              "seed-marker")
 HEAVY_WORDS = ("host", "project", "demo", "gate")
 ISOLATION = "runs here directly as your user, with no SSH"
+FROM_TERMINAL = (signal.SIGINT, signal.SIGQUIT)
+FORWARDED = (signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1, signal.SIGUSR2, signal.SIGALRM)
+PR_SET_PDEATHSIG, PR_SET_DUMPABLE = 1, 4
 TEXT = {
     NOTHING: {"status": "no host added: `heavy <cmd>` " + ISOLATION,
               "where": "here (no host added): the command " + ISOLATION,
@@ -105,27 +109,76 @@ def local_job(args):
     return args, {**os.environ, **env}, local or quiet
 
 
+def terminal_foreground():
+    """True when heavy is in the foreground process group of its controlling terminal, where Ctrl-C and Ctrl-\\ signal
+    the command as well as heavy."""
+    with contextlib.suppress(OSError):
+        tty = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY)
+        try:
+            return os.tcgetpgrp(tty) == os.getpgrp()
+        finally:
+            os.close(tty)
+    return False
+
+
+def linux_prctl():
+    """prctl(2) on Linux, or None."""
+    if not sys.platform.startswith("linux"):
+        return None
+    import ctypes
+    return ctypes.CDLL(None, use_errno=True).prctl
+
+
 def run_here(args, env, notice=None):
+    """Run ARGS here. With no notice heavy execs them. With a notice heavy runs them as its child and stands in for
+    them until they end, so a caller sees what exec would give:
+
+    - the command inherits every open file descriptor, as `3>file` and a make jobserver need;
+    - a SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 or SIGALRM sent to heavy goes on to the command. So do SIGINT and SIGQUIT,
+      unless heavy is in the foreground of its controlling terminal: there Ctrl-C and Ctrl-\\ reach the command from
+      the terminal, and heavy drops its own copy so the command sees one. A `kill -INT` of heavy alone while it is
+      in the terminal foreground is dropped too, and a signal sent to the whole process group of heavy (`kill %1`,
+      `timeout`) reaches the command twice: from the sender and from heavy;
+    - on Linux the command gets SIGKILL when heavy dies, so a `kill -KILL` of heavy ends both as under exec.
+      Elsewhere the command outlives a killed heavy;
+    - a command that a signal ends ends heavy with the same signal, with no notice and no core dump of heavy (on
+      Linux heavy makes itself not dumpable, as a core_pattern pipe ignores RLIMIT_CORE);
+    - the notice names only the program (`sh` for a shell line), never its arguments. The command writes straight
+      to the stdout and stderr it shares with heavy, so heavy cannot see output that ends with no newline, and the
+      notice then joins that last line. A stderr whose reader has exited drops the notice, and the exit code stays
+      the command's.
+    """
     shell = len(args) == 1 and any(c in args[0] for c in " ;&|<>$*`()")
     argv = ["/bin/sh", "-c", args[0]] if shell else args
     try:
         if notice is None:
             return os.execvpe(argv[0], argv, env)
-        child = subprocess.Popen(argv, env=env)
+        prctl = linux_prctl()
+        child = subprocess.Popen(argv, env=env, close_fds=False, preexec_fn=None if prctl is None else
+                                 lambda: prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0))
     except OSError as error:
         say("cannot run %s: %s (`heavy help` lists heavy's own commands)" % (argv[0], error.strerror))
         return 127
-    for number in (signal.SIGINT, signal.SIGQUIT):
-        signal.signal(number, signal.SIG_IGN)
-    for number in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(number, lambda number, frame: child.send_signal(number))
+
+    def forward(number, frame):
+        if number not in FROM_TERMINAL or not terminal_foreground():
+            child.send_signal(number)
+    for number in FROM_TERMINAL + FORWARDED:
+        signal.signal(number, forward)
     code = child.wait()
     if code < 0:
         with contextlib.suppress(OSError):
             signal.signal(-code, signal.SIG_DFL)
+        if prctl is not None:
+            prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+        else:
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         os.kill(os.getpid(), -code)
         return 128 - code
-    say(notice % (args[0] if shell else shlex.join(args)))
+    try:
+        say(notice % os.path.basename(argv[0]))
+    except OSError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stderr.fileno())
     return code
 
 

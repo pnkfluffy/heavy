@@ -111,7 +111,7 @@ dash_errors=$(grep -ciE 'error|errno|traceback|no such file|gh_token|denied' "$o
 dash_logs=$(grep -E '^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] ' "$out/15-factory.out" | grep -vc 'listening on' || true)
 noticed() {
   [ "$(code check-echo-before-add)" = 0 ] && [ "$(wc -l < "$1" | tr -d ' ')" -eq 2 ] && [ "$(sed -n 1p "$1")" = hello ] &&
-    [ "$(sed -n 2p "$1")" = '[heavy] `echo hello` ran here directly as your user, with no SSH (no host added: `heavy host add`)' ]
+    [ "$(sed -n 2p "$1")" = '[heavy] `echo` ran here directly as your user, with no SSH (no host added: `heavy host add`)' ]
 }
 hostless() {
   for label in "$@"; do
@@ -162,7 +162,7 @@ check 'heavy with no command prints the short help and exits 0' sh -c '[ "$1" = 
   "$(code 06-heavy-noargs)" "$out/06-heavy-noargs.out"
 check 'heavy demo runs the offline demo' sh -c '[ "$1" = 0 ] && grep -q "gate passed" "$2"' sh \
   "$(code 19-heavy-demo)" "$out/19-heavy-demo.out"
-check 'before heavy host add, heavy echo runs here and prints hello, then one notice line that names it and heavy host add' \
+check 'before heavy host add, heavy echo runs here and prints hello, then one notice line that names echo and heavy host add' \
   noticed "$out/check-echo-before-add.out"
 check 'before heavy host add, heavy -q prints only the output of the command and exits with its code' sh -c \
   '[ "$1" = 0 ] && [ "$(cat "$2")" = quiet ]' sh "$(code check-exit-before-add)" "$out/check-exit-before-add.out"
