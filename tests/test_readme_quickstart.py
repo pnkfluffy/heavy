@@ -21,6 +21,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 README = os.path.join(ROOT, "README.md")
 LOCAL_CONFIG = ("config/site.json", "config/routing.json", "config/system.json")
 SKIPPED = ("gh auth ", "git push")
+STARTUP_FILES = (".profile", ".bash_profile", ".bash_login", ".bashrc", ".zshenv", ".zprofile", ".zshrc", ".zlogin",
+                 ".config/fish/config.fish")
 EXPORT = ' && export PATH="$HOME/.local/bin:$PATH"'
 HEAVY = r'''#!/usr/bin/env python3
 import os, pwd, subprocess, sys
@@ -148,6 +150,7 @@ class ReadmeQuickStartTest(unittest.TestCase):
         with open(os.path.join(app, ".ci", "factory.json"), encoding="utf-8") as stream:
             self.assertEqual(json.load(stream)["gate"]["checks"][0]["run"], ["make", "test"])
         self.assertFalse(os.path.exists(os.path.join(self.home, ".config", "compute")))
+        self.assertEqual([name for name in STARTUP_FILES if os.path.exists(os.path.join(self.home, name))], [])
         shown = re.search(r"## Before you add a machine\n.*?```text\n(.*?)\n```", self.readme, re.S).group(1)
         self.assertEqual(shown.splitlines()[:4], ["$ heavy make test", notice[0], "toy tests ok", "$ heavy gate"])
         ran = [line for line in out if line.startswith(("[1/1]", "toy ", "gate "))][1:]

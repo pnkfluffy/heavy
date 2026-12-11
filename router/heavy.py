@@ -59,6 +59,24 @@ import functools
 import re, os, sys, json, time, subprocess, hashlib, shlex, fcntl, signal, pwd, fnmatch, socket, tempfile, datetime, random, shutil, math, glob, stat
 
 sys.dont_write_bytecode = True
+
+
+def version_line():
+    """The one-line version for `heavy --version`: the commits of the VERSION file beside router/. It needs no
+    config, so a run of this file answers `--version` below, before the imports that read the site and fleet config.
+    cli() answers it for a program that imports this module."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "VERSION")) as stream:
+            words = stream.read().split()
+    except OSError:
+        return "heavy (no VERSION file)"
+    return " ".join(["heavy"] + [word[:12] for word in words])
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--version"]:
+    print(version_line())
+    sys.exit(0)
+
 from placement import Cost, History, capability_command, command_family, identity, infer_kind, percentile, positive, read_history, stale_capability_notes, down_hosts, excluded_message, DOWN_GIVE_UP_S, PREFER_NOT_REASON, prefer_other_hosts, rerun_preference
 from placement import capability_block as placement_capability_block, host_node_version, job_capabilities, local_placement_block, merge_gate_verdicts, node_nowhere, node_requirement_block
 import long_job
@@ -12754,16 +12772,6 @@ DASHBOARD_HELP = ("python3 dashboard/factory/server.py in the Heavy checkout (--
                   "http://127.0.0.1:43002/)")
 RUN_HELP = ("run any command on the best host: heavy <cmd...>",
             "run any command, on this machine until you add an SSH host: heavy <cmd...>")
-
-
-def version_line():
-    """The one-line version for `heavy --version`: the commits of the VERSION file beside router/."""
-    try:
-        with open(os.path.join(os.path.dirname(os.path.dirname(HEAVY_SOURCE)), "VERSION")) as stream:
-            words = stream.read().split()
-    except OSError:
-        return "heavy (no VERSION file)"
-    return " ".join(["heavy"] + [word[:12] for word in words])
 
 
 def configured():
