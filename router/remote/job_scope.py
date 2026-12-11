@@ -26,7 +26,7 @@ except OSError as error:
     sys.stderr.write("heavy: cannot run %s: %s\\n" % (sys.argv[1], error))
     os._exit(127)
 """
-LEASE_EXPIRED, CANCELLED, RUNNER_KILLED = "lease_expired", "cancelled", "runner_killed"
+LEASE_EXPIRED, CANCELLED, RUNNER_KILLED, RUNNER_ERROR = "lease_expired", "cancelled", "runner_killed", "runner_error"
 CONTAINED, GROUP_ENDED = "cgroup", "group"
 
 
@@ -285,19 +285,26 @@ class JobScope:
         return swept
 
 
+def runner_failed(directory):
+    """The runner's own end on an error of Heavy (not of the command): the stop reason says so to the caller."""
+    if not read_fact(directory, "stop-reason"):
+        write_fact(directory, "stop-reason", RUNNER_ERROR)
+
+
 def runner_ended(directory, runner, status):
-    """The supervisor's step between its runner's end and the exit file. A runner that was killed ended nothing,
-    so its death becomes the stop reason, and the recorded scope and the process groups of the runner and of the
-    command are killed here. The containment fact then says what was seen gone."""
+    """The supervisor's step between its runner's end and the exit file. A runner that was killed, or that failed
+    on an error of Heavy (runner_failed), did not end the job itself, so the recorded scope and the process groups of
+    the runner and of the command are killed here. A killed runner's death becomes the stop reason. The containment
+    fact then says what was seen gone."""
     try:
         emptied = JobScope.recorded(directory).kill()
-        if status >= 0:
+        if status >= 0 and read_fact(directory, "stop-reason") != RUNNER_ERROR:
             return
         if not read_fact(directory, "stop-reason"):
             write_fact(directory, "stop-reason", RUNNER_KILLED)
         gone = end_groups([runner] + [int(group) for group in read_fact(directory, "group").split()])
         write_fact(directory, "containment", CONTAINED if emptied and gone else GROUP_ENDED if gone
-                   else "unproven: process groups left after the runner was killed")
+                   else "unproven: process groups left after the runner ended")
     except (OSError, ValueError):
         pass
 

@@ -14,7 +14,7 @@
   "properties": {
     "version": {"const": 1},
     "primary": {
-      "description": "The host that runs agents, the queue, the gate and deploy. It deploys every release. Default: the first host of hosts.",
+      "description": "The host that runs agents, the queue, the gate and deploy. It deploys every release. Default: the first host of hosts that is not a local host, else the first host.",
       "type": "object", "additionalProperties": false, "required": ["host", "ssh", "hostnames"],
       "properties": {
         "host": {"$ref": "#/$defs/name"},
@@ -39,6 +39,7 @@
         "type": "object", "additionalProperties": false,
         "properties": {
           "ssh": {"type": "string", "minLength": 1},
+          "local": {"description": "true: the host is this machine, and heavy runs its jobs here with no SSH (router/local_host.py). A local host has no ssh address.", "type": "boolean"},
           "os": {"enum": ["darwin", "linux"]},
           "cores": {"$ref": "#/$defs/size"},
           "mem_gb": {"$ref": "#/$defs/size"},

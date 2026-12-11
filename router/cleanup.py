@@ -920,7 +920,7 @@ def log_sysv_shm(name, cfg, dry=False):
     started = time.monotonic()
     event = sysv_shm_event()
     try:
-        if cfg["machines"][name].get("backend", "ssh") != "ssh":
+        if cfg["machines"][name].get("backend", "ssh") not in ("ssh", "local"):
             event.update(status="skipped", trigger="unsupported-backend")
         else:
             be = heavy.backend_for(name, cfg)
@@ -1067,7 +1067,7 @@ def main():
     opts = cfg.get("cleanup", {})
     if "--after-job" in a:
         opts = dict(opts, _after_job=True)
-    hosts = [only] if only else [h for h, m in cfg["machines"].items() if m.get("backend", "ssh") == "ssh"]
+    hosts = [only] if only else [h for h, m in cfg["machines"].items() if m.get("backend", "ssh") in ("ssh", "local")]
     prepare_data(cfg, dry)
     if sysv_only:
         events = [] if only in cfg.get("never_use_hosts", []) else [log_sysv_shm(only, cfg, dry)]

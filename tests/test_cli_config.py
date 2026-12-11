@@ -129,8 +129,7 @@ with patch.object(pr_gate.Gate, "__new__", return_value=SimpleNamespace(tick=tic
                 path.unlink()
 
     def test_version_and_help_work_with_no_config_or_a_broken_config(self):
-        version = (self.tree / "VERSION").read_text().split()
-        expected = " ".join(["heavy"] + [word[:12] for word in version]) + "\n"
+        expected = "heavy %s\n" % (self.tree / "VERSION").read_text().strip()
         for data in (None, "{", '{"version":1,"hosts":{},"unexpected":true}'):
             if data is not None:
                 (self.config / "system.json").write_text(data)

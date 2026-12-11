@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -64,17 +65,22 @@ class Onboard(unittest.TestCase):
         ssh_config = os.path.join(work, "ssh_config")
         open(ssh_config, "w").close()
         script(os.path.join(work, "fake-ssh"), SSH)
+        self.here(GOOD)
         script(os.path.join(work, "rsync"), RSYNC)
         script(os.path.join(self.bin, "gh"), GH)
         self.answer(GOOD)
         for patch in (mock.patch.object(onboard, "SYSTEM", self.system), mock.patch.object(onboard, "SSH_CONFIG", ssh_config),
                       mock.patch.object(onboard, "SSH", os.path.join(work, "fake-ssh")),
                       mock.patch.object(onboard, "RSYNC", os.path.join(work, "rsync")),
+                      mock.patch.object(onboard.local_host, "argv", lambda home: [os.path.join(work, "fake-local")]),
                       mock.patch.object(onboard, "gate_site", lambda: os.path.join(os.path.dirname(self.system),
                                                                                     "site.json")),
                       mock.patch.dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"])):
             patch.start()
             self.addCleanup(patch.stop)
+
+    def here(self, text):
+        script(os.path.join(self.work, "fake-local"), "#!/bin/sh\ncat <<'EOF'\n%sEOF\n" % text)
 
     def answer(self, text, code=0):
         with open(os.path.join(self.work, "answer"), "w") as stream:
@@ -164,6 +170,41 @@ class HostAdd(Onboard):
         self.assertFalse(os.path.exists(self.system))
         self.assertFalse(self.local_only())
 
+    def fix_for(self, stderr):
+        script(os.path.join(self.work, "fake-ssh"), "#!/bin/sh\nprintf '%%s\\n' %s >&2\nexit 255\n" % shlex.quote(stderr))
+        code, out = self.heavy("host", "add", "mini", "me@mini.local")
+        self.assertEqual(code, 1, out)
+        self.assertFalse(os.path.exists(self.system))
+        fixes = [line for line in out.splitlines() if line.startswith("fix: ")]
+        self.assertEqual(len(fixes), 1, out)
+        return fixes[0]
+
+    def test_a_refused_connection_points_at_the_ssh_server_port_and_firewall(self):
+        fix = self.fix_for("ssh: connect to host 192.0.2.7 port 22: Connection refused")
+        for words in ("Connection refused", "SSH server", "Remote Login", "openssh-server", "port", "firewall"):
+            self.assertIn(words, fix)
+        self.assertNotIn("host key", fix)
+        self.assertNotIn("ssh-copy-id", fix)
+
+    def test_an_unknown_host_key_still_says_to_accept_it(self):
+        fix = self.fix_for("Host key verification failed.")
+        self.assertIn("run `ssh me@mini.local` once to check and accept its host key", fix)
+        self.assertNotIn("Remote Login", fix)
+
+    def test_a_refused_key_says_to_copy_it(self):
+        fix = self.fix_for("me@mini.local: Permission denied (publickey).")
+        self.assertIn("ssh-copy-id me@mini.local", fix)
+        self.assertNotIn("host key", fix)
+
+    def test_an_unknown_name_or_a_silent_address_says_to_check_the_address(self):
+        for stderr in ("ssh: Could not resolve hostname mini.local: Name or service not known",
+                       "ssh: connect to host 192.0.2.7 port 22: Connection timed out",
+                       "ssh: connect to host 192.0.2.7 port 22: No route to host"):
+            with self.subTest(stderr=stderr):
+                fix = self.fix_for(stderr)
+                self.assertIn("address", fix)
+                self.assertNotIn("host key", fix)
+
     def test_a_system_file_in_a_deployed_release_is_refused(self):
         release = os.path.join(self.work, "releases", "d" * 40)
         os.makedirs(os.path.join(release, "config"))
@@ -234,9 +275,44 @@ class LocalOnlyHost(Onboard):
         self.answer(GOOD)
         code, out = self.heavy("host", "add", "mini", "me@mini.local")
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.written()["hosts"], {"mini": {"ssh": "me@mini.local", "os": "linux"}})
-        self.assertIn("local-only mode ended: heavy now runs jobs over SSH", out)
+        self.assertEqual(self.written()["hosts"], {"local": {"local": True, "os": "linux"},
+                                                   "mini": {"ssh": "me@mini.local", "os": "linux"}})
+        self.assertEqual(system_config.check(self.written()), [])
+        self.assertEqual(system_config.filled(self.written())["primary"]["host"], "mini")
+        self.assertIn("this machine stays a job host as `local`, with no SSH", out)
         self.assertFalse(self.local_only())
+        code, out = self.heavy("host", "add")
+        self.assertEqual((code, out.splitlines()[0]), (0, 'already added: local ({"local": true, "os": "linux"})'))
+
+    def test_the_first_host_over_ssh_keeps_this_machine_in_the_fleet(self):
+        self.here(GOOD.replace("Linux", "Darwin"))
+        code, out = self.heavy("host", "add", "mini", "me@mini.local")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.written()["hosts"], {"local": {"local": True, "os": "darwin"},
+                                                   "mini": {"ssh": "me@mini.local", "os": "linux"}})
+        self.assertIn("this machine stays a job host as `local`, with no SSH", out)
+
+    def test_this_machine_over_ssh_is_not_added_twice(self):
+        code, out = self.heavy("host", "add", "box", "me@localhost")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.written()["hosts"], {"box": {"ssh": "me@localhost", "os": "linux"}})
+
+    def test_this_machine_that_cannot_run_a_command_says_so_without_ssh_words(self):
+        script(os.path.join(self.work, "fake-local"), "#!/bin/sh\necho 'cd: no such folder' >&2\nexit 255\n")
+        code, out = self.heavy("host", "add", "mini", "me@mini.local")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(list(self.written()["hosts"]), ["mini"])
+        line = next(line for line in out.splitlines() if line.startswith("this machine is not a job host"))
+        self.assertIn("heavy cannot run a command here", line)
+        self.assertIn("cd: no such folder", line)
+        self.assertNotIn("ssh", line)
+
+    def test_this_machine_stays_out_when_it_fails_a_check_and_says_why(self):
+        self.here("Linux\ngit=yes\nrsync  version 3.2.7  protocol version 31\n")
+        code, out = self.heavy("host", "add", "mini", "me@mini.local")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.written()["hosts"], {"mini": {"ssh": "me@mini.local", "os": "linux"}})
+        self.assertIn("this machine is not a job host: fix: install /usr/bin/python3", out)
 
     def test_with_a_fleet_or_an_option_a_failed_check_adds_nothing(self):
         self.answer("", 255)

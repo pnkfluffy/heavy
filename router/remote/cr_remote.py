@@ -11,6 +11,7 @@ import pwd
 import bisect
 import gzip
 import fnmatch
+import traceback
 from functools import lru_cache
 from pathlib import Path
 from statistics import median_low
@@ -72,9 +73,11 @@ if "disposable_mirror_name" not in globals():
 
 if "JobScope" not in globals():
     if __package__:
-        from .job_scope import JobScope, end_facts, hold_supervisor, lease_or_cancel, runner_ended, supervisor_alive
+        from .job_scope import (JobScope, end_facts, hold_supervisor, lease_or_cancel, runner_ended, runner_failed,
+                                supervisor_alive)
     else:
-        from job_scope import JobScope, end_facts, hold_supervisor, lease_or_cancel, runner_ended, supervisor_alive
+        from job_scope import (JobScope, end_facts, hold_supervisor, lease_or_cancel, runner_ended, runner_failed,
+                               supervisor_alive)
 
 RUNNER_VERSION = "__VERSION__"
 STORAGE_PRESSURE_POLICY = {}  # Per-host safe subset embedded by push_runner.
@@ -997,7 +1000,33 @@ def copy_reservation_lock(name, shared=False, reserving=False):
 
 def begin_storage(header):
     with storage_lock(header["job_id"], wait_s=5):
-        return _begin_storage_locked(header)
+        try:
+            return _begin_storage_locked(header)
+        except Exception:
+            cancel_unbegun_storage(header["job_id"])
+            raise
+
+
+def cancel_unbegun_storage(job):
+    """Undo a begin that this runner started and could not finish (for example, no room for the job root): remove
+    the empty folders it made and cancel the record, so the copy is free for the next job."""
+    try:
+        with open(storage_path(job)) as stream:
+            record = json.load(stream)
+    except (OSError, ValueError):
+        return
+    if record.get("state") != "running" or record.get("runner_pid") != os.getpid():
+        return
+    root = record.get("root") or ""
+    with suppress(OSError):
+        os.unlink((record.get("short_tmp") or {}).get("path") or "")
+    for remove, path in ((os.unlink, os.path.join(root, JOB_ROOT_OWNER)), (os.rmdir, os.path.join(root, "tmp")),
+                         (os.rmdir, root), (os.rmdir, os.path.join(BASE, "jobs", job))):
+        with suppress(OSError):
+            remove(path)
+    record["state"] = "cancelled"
+    save_storage(record)
+    overlay_release_for_record(record, "the runner could not begin the job")
 
 
 def _begin_storage_locked(header):
@@ -5469,7 +5498,6 @@ def prepare_commit_git(wt, header):
                   copied_refs=len(refs) - len(omitted), omitted_refs=omitted)
     if history is not None:
         report["base"] = history["base"]
-    log("commit-git " + json.dumps(report, sort_keys=True))
     with open(os.path.join(BASE, "results", job + ".git-state.json"), "w") as stream:
         json.dump(report, stream)
     return report
@@ -6196,6 +6224,18 @@ def cmd_run():
     context = {}
     try:
         return run_job(context)
+    except Exception as error:
+        job, where = context.get("job"), ""
+        if job and os.path.isdir(detached_dir(job)):
+            if not context.get("command_started"):
+                runner_failed(detached_dir(job))
+            where = os.path.join(detached_dir(job), "runner-error")
+            with open(where, "w") as stream:
+                traceback.print_exc(file=stream)
+            where = " (traceback: %s)" % where
+        when = "after your command started" if context.get("command_started") else "here, not your tests"
+        log("Heavy failed %s: %s: %s%s" % (when, type(error).__name__, error, where))
+        sys.exit(1)
     finally:
         if timing := context.get("command_timing"):
             timing.finish()
@@ -6241,7 +6281,7 @@ def run_job(context):
     gate = RemoteGateStart(header, lambda: gate_start_sample(host_cores), refuse_start)
     apply_copy_hygiene_policy(header)
     manifest = stdin.read(header["manifest_len"]).decode("utf-8", "surrogateescape") if header["manifest_len"] else ""
-    job = header["job_id"]
+    job = context["job"] = header["job_id"]
     timing = context["command_timing"] = RunnerCommandClock(BASE, header)
     if header.get("detached"):
         with open(os.path.join(detached_dir(job), "phase"), "w") as phase_file:
@@ -6565,6 +6605,7 @@ def run_job(context):
                              pass_fds=(() if redis_job_lock_fd is None else (redis_job_lock_fd,)))
         scope.adopt(p, env)
         child["p"] = p
+        context["command_started"] = True
         timing.start()
         gate.after_command_start(directory)
     sampling_done = threading.Event()

@@ -55,6 +55,8 @@ class NoReachableHost(unittest.TestCase):
         self.assertIn("no job host is reachable (checked: mini1) and no queue (ciq) or outside runner is there", why)
         self.assertTrue(heavy._GATE_JOB.get("no_host_fail"))
         self.assertEqual(patches["admission_probe"].call_count, heavy.NO_HOST_PASSES)
+        notes = [call.args[0] for call in patches["queue_note"].call_args_list]
+        self.assertIn("no job host is reachable (checked: mini1); waiting for an eligible host", notes)
 
     def test_with_the_queue_a_down_host_is_waited_for(self):
         (host, _, _), _ = self.pick([None, None, None, PROBE], mock.Mock(order=mock.Mock(return_value=None)))
@@ -95,6 +97,30 @@ class NoReachableHost(unittest.TestCase):
             self.assertTrue(heavy.waiting_cannot_help({}, {}))
             self.assertFalse(heavy.waiting_cannot_help({"ciq_required": True}, {}))
             self.assertFalse(heavy.waiting_cannot_help({}, {"mini1": PROBE}))
+
+
+class HostsFileNamed(unittest.TestCase):
+    """The no-host message names the file that lists the hosts: system.json, or a routing.json with no system.json."""
+    def message(self, *files):
+        with tempfile.TemporaryDirectory() as folder:
+            for name in files:
+                with open(os.path.join(folder, name), "w", encoding="utf-8") as stream:
+                    stream.write('{"version": 1, "hosts": {"dead": {"ssh": "dead"}}}' if name == "system.json"
+                                 else '{"machines": {"dead": {}}}')
+            with mock.patch.object(heavy, "site_routing_path", return_value=os.path.join(folder, "routing.json")):
+                return heavy.no_host_message({"dead": None}).replace(os.path.realpath(folder), folder), folder
+
+    def test_a_system_file_fleet_is_told_to_check_its_system_file(self):
+        for files in (("system.json",), ("system.json", "routing.json"), ()):
+            with self.subTest(files=files):
+                message, folder = self.message(*files)
+                self.assertIn("checked: dead", message)
+                self.assertIn("check the hosts in %s" % os.path.join(folder, "system.json"), message)
+                self.assertNotIn("routing.json", message)
+
+    def test_a_routing_file_fleet_is_told_to_check_its_routing_file(self):
+        message, folder = self.message("routing.json")
+        self.assertIn("check the hosts in %s" % os.path.join(folder, "routing.json"), message)
 
 
 class NodeOnNoHost(unittest.TestCase):

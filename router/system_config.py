@@ -17,6 +17,7 @@ import copy
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import sys
@@ -29,6 +30,7 @@ SCHEMA = os.path.join(CONFIG_DIR, "system.schema.json")
 BASE_ROLES = ("compute", "generic")
 NEVER_SYNC = ("never_sync_globs", "never_sync_untracked_globs")
 CLASS_OFFERS = ("browser",)
+LOCAL_OS = {"Linux": "linux", "Darwin": "darwin"}
 PYTHON = "/usr/bin/python3"
 KEYWORDS = frozenset(("$schema", "$defs", "$ref", "title", "description", "type", "properties", "required",
                       "additionalProperties", "propertyNames", "items", "minItems", "uniqueItems", "enum", "const",
@@ -143,17 +145,21 @@ def rules(system):
     for name, plug in system.get("plugs", {}).items():
         if plug["paid"] and "max_running" not in plug:
             out.append("/plugs/%s: paid true needs max_running" % name)
+    for name, host in system.get("hosts", {}).items():
+        if host.get("local") and "ssh" in host:
+            out.append("/hosts/%s: a local host (this machine, no SSH) takes no ssh address" % name)
     if "primary" not in system and not system.get("hosts"):
         out.append("/: without primary, hosts needs at least one host (the first one is the primary)")
     return out
 
 
 def filled(system):
-    """A checked system file with the default of each key it may leave out: primary (the first host), pushers and
-    projects (none)."""
+    """A checked system file with the default of each key it may leave out: primary (the first host that is not a
+    local host, else the first host), pushers and projects (none)."""
     out = dict(system, pushers=system.get("pushers", []), projects=system.get("projects", {}))
     if "primary" not in out:
-        name, host = next(iter(system["hosts"].items()))
+        name, host = next(((name, host) for name, host in system["hosts"].items() if not host.get("local")),
+                          next(iter(system["hosts"].items())))
         out["primary"] = {"host": name, "ssh": host.get("ssh", name), "hostnames": list(host.get("hostnames", [name]))}
     return out
 
@@ -238,6 +244,8 @@ def routing_leaves(system, routing):
            if key in primary]
     for name, host in system["hosts"].items():
         machine = {"ssh_host": host.get("ssh", name)}
+        if host.get("local"):
+            machine.update(backend="local", platform=LOCAL_OS.get(platform.system(), "linux"))
         machine.update((key, host[key]) for key in ("cores", "mem_gb") if key in host)
         machine["roles"] = [*BASE_ROLES, *host.get("offers", ())]
         if "disk_floor_gb" in host:

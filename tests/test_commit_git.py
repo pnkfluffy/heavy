@@ -96,6 +96,14 @@ class RequiredGit(unittest.TestCase):
         r.finish_copy_git(str(self.wt), self.header)
         self.check_git()  # job end never removes the replacement
 
+    def test_the_report_goes_to_the_results_file_and_not_to_the_job_output(self):
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            r.prepare_commit_git(str(self.wt), self.header)
+        self.assertNotIn('commit-git', output.getvalue())
+        report = json.loads((self.base / 'results' / 'fixture-one.git-state.json').read_text())
+        self.assertEqual(report['commit'], self.sha)
+
     def test_pinned_copy_keeps_real_merge_base_with_a_shallow_seed(self):
         from git_seed_common import pinned_history
 
