@@ -8,6 +8,10 @@
 
 Heavy runs your tests, builds and agent jobs on the least busy machine you own: this one, then more over SSH. No cloud.
 
+![Heavy Factory shows a failed batch, finds the broken merge and reverts it while new PRs land.](assets/demo-bisect-revert.gif)
+
+Heavy finds and reverts a broken merge while new PRs keep landing. [Watch the 10-second demo](assets/demo-bisect-revert.gif)
+
 ### Quick start
 
 **Needs only Git, Python 3.10 or later and a POSIX shell.** No SSH, cloud or account.
@@ -20,11 +24,7 @@ sh examples/demo/batch.sh
 
 **1 min:** `run.sh` prints `gate passed`, `batch.sh` prints `batch passed`. **2 min:** [gate your own repo](#your-own-repo-2-minutes), no setup. **5 min:** [add a machine](#add-machines-5-minutes).
 
-<img src="https://github.com/pnkfluffy/heavy/releases/download/media/demo-bisect-revert.gif" height="360" alt="The Heavy dashboard: a broken merge is caught, bisected and reverted">
-
-*A broken merge caught in the post-merge batch, bisected automatically, and reverted while new PRs keep landing.*
-
-**That dashboard, with a recorded fleet:** `python3 dashboard/factory/server.py --sample`, then open `http://127.0.0.1:43002/`.
+**Try the dashboard with a recorded fleet:** `python3 dashboard/factory/server.py --sample`, then open `http://127.0.0.1:43002/`.
 
 ### Your own repo (2 minutes)
 
