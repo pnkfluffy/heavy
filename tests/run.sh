@@ -36,6 +36,7 @@ PYTHONPATH="router:$PYTHONPATH" python3 -m unittest discover -s router/test -p '
 python3 -m unittest discover -s pipeline/tests -t pipeline -p 'test_*.py'
 python3 -m unittest discover -s gh-tools -p 'test_*.py'
 python3 -m py_compile dashboard/machines/stats.py
+(cd dashboard/factory && python3 -m unittest test_live_logs test_gate_stats test_gate_cost test_live_jobs test_host_probes)
 if command -v node >/dev/null 2>&1; then
   node --test watcher/*.test.mjs
 else

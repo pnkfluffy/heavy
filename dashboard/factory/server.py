@@ -3,7 +3,10 @@
 
 Tabs: Machines (the :3001 page, proxied unchanged), Factory (floor view), Time river.
 Every source is read-only. Background threads refresh a cache; HTTP requests only read the cache.
-  queue    ciq status socket, every 5 s, 10 s limit, last good answer kept
+  queue    ciq status socket, every 5 s, 10 s limit, last good answer kept. Without ciq (local_fallback, the
+           default), Heavy's own job files instead (live_jobs.py), checked every 0.25 s and read when they change
+  stream   GET /factory/stream sends the page object as a server-sent event each time it is rebuilt; the build runs
+           as soon as the queue answer changes, at most every QUEUE_EVERY otherwise
   hosts    Machines page /api (127.0.0.1:3001), every 5 s
   disk     linuxbox's disk: /proc/diskstats, the agents' and CI cgroups' io files, every 10 s; heavy's home.jsonl tail
   landing  App land2 queue/active folders every 15 s; landing ledger tail every 30 s
@@ -37,6 +40,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -59,6 +63,10 @@ import shape  # noqa: E402
 import job_identity  # noqa: E402
 import landing_history, inplace, river  # noqa: E402,E401
 import handback
+import gate_stats  # noqa: E402
+import live_logs  # noqa: E402
+import live_jobs  # noqa: E402
+import host_probes  # noqa: E402
 import sys as _s, pathlib as _p; _s.path.append(str(next(d / "router" for d in _p.Path(__file__).resolve().parents if (d / "router" / "site_names.py").is_file()))); import site_names; from site_names import T  # noqa: E402,E702  (real names: the site file's names)
 
 CIQ_SOCK = os.environ.get("CIF_CIQ_SOCK", str(config.CIQ / "ciq.sock"))
@@ -129,6 +137,10 @@ MAC_HOSTS = set(config.site_config.get("hosts.minis")) | {
 }
 
 LOCK = threading.Lock()
+WAKE = threading.Event()             # set when a reader has news: the build loop rebuilds at once
+BUILT = threading.Condition()        # notified after each new snapshot: /factory/stream sends it
+LOCAL_EVERY = 0.25                   # how often Heavy's job folders are checked when there is no ciq
+RIVER_RECENT_EVERY = 10              # how often the river folds in runs that ended in the last few minutes
 S = {"queue": None, "queue_at": None, "queue_err": None,
      "web": None, "web_err": None, "web_at": None, "kit": {}, "revert_prs": {}, "gh_calls": [],
      "machines": {}, "machines_at": None,
@@ -213,6 +225,17 @@ def host_reports():
 
 STARTED = {}   # job -> command start seen in a host report (a later report can miss it)
 
+# Without ciq nobody probes a host between two jobs: while a page is open, heavy's own status command does
+HEAVY_COMMAND = next((str(d / "router" / "heavy.py") for d in Path(__file__).resolve().parents
+                      if (d / "router" / "heavy.py").is_file()), None)
+PROBES = host_probes.Refresher([sys.executable, "-B", HEAVY_COMMAND or "heavy", "status"], HEAVY_CACHE,
+                               [hid for hid, _, _ in config.HOSTS if hid != config.RENTED_HOST],
+                               every=float(os.environ.get("CIF_PROBE_EVERY", "20")), log=lambda *a: log(*a))
+
+
+def probes_loop():
+    PROBES.loop(active=lambda: bool(HEAVY_COMMAND) and S.get("queue_source") == "local")
+
 
 def mark_copying(jobs, now, reports):
     live = {j.get("k") for j in jobs if j.get("state") == "running"}
@@ -241,10 +264,23 @@ def queue_loop():
     paused = pauses.Tracker(wait_clocks=S.get("wait_clocks"))
     paused.intervals = {(key, pid): (total, since) for key, pid, total, since in S.get("pause_intervals", [])}
     max_age = 2 * float(config.SHIPPED_ROUTING.get("probe_cache_s", 12))
+    stamp, local = None, False
     while True:
         t0 = time.time()
         try:
-            j = identity.enrich(ciq_status(), config.PROJECTS, S["open_prs"].copy())
+            try:
+                raw = ciq_status()
+                if local:
+                    log("queue: ciq answers again")
+                local = False
+            except (FileNotFoundError, ConnectionRefusedError):
+                if not local:
+                    log("queue: no ciq at %s; reading running jobs from Heavy's own files in %s" % (CIQ_SOCK, config.HEAVY))
+                local = True
+                _, stamp = live_jobs.changed(config.HEAVY, stamp)
+                raw = live_jobs.status(config.HEAVY)
+                raw.update(host_probes.answer(HEAVY_CACHE, raw["at"]))   # hosts and samples, as ciq would give them
+            j = identity.enrich(raw, config.PROJECTS, S["open_prs"].copy())
             if "running" not in j:
                 raise ValueError("answer without running[]")
             reports = host_reports() if j["running"] else {}
@@ -252,15 +288,25 @@ def queue_loop():
             paused.mark_queue(j, reports, time.time(), max_age, read_json(CIQ_CLOSED))
             with LOCK:
                 S["queue"], S["queue_at"], S["queue_err"] = j, j.get("at") or time.time(), None
+                S["queue_source"] = j.get("source") or "ciq"
                 S["host_reports"] = reports
                 S["pause_intervals"], S["wait_clocks"] = paused.snapshot()
+            WAKE.set()
         except Exception as e:  # keep the last good answer
             msg = type(e).__name__ + (": " + str(e)[:80] if str(e) else "")
             with LOCK:
                 if S["queue_err"] != msg:
                     log("queue:", msg)
                 S["queue_err"] = msg
-        time.sleep(max(1, QUEUE_EVERY - (time.time() - t0)))
+        if not local:
+            time.sleep(max(1, QUEUE_EVERY - (time.time() - t0)))
+            continue
+        # no ciq: re-read the moment a job file appears, changes or goes, and at least every QUEUE_EVERY for the clocks
+        while time.time() - t0 < QUEUE_EVERY:
+            time.sleep(LOCAL_EVERY)
+            moved, _ = live_jobs.changed(config.HEAVY, stamp)
+            if moved:
+                break
 
 
 # ---------------- hosts (Machines page numbers) ----------------
@@ -278,8 +324,14 @@ def hosts_loop():
             with LOCK:
                 S["machines"], S["machines_at"] = m, time.time()
                 S["push"] = push
-        except Exception as e:
-            log("machines:", type(e).__name__)
+        except Exception as e:  # said once until it changes: without the Machines service this repeats every few seconds
+            msg = type(e).__name__
+            if S.get("machines_err") != msg:
+                log("machines:", msg, "(no Machines service at %s; the Machines tab lists the hosts from Heavy's own probes)" % MACHINES
+                    if isinstance(e, urllib.error.URLError) else "")
+            S["machines_err"] = msg
+        else:
+            S["machines_err"] = None
         time.sleep(HOSTS_EVERY)
 
 
@@ -1496,6 +1548,9 @@ def build():
                 h["cpu_pct"] = round(cpu)
         elif hid in qh and qh[hid].get("cores"):
             h.update(mem_pct=hs.get("mem_pct"), src="queue")
+            h.update({k: qh[hid][k] for k in ("load", "disk_free_gb") if qh[hid].get(k) is not None})
+            if hs.get("probe_age_s") is not None:
+                h["probe_age_s"] = hs["probe_age_s"]
         elif hid == config.RENTED_HOST:
             h["src"] = "rented"
         if hs["cpu_pct"] is not None:
@@ -1545,6 +1600,7 @@ def build():
         "built_at": now, "date": config.local_time(now).date().isoformat(),
         "queue": {"at": q_at, "at_hms": hhmm(q_at, True), "err": q_err, "ok": q is not None, "bad_rows": (q or {}).get("bad_rows", 0)},
         "stations": shape.STATIONS,
+        "queue_source": S.get("queue_source"),
         "jobs": jobs, "river": RIVER.update(now, jobs if q is not None else None, (agent_runs := inplace.latest()), health, q_at),
         "bottleneck": shape.bottleneck(jobs)[0],
         "belts": belts, "flow_window_s": FLOW.window_s(now),
@@ -1562,6 +1618,10 @@ def build():
         "landings": obj_land,
         "flow": obj_flow, "merge_history": build_merge_history(now, merged_prs, (projects.get(T("{app}")) or {}).get("github"), options),
         "merge_history_since": flow.history_start(now), "page_v": PAGE_V, "agent_runs": agent_runs,
+        # the page draws its own machines list when no Machines service answers, and reads the gate's numbers
+        # again when a verdict is added
+        "machines_service": S.get("machines_err") is None and bool(S.get("machines_at")),
+        "gate_stamp": hashlib.sha1(repr(live_logs.history_stamp(config.GATE_ROOT)).encode()).hexdigest()[:12],
     }
     if attempt_summary is not None:
         obj["attempt_health"] = attempt_summary
@@ -1613,8 +1673,23 @@ def publish():
     publish_snapshot(build())
 
 
+def river_recent(now):
+    """Fold in the runs that ended in the last few minutes from heavy's job log: a job shorter than one queue answer
+    never shows as running, and without this it reached the river only on the next restart."""
+    try:
+        RIVER.warm(river_history(now, 5 * 60, now)["runs"], now)
+    except Exception as e:
+        log("river recent:", repr(e))
+
+
 def build_loop():
+    recent_at = 0.0
     while True:
+        WAKE.clear()
+        now = time.time()
+        if now - recent_at >= RIVER_RECENT_EVERY:
+            recent_at = now
+            river_recent(now)
         try:
             publish()
             err = None
@@ -1623,7 +1698,11 @@ def build_loop():
             err = {"at": time.time(), "err": repr(e)[:300]}
         with LOCK:
             S["build_err"] = err
-        time.sleep(QUEUE_EVERY)
+        with BUILT:
+            S["built_n"] = S.get("built_n", 0) + 1
+            BUILT.notify_all()
+        WAKE.wait(QUEUE_EVERY)
+        time.sleep(0.1)       # let a burst of job files settle into one build
 
 
 def served():
@@ -1636,10 +1715,37 @@ def served():
 
 
 # ---------------- HTTP ----------------
+_VERDICTS = {}
+GATE_DEFAULT_REPO = config.gate_default_repo()   # read once, as the projects are: the list is built every second
+
+
+def logs_rows():
+    """The Logs page's list: live_logs.listing() with each log's verdict and code from the last 30 days of verdicts,
+    the default repository under its own name, and for a check that ended before its gate's verdict its exit code."""
+    rows = live_logs.listing(config.GATE_ROOT)
+    stamp = live_logs.history_stamp(config.GATE_ROOT)
+    if _VERDICTS.get("stamp") != stamp:      # read the history again only when a verdict was added
+        _VERDICTS.update(stamp=stamp, map=gate_stats.log_verdicts(gate_stats.read(config.GATE_ROOT, since=time.time() - 30 * gate_stats.DAY)))
+    verdicts = _VERDICTS["map"]
+    for row in rows:
+        row["verdict"], row["code"] = verdicts.get(row["name"], (None, None))
+        row["live"] = row["live"] and row["verdict"] is None     # a check with a verdict has ended
+        row["exit"] = live_logs.ended(row["name"], row["bytes"], config.GATE_ROOT) if row["verdict"] is None else None
+        row["live"] = row["live"] and row["exit"] is None        # and so has one whose last line is its exit code
+        row["repo"] = row["repo"] or GATE_DEFAULT_REPO
+    return rows
+
+
 def page_json(value):
     return json.dumps(value, separators=(",", ":")).replace("<", r"\u003c")
 
 
+LOGS_PAGE = (Path(HERE) / "logs.html").read_bytes()
+GATE_PAGE = (Path(HERE) / "gate.html").read_bytes()
+UI_CSS = (Path(HERE) / "ui.css").read_bytes()
+CHART_KIT = (Path(HERE) / "chart-kit.js").read_bytes()
+# what the Gate and Logs pages are made of: a tab opened before a new version reloads when this changes
+LIVE_V = hashlib.sha1(LOGS_PAGE + GATE_PAGE + UI_CSS + CHART_KIT).hexdigest()[:12]
 PAGE = (Path(HERE) / "page.html").read_text(encoding="utf-8")
 
 
@@ -1771,6 +1877,8 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         p = self.path.split("?", 1)[0]
+        if p in ("/", "/index.html", "/factory/api"):
+            PROBES.watched()
         if p in ("/", "/index.html"):
             page = PAGE.replace("<!--@FLEET-->", fleet_line(fleet_state()), 1)
             return self.send(200, page.replace("/*@DATA*/null", served().decode().replace("</", "<\\/")).encode())
@@ -1802,7 +1910,104 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, ("%d\n" % i).encode(), "text/plain")
         if p == "/healthz":
             return self.send(200, b"ok\n", "text/plain")
+        if p == "/logs":
+            return self.send(200, LOGS_PAGE)
+        if p == "/gate":
+            return self.send(200, GATE_PAGE)
+        if p == "/factory/ui.css":
+            return self.send(200, UI_CSS, "text/css; charset=utf-8")
+        if p == "/factory/chart-kit.js":
+            return self.send(200, CHART_KIT, "text/javascript; charset=utf-8")
+        if p == "/factory/gate":
+            body = gate_stats.answer(self.path.partition("?")[2], root=config.GATE_ROOT, default=config.gate_default_repo())
+            return self.send(200, json.dumps(body, separators=(",", ":")).encode(), "application/json")
+        if p == "/factory/logs":
+            return self.send(200, json.dumps({"logs": logs_rows()}, separators=(",", ":")).encode(), "application/json")
+        if p == "/factory/stream":
+            return self.stream_page()
+        if p == "/factory/live":
+            return self.stream_live()
+        if p == "/factory/logs/stream":
+            return self.stream_log(urllib.parse.parse_qs(self.path.partition("?")[2]).get("name", [""])[0])
         return self.send(*factory_static.response(p))
+
+    def event_stream(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+    def stream_page(self):
+        """Server-sent events: the page object (as /factory/api answers it) each time the build loop makes a new one,
+        and a comment every 15 s so a proxy or a sleeping laptop sees the line alive."""
+        self.event_stream()
+        seen = -1
+        try:
+            while True:
+                PROBES.watched()
+                with BUILT:
+                    if S.get("built_n", 0) == seen:
+                        BUILT.wait(15)
+                    n = S.get("built_n", 0)
+                if n == seen:
+                    self.wfile.write(b": alive\n\n")
+                else:
+                    seen = n
+                    self.wfile.write(b"data: " + served() + b"\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
+    def stream_live(self):
+        """Server-sent events for the Gate and Logs pages: `version` first (the pages' code, so a tab left open
+        over a new version reloads itself), `gate` when a verdict is added to a history.jsonl, `logs` with the log
+        list when a check log starts, grows or ends. Checked every second; `: alive` every 15 s."""
+        self.event_stream()
+        last_gate, last_logs, quiet = None, None, 0.0
+        try:
+            self.wfile.write(b"event: version\ndata: " + LIVE_V.encode() + b"\n\n")
+            while True:
+                gate = live_logs.history_stamp(config.GATE_ROOT)
+                rows = logs_rows()
+                logs = [(r["name"], r["bytes"], r["live"], r["verdict"], r["exit"]) for r in rows]
+                sent = False
+                if gate != last_gate:
+                    if last_gate is not None:
+                        self.wfile.write(b"event: gate\ndata: {}\n\n")
+                        sent = True
+                    last_gate = gate
+                if logs != last_logs:
+                    self.wfile.write(b"event: logs\ndata: " + json.dumps({"logs": rows}, separators=(",", ":")).encode() + b"\n\n")
+                    last_logs, sent = logs, True
+                quiet = 0.0 if sent else quiet + 1
+                if quiet >= 15:
+                    self.wfile.write(b": alive\n\n")
+                    quiet = 0.0
+                self.wfile.flush()
+                time.sleep(1)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
+    def stream_log(self, name):
+        path = live_logs.find(name, config.GATE_ROOT)
+        if path is None:
+            return self.send(404, b'{"error":"no such log"}', "application/json")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        self.close_connection = True
+
+        def write(data):
+            self.wfile.write(data)
+            self.wfile.flush()
+        live_logs.stream(path, write)
 
     do_HEAD = do_GET
 
@@ -1846,7 +2051,7 @@ def fleet_line(state):
     return ""
 
 
-READERS = (queue_loop, hosts_loop, disk_loop, attempts_loop, inplace_loop, slow_loop)
+READERS = (queue_loop, hosts_loop, probes_loop, disk_loop, attempts_loop, inplace_loop, slow_loop)
 
 
 def readers_when_heavy_runs():
