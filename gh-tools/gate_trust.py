@@ -8,6 +8,7 @@ The PR author does not decide who wrote the head: any account with write access 
 reads who pushed each PR head from the repository activity API (one call per head, then cached) and runs only heads
 pushed by the site's `pushers`. A pusher it cannot read is refused. A project file can change none of this.
 """
+import datetime
 import time
 import urllib.parse
 
@@ -38,6 +39,7 @@ class Pushers:
         self.gh, self.slug, self.clock = gh, slug, clock
         self.allowed = {login.lower() for login in allowed}
         self.known = {}         # head sha -> login that pushed it
+        self.pushed_at = {}     # head sha -> when it was pushed (epoch seconds), for the gate's history
         self.retry_at = {}      # head sha -> clock time of the next lookup of an unknown pusher
 
     def refusal(self, branch, sha):
@@ -71,4 +73,14 @@ class Pushers:
         login = (row.get('actor') or {}).get('login')
         if not (isinstance(login, str) and login):
             return None, 'the push has no actor'
+        if (pushed := epoch(row.get('timestamp'))) is not None:
+            self.pushed_at[sha] = pushed
         return login, None
+
+
+def epoch(stamp):
+    """GitHub's time (2026-12-11T09:39:07Z) as epoch seconds, or None."""
+    try:
+        return datetime.datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
+    except (AttributeError, ValueError):
+        return None

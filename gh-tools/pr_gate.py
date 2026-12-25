@@ -24,7 +24,9 @@ import concurrent.futures
 import datetime
 import gate_flights
 import gate_order
+import gate_history
 import gate_project
+import gate_report
 import gate_tests
 import gate_trust
 from gate_state import (Busy, PRBase, STATUS_LIMIT, Store, VERDICTS, View, forget, github_state, legacy_base_ref,
@@ -58,6 +60,7 @@ HOME = Path(site_config.REAL_HOME)
 STATE_DIR = Path(os.environ.get('PR_GATE_STATE_DIR', HOME / '.local/share/cr-pr-gate'))
 HEAVY = os.environ.get('PR_GATE_HEAVY', str(HOME / '.local/bin/heavy'))
 GH = os.environ.get('PR_GATE_GH', 'gh')
+COMMENTS = os.environ.get('PR_GATE_COMMENTS', '1') != '0'   # the failing output as one PR comment (gate_report.py)
 HEAVY_QUEUE_STATE = HOME / '.local/share/compute-router/queue-state'
 SUITE_DEADLINE_FLOOR_S = 3600    # replay: the slowest passing Heavy run in 30 h took 3394 s
 SUITE_QUEUE_LIMIT_S = 7200      # allow capacity to recover before retrying with no host
@@ -89,6 +92,7 @@ class Target(NamedTuple):
     number: Optional[int] = None
     base: Optional[PRBase] = None
     tests: Optional[gate_tests.Plan] = None     # the tests step of a PR; None runs no test job
+    asked: Optional[float] = None               # when the PR head was pushed, or the PR opened if that was later
 
 
 def tree_key(inputs):
@@ -190,6 +194,9 @@ class Gate:
         self.repaired = {}      # sha -> monotonic time of its next GitHub status check (repair)
         self.run_cmd = runner
         self.run_suite_cmd = suite_runner or (run_graceful if runner is subprocess.run else runner)
+        # the sizes of the hosts that ran the checks, for the history line; a gate with a test runner has no hosts
+        self.host_sizes = host_sizes if runner is subprocess.run else dict
+        self.rerun_at = {}      # sha -> when its rerun was asked for, until its verdict
         self.lock = threading.Lock()
         self.suite_futures = {}
         self.target_waits = {}  # (sha, role) -> gate_flights.Waits of its newest gate
@@ -503,7 +510,9 @@ class Gate:
             paths = self.changed_paths(self.tree(base.sha), merge_tree)
             checks, tests = gate_project.selected(side, paths)
             planned = self.tests_plan(known, side.tests, base.sha, merge_tree, paths) if tests else None
-            out.append(Target(head, label, side, inputs(side, merge_tree), checks, number, base, planned))
+            asked = max((at for at in (self.pushers.pushed_at.get(head), gate_trust.epoch(pr.get('created_at')))
+                         if at is not None), default=None)
+            out.append(Target(head, label, side, inputs(side, merge_tree), checks, number, base, planned, asked))
         self.set_live(out, listed, whole=pr_number is None)
         return out
 
@@ -706,6 +715,11 @@ class Gate:
             return 'failure'
         role = role_of(target)
         before = self.role_row(sha, role)
+        # The first verdict of a head counts from its push, or from the rerun asked for it. A later one (a tip
+        # checked again, a PR moved to another base branch) has no such moment, and its history line has no wait.
+        asked = None
+        if before.get('state') not in FINAL and before.get('state') != 'rechecking':
+            asked = max((at for at in (target.asked, self.rerun_at.get(sha)) if at is not None), default=None)
         rechecking = (target.number is None and before.get('state') in ('success', 'rechecking')
                       and selection_of(before.get('key')) == selection_of(key))
         if rechecking:
@@ -719,6 +733,7 @@ class Gate:
             suites += [side.tests.suite(number, files) for number, files in enumerate(target.tests.shards, 1)]
             if target.tests.full:
                 label += f' (every test: {target.tests.full})'
+        started = time.time()
         queued = [(suite.id, self.suite_future(suite, target.inputs, target.number, superseded, revert=revert, waits=waits))
                   for suite in suites]
         if waits is not None:
@@ -764,6 +779,17 @@ class Gate:
             detail = f'{label}: ' + ', '.join(report) + skipped
             if len(detail) <= STATUS_LIMIT:
                 break
+        detail = gate_report.with_code(gate_report.outcome(results), detail, STATUS_LIMIT)
+        if target.number is not None and state != 'pending':
+            self.report(target, results, state)
+        if state != 'pending':
+            self.rerun_at.pop(sha, None)
+            try:
+                gate_history.append(self.state_dir, gate_history.entry(target.label, target.number, sha, state,
+                                                                       results, started, hosts=self.host_sizes(),
+                                                                       asked=asked))
+            except (OSError, ValueError, TypeError) as error:   # the page's history never blocks a verdict
+                log(f'{self.slug} {sha[:12]} gate history: {error}')
         if rechecking and state == 'pending':
             self.record(sha, role, dict(before, key=key, state='rechecking', retry_at=retry_at, at=now()), github=False)
         elif rechecking and state == 'success' and before.get('description') == detail[:STATUS_LIMIT]:
@@ -771,6 +797,40 @@ class Gate:
         else:
             self.post(sha, state, detail, key, base=base, retry_at=retry_at)
         return state
+
+    def report(self, target, results, state):
+        """Keep the PR's one gate comment in step with this verdict: the failing output, or passed once it was red.
+        A comment that fails to post is logged; the status never waits for it."""
+        base = target.base
+        if not COMMENTS or (base and self.pr_bases.get((base.number, target.sha)) != (base.ref, base.generation)):
+            return
+        try:
+            body = (gate_report.comment_body(target.label, target.sha, results) if state != 'success'
+                    else gate_report.green_body(target.label, target.sha))
+            if body is None:
+                return
+            found = self.gate_comment(target.number)
+            if found is None and state == 'success':
+                return      # a PR that was never red gets no comment
+            if found is None:
+                self.gh('-X', 'POST', f'repos/{self.slug}/issues/{target.number}/comments', '-f', 'body=' + body)
+            elif found.get('body') != body:
+                self.gh('-X', 'PATCH', f'repos/{self.slug}/issues/comments/{found["id"]}', '-f', 'body=' + body)
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+            log(f'{self.slug} PR {target.number}: gate comment failed: {error}')
+
+    def gate_comment(self, number):
+        """The gate's own comment on PR `number` (MARKER, posted by the gate's login), or None."""
+        publisher = site_config.gate_publisher()
+        for page in range(1, 11):
+            rows = self.gh(f'repos/{self.slug}/issues/{number}/comments?per_page=100&page={page}') or []
+            for row in rows:
+                author = (row.get('user') or {}).get('login')
+                if (row.get('body') or '').startswith(gate_report.MARKER) and (not publisher or author == publisher):
+                    return row
+            if len(rows) < 100:
+                return None
+        return None
 
     def needs_gate(self, target):
         posted = self.role_row(target.sha, role_of(target))
@@ -787,6 +847,10 @@ class Gate:
                 if any(key[0] == sha and not waits.done() for key, waits in self.target_waits.items()):
                     continue
             forget(self.store, sha)
+            try:
+                self.rerun_at[sha] = request.stat().st_mtime
+            except OSError:
+                pass
             request.unlink()        # a request marker that this service wrote nothing else into
             log(sha[:12] + ' rerun requested')
 
@@ -934,6 +998,45 @@ def find(store, ref):
                                        check=True).stdout)
         return pr['head']['sha'], pr['base']
     raise SystemExit('unknown PR or commit: ' + ref)
+
+
+def measured_cores(path=HOME / '.local/share/compute-router/jobs.log', tail=1 << 20):
+    """{host: CPU count} that heavy measured on each host (host_ncpu of its newest line in jobs.log)."""
+    found = {}
+    try:
+        with open(path, 'rb') as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - tail))
+            lines = stream.read().splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        if b'"host_ncpu"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        cores = row.get('host_ncpu') if isinstance(row, dict) else None
+        if isinstance(row.get('host'), str) and isinstance(cores, int) and not isinstance(cores, bool) and cores > 0:
+            found[row['host']] = cores
+    return found
+
+
+def host_sizes():
+    """Each job host's cores and OS for the Gate page's cost card: cores from system.json, else as heavy measured
+    them on the host (heavy host add leaves cores out and measures them); {} when unknown."""
+    try:
+        system = site_config.system()
+        path = system.sibling(site_config.source())
+        hosts = system.load(path).get('hosts', {}) if path else {}
+    except (OSError, ValueError) as error:
+        log(f'host sizes: {error}')
+        return {}
+    measured = measured_cores()
+    return {name: {'cores': host.get('cores') if isinstance(host.get('cores'), int) else measured.get(name),
+                   'os': host.get('os')}
+            for name, host in hosts.items() if isinstance(host, dict)}
 
 
 def gate_home():

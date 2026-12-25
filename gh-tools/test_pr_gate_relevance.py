@@ -92,7 +92,7 @@ class RelevanceGateTest(unittest.TestCase):
         head, tests, description = self.gate_pr(30, {'watcher/goal_alerts.py': ALERTS_NEW})
         self.assertEqual(tests, ['watcher/test_throughput.py'])
         self.assertEqual(self.fx.states(head), ['pending', 'failure'])
-        self.assertRegex(description, r'^PR 30: router pass, tests fail \(log \S+-tests-1-\S+\.log\)$')
+        self.assertRegex(description, r'^PR 30: router pass, tests fail \(log \S+-tests-1-\S+\.log\) \[HV-201\]$')
 
     def test_an_unchanged_test_that_reads_the_changed_config_runs(self):
         self.start({'router/peak_admission.py': 'LIMIT = 2\n', 'config/routing.json': '{"gate_workers": 2}\n',

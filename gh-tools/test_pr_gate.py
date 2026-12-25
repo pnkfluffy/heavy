@@ -94,6 +94,7 @@ class Fixture:
         self.repo = {'id': 42, 'full_name': 'x/y', 'private': True}
         self.protected = [MAIN, CIQ]
         self.posts = []
+        self.comments, self.comment_writes = [], []
         self.creators = {}      # index in posts -> the login that posted it; default the gate publisher
         self.mergeable = {}
         self.activity = {}      # branch ref -> repository activity rows, newest first
@@ -148,6 +149,16 @@ class Fixture:
     def runner(self, argv, stop=None, **kwargs):
         if argv[0] == 'gh':
             args = argv[2:]
+            if args[0] == '-X' and '/comments' in args[2]:
+                body = next(arg.split('=', 1)[1] for arg in args[3:] if arg.startswith('body='))
+                if args[1] == 'POST':
+                    number = int(args[2].split('/issues/', 1)[1].split('/', 1)[0])
+                    self.comments.append({'id': len(self.comments) + 1, 'pr': number, 'body': body,
+                                          'user': {'login': PUBLISHER}})
+                else:
+                    self.comments[int(args[2].rsplit('/', 1)[1]) - 1]['body'] = body
+                self.comment_writes.append(args[1])
+                return subprocess.CompletedProcess(argv, 0, '{}', '')
             if args[0] == '-X':
                 fields = dict(arg.split('=', 1) for arg in args[3:] if '=' in arg)
                 self.posts.append((args[2].rsplit('/', 1)[1], fields['state'], fields['description']))
@@ -160,6 +171,9 @@ class Fixture:
                          'creator': {'login': self.creators.get(index, PUBLISHER)}}
                         for index, (posted, state, detail) in enumerate(self.posts) if posted == sha]
                 return subprocess.CompletedProcess(argv, 0, json.dumps(rows[::-1][:100]), '')
+            if '/issues/' in path and '/comments?' in path:
+                number = int(path.split('/issues/', 1)[1].split('/', 1)[0])
+                return subprocess.CompletedProcess(argv, 0, json.dumps([c for c in self.comments if c['pr'] == number]), '')
             if path == repo_path:
                 return subprocess.CompletedProcess(argv, 0, json.dumps(self.repo), '')
             if path.startswith(repo_path + '/activity?'):
@@ -270,7 +284,7 @@ class PrGateTest(unittest.TestCase):
         self.assertEqual(self.fx.states(head), ['pending', 'success', 'pending', 'failure'])
         description = self.description(head)
         self.assertTrue(description.startswith('main: router pass, router-mac pass, dashboard fail (log '), description)
-        self.assertTrue(description.endswith('), export pass'), description)
+        self.assertTrue(description.endswith('), export pass [HV-201]'), description)
 
     def test_pr_rename_out_of_router_still_gates_the_removed_router_path(self):
         base = self.fx.commit_tree(MAIN, self.fx.head(MAIN), {'router/guide.md': 'guide\n'})
@@ -291,9 +305,35 @@ class PrGateTest(unittest.TestCase):
         self.gate.tick(wait=True, pr_number=40)
         self.assertEqual(self.fx.states(head), ['pending', 'failure'])
         self.assertEqual(self.description(head),
-                         f'PR {40}: router pass, dashboard fail, export pass. Skipped router-mac (not run for this diff)')
+                         f'PR {40}: router pass, dashboard fail, export pass. Skipped router-mac (not run for this diff) [HV-201]')
         pr_gate.forget(self.gate.store, head)
         self.assertFalse([key for key in self.gate.store.data['suites'] if key.startswith('dashboard:')])
+
+    def test_a_red_pr_gets_one_comment_with_the_failing_output_and_it_turns_green(self):
+        green = self.fx.open_pr(41, MAIN, {'router/x.py': 'x\n'})
+        self.gate.tick(wait=True, pr_number=41)
+        self.assertEqual(self.fx.states(green), ['pending', 'success'])
+        self.assertEqual(self.fx.comments, [])          # a PR that was never red gets no comment
+        red = self.fx.open_pr(42, MAIN, {'dashboard/BAD': ''})
+        self.gate.tick(wait=True, pr_number=42)
+        self.assertEqual(self.fx.states(red), ['pending', 'failure'])
+        [comment] = self.fx.comments
+        self.assertEqual(comment['pr'], 42)
+        self.assertTrue(comment['body'].startswith(pr_gate.gate_report.MARKER))
+        self.assertIn('HV-201', comment['body'])
+        self.assertIn('<b>dashboard</b>: HV-201 · fail · exit 1', comment['body'])
+        self.assertNotIn('<b>router</b>', comment['body'])
+        fixed = self.fx.open_pr(42, MAIN, {'dashboard/page.html': 'x\n'})
+        self.gate.tick(wait=True, pr_number=42)
+        self.assertEqual(self.fx.states(fixed), ['pending', 'success'])
+        self.assertEqual(len(self.fx.comments), 1)      # the same comment, edited
+        self.assertIn('passed', self.fx.comments[0]['body'])
+        self.assertEqual(self.fx.comment_writes, ['POST', 'PATCH'])
+        history = [json.loads(line) for line in (self.gate.state_dir / 'history.jsonl').read_text().splitlines()]
+        self.assertEqual([(row['pr'], row['state'], row['code']) for row in history],
+                         [(41, 'success', None), (42, 'failure', 'HV-201'), (42, 'success', None)])
+        self.assertEqual(history[1]['checks']['dashboard']['code'], 'HV-201')
+        self.assertGreaterEqual(history[1]['wall_s'], 0)
 
     def test_the_base_project_file_decides_the_suites(self):
         guard = {'id': 'export-guard', 'run': ['/bin/sh', '-c', 'test ! -e GUARD_BAD'], 'when': 'always', 'seconds': 45}

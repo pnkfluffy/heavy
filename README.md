@@ -122,6 +122,10 @@ Then start the gate in the Heavy checkout with `python3 gh-tools/pr_gate.py run`
 
 On A, where you write code, `heavy host add deviceb me@deviceb.local` sends your jobs to B. On B, always on, link `heavy` and run `heavy host add`, `heavy project add` and `pr_gate.py run`, so PR gates run while A sleeps. When both send jobs to B, add [`ciq`](#share-the-fleet-between-many-agents-optional-ciq) there.
 
+### When a gate is red
+
+The `ci-cd/gate` status ends with an outcome code that says whose problem it is: `HV-1xx` for the CI machines (`HV-101` setup failed, `HV-102` no host answered, `HV-103` Heavy failed during the check) and `HV-2xx` for the change (`HV-201` a check failed, `HV-211` a check ran past its time limit, `HV-221` passed on retry, a flaky check). On a red PR the gate also keeps one PR comment with the last 80 lines of each failing check's log, and edits it when the PR turns green (`gh-tools/gate_report.py`). `PR_GATE_COMMENTS=0` turns the comment off. The log goes to the PR as the check printed it, less the gate account's home folder, so a check that prints a secret puts it on the PR. The gate also appends one line per verdict to `history.jsonl` in its state folder (`gh-tools/gate_history.py`, at most 2 MB): each check's result, host and seconds, the outcome code, and `wait_s`, the seconds from the push to the gate's start.
+
 ### Share the fleet between many agents (optional `ciq`)
 
 Add the queue when several callers or coding agents share the hosts. `ciq` gives each waiting job a turn by lane and age. Run it on one controller host, in the Heavy checkout:
