@@ -1,23 +1,25 @@
-"""S7 revert, the planning half. Revert-only (rule R080).
-
-What is built: the pure decisions and the revert tree.
-  shape        the culprit is a two-parent merge or a one-parent landing when repo.merge allows it,
-               and is not itself a revert
-  path class   never-auto (escalate; a revert never undoes a migration), confirm-only, or eligible, from
-               .ci/factory.json revert.neverAuto / revert.confirmOnly; `glob#key,key` counts only when one of
-               those top-level keys differs between the culprit's first parent and the culprit
-  exact tree   the tree of "revert the culprit's merge on top of the base": a three-way merge with the
-               culprit as merge base, the base as ours and the culprit's first parent as theirs
-               (`git merge-tree --write-tree --merge-base`); a conflict names the next rung (compound set)
-Not built yet (the shadow says so): the probe-evidence decisions (head re-runs, fresh parent confirmation,
-reverted re-run), the compound set and the restored tree, and landing the revert through S2.
+"""Plan a first-parent revert without changing the checkout. Keep migrations and require confirmation where configured.
+Merge the base and culprit parent with the culprit as merge base. Conflicts select the compound-set rung.
 """
+from __future__ import annotations
+
 import json
 import re
 import subprocess
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from fnmatch import fnmatchcase
+from pathlib import Path
+from typing import Literal, TypedDict, Union, cast
 
 from . import globs
 from .rules import get as rule
+from .tree import git_blob
+
+_KeyPath = tuple[Union[str, int], ...]
+_Policy = Literal['never-auto', 'confirm-only', 'eligible']
+PathClass = TypedDict('PathClass', {'class': _Policy, 'paths': list[str], 'reasons': list[str]})
+_RawRule = TypedDict('_RawRule', {'glob': str, 'reason': str})
+
 
 REVERT_SUBJECT = re.compile(r'^revert\b|ci-kit/revert-', re.I | re.M)
 
@@ -26,21 +28,21 @@ class RevertError(RuntimeError):
     pass
 
 
-def git(checkout, *args, check=True):
+def git(checkout: str | Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(['git', '-C', str(checkout), *args], capture_output=True, text=True, timeout=120)
     if check and result.returncode != 0:
         raise RevertError('git %s: %s' % (' '.join(args[:3]), (result.stderr.strip().splitlines() or ['exit %d' % result.returncode])[0]))
     return result
 
 
-def shape(checkout, culprit, merge=None):
+def shape(checkout: str | Path, culprit: str, merge: str | None = None) -> dict[str, str] | None:
     """Check the landing against the configured merge method, or use its parent count by default."""
     if merge == 'rebase':
         return {'action': 'escalate', 'code': 'rebase-landing',
                 'reason': 'repo.merge is "rebase". Revert the landing manually to account for all its commits.'}
     parents = git(checkout, 'rev-list', '--parents', '-n', '1', culprit).stdout.split()
     if len(parents) != 3 and not (merge in (None, 'squash') and len(parents) == 2):
-        expected = 'a two-parent merge' if merge == 'merge-commit' else 'a one-parent or two-parent landing'
+        expected = {'merge-commit': 'a two-parent merge'}.get(merge, 'a one-parent or two-parent landing')
         return {'action': 'escalate', 'code': 'not-a-merge', 'reason': 'culprit %s is not %s' % (culprit[:8], expected)}
     subject = git(checkout, 'log', '-1', '--format=%s', culprit).stdout
     second = git(checkout, 'log', '-1', '--format=%s', parents[2]).stdout if len(parents) == 3 else ''
@@ -49,81 +51,77 @@ def shape(checkout, culprit, merge=None):
     return None
 
 
-def _jsonc(text):
-    text = re.sub(r'//[^\n]*|/\*.*?\*/', '', text or '', flags=re.S)
-    text = re.sub(r',(\s*[}\]])', r'\1', text)
-    return json.loads(text) if text.strip() else {}
+def _jsonc(text: str) -> Mapping[str, object]:
+    stripped = re.sub(r'//[^\n]*|/\*.*?\*/', '', text or '', flags=re.S)
+    return cast(dict[str, object], json.loads(re.sub(r',(\s*[}\]])', r'\1', stripped))) if stripped.strip() else {}
 
 
-def _toml_tables(text):
-    """Top-level TOML keys and tables as text blocks (enough to tell whether a key changed)."""
-    blocks, current = {}, None
-    for line in (text or '').splitlines():
-        header = re.match(r'^\s*\[\[?\s*([A-Za-z0-9_.-]+)', line)
-        if header:
-            current = header.group(1).split('.')[0]
-        key = re.match(r'^([A-Za-z0-9_-]+)\s*=', line)
-        name = current if current else (key.group(1) if key else None)
-        if name:
-            blocks.setdefault(name, []).append(line)
-    return {k: '\n'.join(v) for k, v in blocks.items()}
+def _selected(value: object, parts: Sequence[str], path: _KeyPath = ()) -> Iterator[tuple[_KeyPath, str]]:
+    """Keep concrete keys and array positions so moving a migration changes the selection."""
+    if not parts:
+        yield path, type(value).__name__ if isinstance(value, (dict, list)) else repr(value)
+    if isinstance(value, list):
+        for index, item in enumerate(cast(list[object], value)):
+            yield from _selected(item, parts, (*path, index))
+    elif isinstance(value, dict):
+        for name, child in cast(dict[str, object], value).items():
+            if not parts or fnmatchcase(name, parts[0]):
+                yield from _selected(child, parts[1:], (*path, name))
+            elif name == '.'.join(parts):
+                yield from _selected(child, (), (*path, name))
 
 
-def changed_keys(checkout, culprit, path, keys):
-    """The keys of a config file that differ between the culprit's first parent and the culprit (None: unknown)."""
-    before = git(checkout, 'show', '%s^1:%s' % (culprit, path), check=False)
-    after = git(checkout, 'show', '%s:%s' % (culprit, path), check=False)
+def changed_keys(checkout: str | Path, culprit: str, path: str, keys: Iterable[str]) -> list[str] | None:
+    """The keys that differ from the first parent. None means the file could not be parsed."""
     try:
+        parse = _jsonc
         if path.endswith('.toml'):
-            a, b = _toml_tables(before.stdout if before.returncode == 0 else ''), _toml_tables(after.stdout if after.returncode == 0 else '')
-        else:
-            a = _jsonc(before.stdout) if before.returncode == 0 else {}
-            b = _jsonc(after.stdout) if after.returncode == 0 else {}
-    except ValueError:
+            import tomllib
+
+            parse = tomllib.loads
+        a, b = (parse(git_blob(checkout, ref, path, timeout=120) or '') for ref in (culprit + '^1', culprit))
+        return [key for key in keys if dict(_selected(a, key.split('.'))) != dict(_selected(b, key.split('.')))]
+    except (ImportError, ValueError, RecursionError):
         return None
-    return [k for k in keys if json.dumps(a.get(k), sort_keys=True) != json.dumps(b.get(k), sort_keys=True)]
 
 
-def path_class(cfg, checkout, culprit):
-    paths = [p for p in git(checkout, 'diff', '--name-only', '%s^1' % culprit, culprit).stdout.splitlines() if p]
-    never, confirm = [], []
-    for item in cfg['revert'].get('neverAuto', []):
-        glob, keys = globs.split_rule(item['glob'])
-        for path in paths:
-            if globs.matches([glob], path):
-                hit = changed_keys(checkout, culprit, path, keys) if keys else True
-                if hit is None or hit:
-                    never.append('%s: %s' % (path, item['reason']))
-    for item in cfg['revert'].get('confirmOnly', []):
-        glob, _ = globs.split_rule(item['glob'])
-        if any(globs.matches([glob], p) for p in paths):
-            confirm.append(item['reason'])
-    if never:
-        return {'class': 'never-auto', 'reasons': sorted(set(never)), 'paths': paths}
-    if confirm:
-        return {'class': 'confirm-only', 'reasons': sorted(set(confirm)), 'paths': paths}
-    return {'class': 'eligible', 'reasons': [], 'paths': paths}
+def _matching(rows: Iterable[_RawRule], paths: Sequence[str]) -> Iterable[tuple[str, list[str], Iterator[str]]]:
+    for row in rows:
+        pattern, keys = globs.split_rule(row['glob'])
+        yield row['reason'], keys, filter(globs.matcher([pattern]), paths)
 
 
-def exact_tree(checkout, culprit, base):
+def path_class(cfg: Mapping[str, object], checkout: str | Path, culprit: str) -> PathClass:
+    paths = list(filter(None, git(checkout, 'diff', '--name-only', f'{culprit}^1', culprit).stdout.splitlines()))
+    if not paths:
+        return {'class': 'eligible', 'reasons': [], 'paths': paths}
+    rules = cast(Mapping[str, Iterable[_RawRule]], cfg['revert'])
+    never = {f'{path}: {reason}' for reason, keys, matches in _matching(rules.get('neverAuto', ()), paths)
+             for path in matches if not keys or changed_keys(checkout, culprit, path, keys) != []}
+    confirm = {reason for reason, _, matches in _matching(rules.get('confirmOnly', ()), paths) if any(matches)}
+    policy: _Policy = 'never-auto' if never else 'confirm-only' if confirm else 'eligible'
+    return {'class': policy, 'reasons': sorted(never or confirm), 'paths': paths}
+
+
+def exact_tree(checkout: str | Path, culprit: str, base: str) -> tuple[str | None, list[str]]:
     """Rung 1 of the ladder: (tree, conflicts). The tree is None on a conflict."""
     result = git(checkout, 'merge-tree', '--write-tree', '--name-only', '--no-messages', '--merge-base=' + culprit,
                  base, culprit + '^1', check=False)
     lines = result.stdout.splitlines()
-    if result.returncode == 0 and lines:
-        return lines[0], []
     if result.returncode == 1:
         return None, sorted(set(lines[1:]))
+    if not result.returncode and lines:
+        return lines[0], []
     raise RevertError('git merge-tree: ' + (result.stderr.strip() or 'exit %d' % result.returncode))
 
 
-def plan(cfg, checkout, culprit, base):
+def plan(cfg: Mapping[str, object], checkout: str | Path, culprit: str, base: str) -> dict[str, object]:
     """The engine's revert plan for one culprit at a landing head `base`. Pure apart from git reads."""
     if not rule('revert.only') or rule('revert.undoMigrations'):
         raise RevertError('rules.json: revert-only and never-undo-migrations must hold')
-    out = {'culprit': culprit, 'base': base, 'ladder': rule('revert.ladder')}
-    held = shape(checkout, culprit, cfg.get('repo', {}).get('merge'))
-    if held:
+    out: dict[str, object] = {'culprit': culprit, 'base': base, 'ladder': rule('revert.ladder')}
+    repo = cast(Mapping[str, str], cfg.get('repo', {}))
+    if held := shape(checkout, culprit, repo.get('merge')):
         return dict(out, **held)
     klass = path_class(cfg, checkout, culprit)
     out['pathClass'] = klass

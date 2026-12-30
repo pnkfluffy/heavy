@@ -37,3 +37,10 @@ def block_live_logs(event, args):
 
 
 sys.addaudithook(block_live_logs)
+
+if os.environ.get("HEAVY_INPUT_TRACE"):
+    try:
+        import input_trace
+    except BaseException as error:
+        sys.stderr.write("input tracer cannot start: %r\n" % (error,))
+        os._exit(70)

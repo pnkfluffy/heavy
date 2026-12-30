@@ -88,7 +88,8 @@ def stop(child):
             os.killpg(child.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-    return child.wait()
+        code = child.wait()
+    return code
 
 
 def run(step, root, limit):

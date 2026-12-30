@@ -66,8 +66,9 @@ def compile_tree(folder, release):
     cache_prefix = sys.pycache_prefix
     sys.pycache_prefix = None
     try:
-        compileall.compile_dir(str(folder), ddir=str(release), quiet=2, force=True,
-                               invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        if not compileall.compile_dir(str(folder), ddir=str(release), quiet=2, force=True,
+                                      invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH):
+            raise OSError('could not compile Python files for release ' + str(release))
     finally:
         sys.pycache_prefix = cache_prefix
 

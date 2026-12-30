@@ -71,6 +71,55 @@ class RunHistory(unittest.TestCase):
         out = by_key(runs.update(T0 + 60, [], None, retry))
         self.assertEqual((out["root"]["status"], out["retry"]["status"]), ("ok", "fail"))
 
+    def test_a_finished_run_shows_how_heavy_classed_its_end(self):
+        ends = {"stopped": {"exit": 143, "attempt_class": "cancelled", "attempt_reason": "caller signal SIGTERM",
+                            "caller_signal": "SIGTERM"},
+                "refused": {"exit": 98, "attempt_class": "infra", "attempt_reason": "storage_reservation_failed"},
+                "lost-link": {"exit": 130, "attempt_class": "infra", "attempt_reason": "caller signal SIGINT after 9 SSH reconnects"},
+                "infra-code": {"exit": 98, "attempt_class": "command", "attempt_reason": "command failed"},
+                "red": {"exit": 1, "attempt_class": "command", "attempt_reason": "command failed"},
+                "old-log": {"exit": 2}}
+        runs = river.Runs()
+        runs.update(T0, [job(k, 60) for k in ends], None, None)
+        health = attempts.collect([dict(end, ts=T0, job=k, host="mini-1") for k, end in ends.items()], (), (), (), (), ())
+        out = by_key(runs.update(T0 + 5, [], None, health))
+        self.assertEqual({k: r["status"] for k, r in out.items()},
+                         {"stopped": "cancelled", "refused": "infra", "lost-link": "infra", "infra-code": "infra",
+                          "red": "fail", "old-log": "fail"})
+        self.assertEqual({k: out["stopped"][k] for k in ("exit", "signal", "attempt_class", "attempt_reason")},
+                         {"exit": 143, "signal": "SIGTERM", "attempt_class": "cancelled", "attempt_reason": "caller signal SIGTERM"})
+        self.assertEqual((out["infra-code"]["exit"], out["infra-code"]["attempt_class"]), (98, "command"))
+        self.assertNotIn("attempt_class", out["old-log"])
+
+    def test_the_end_of_a_run_reaches_the_page_without_paths_or_env_values(self):
+        runs = river.Runs()
+        runs.update(T0, [job("a", 60)], None, None)
+        end = {"ts": T0, "job": "a", "host": "mini-1", "exit": 98, "attempt_class": "infra", "job_id": "43",
+               "attempt_reason": "start refused: /var/lib/store/x is full", "duration_s": 61.5,
+               "cmd": "TOKEN=hunter2 npm run gate -- --profile full"}
+        out = by_key(runs.update(T0 + 5, [], None, attempts.collect([end], (), (), (), (), ())))["a"]
+        self.assertEqual({k: out[k] for k in ("cmd", "attempt_reason", "caller_job", "duration_s")},
+                         {"cmd": "npm run gate --", "attempt_reason": "start refused: … is full",
+                          "caller_job": "43", "duration_s": 61.5})
+        self.assertNotIn("hunter2", repr(out))
+
+    def test_a_classed_end_stays_when_the_health_forgets_the_job(self):
+        runs = river.Runs()
+        runs.update(T0, [job("a", 60)], None, None)
+        runs.update(T0 + 5, [], None, red("a"))
+        self.assertEqual(by_key(runs.update(T0 + 90, [], None, CLEAN))["a"]["status"], "fail")
+
+    def test_a_run_keeps_its_queue_start_usual_time_and_caller(self):
+        runs = river.Runs()
+        waited = job("waited", 100, waited_s=30, usual_s=420, caller="land gate")
+        first = by_key(runs.update(T0, [waited, job("straight", 100, waited_s=0, caller="")], None, None))
+        self.assertEqual((first["waited"]["started_at"], first["waited"]["queued_at"]), (T0 - 100, T0 - 130))
+        self.assertEqual(first["straight"]["queued_at"], first["straight"]["started_at"])
+        self.assertNotIn("caller", first["straight"])
+        done = by_key(runs.update(T0 + 5, [], None, None))["waited"]
+        self.assertEqual({k: done[k] for k in ("status", "queued_at", "waited_s", "usual_s", "caller")},
+                         {"status": "ended", "queued_at": T0 - 130, "waited_s": 30, "usual_s": 420, "caller": "land gate"})
+
     def test_agent_runs_have_their_own_key_and_lane_and_no_result(self):
         runs = river.Runs()
         out = by_key(runs.update(T0, None, agents(T0 - 10, ("r1", 300)), CLEAN))

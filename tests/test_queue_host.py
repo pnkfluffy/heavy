@@ -45,7 +45,7 @@ def answer_once(path, reply):
 
 
 class NoProjectReserve(unittest.TestCase):
-    """The CI admin M4, decision 4: no per-project reserve in heavy. An outside start needs the queue's go that names the
+    """No per-project reserve in heavy. An outside start needs the queue's go that names the
     plug, so a reply without it gets no ask (it fails closed with the queue's own reason)."""
 
     def test_no_reserve_and_no_go_fails_closed(self):
@@ -82,7 +82,7 @@ class RequiredCallerWaits(unittest.TestCase):
     def run_pass(self, miss):
         candidates, reasons = [(0.5, T("{mini2}")), (0.4, T("{mini3}"))], {}
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(heavy, "ciq_client", self.Client(miss)), mock.patch.object(heavy, "_GATE_JOB", {"job": "j1"}), \
+        with mock.patch.object(heavy, "ciq_client", self.Client(miss)), mock.patch.object(heavy, "_GATE_JOB", heavy.job_record.Job({"job": "j1"})), \
                 mock.patch.dict(os.environ, {"CIQ_REQUIRED": "1"}), \
                 mock.patch.dict(heavy.__dict__, {"_CIQ_CLOSED_NOTE": {}}), mock.patch.object(heavy, "queue_note", lambda text, state: err.write(text + "\n")), \
                 contextlib.redirect_stdout(out):
@@ -105,9 +105,45 @@ class RequiredCallerWaits(unittest.TestCase):
         self.assertEqual(out, "")
 
 
+    def test_the_waiting_line_names_the_silent_queue_and_not_the_hosts(self):
+        """ciq.sock was lost and the waiting line had one refusal per host."""
+        notes, passes = [], []
+        client = self.Client({"why": "no connection", "s": 0.0, "at": time.time()})
+        probe = {"jobs_writable": True, "tools": [], "ncpu": 10, "load": [0]}
+
+        def sleep(seconds):
+            passes.append(seconds)
+            if len(passes) == 2:
+                client.report = lambda *args, **kw: {"mode": "order", "turn": [], "placement": True}      # it answers again
+                client.deny_reason = lambda name: "queue: an earlier job goes first"
+            if len(passes) == 3:
+                raise StopIteration
+
+        cfg = {"classes": {"compute": {"prefer": ["mini1"]}}, "machines": {"mini1": {"cores": 10}}, "ciq_required": True, "queue_poll_s": 0}
+        fakes = dict(ciq_client=client, _GATE_JOB=heavy.job_record.Job({"job": "j1"}), ciq_sleep=sleep,
+                     queue_note=lambda text, *args, **kw: notes.append(text), admission_probe=lambda *args, **kw: dict(probe),
+                     mini_start_slot_block=lambda *args, **kw: None, mini_memory_block=lambda *args, **kw: None,
+                     disk_gate=lambda *args, **kw: (True, None), measured_mini=lambda *args, **kw: .5,
+                     reexec_if_code_changed=lambda *args, **kw: None, config_changed_since=lambda *args, **kw: False,
+                     copy_slots_in_use=lambda *args, **kw: (0, 0, {}), class_prefer=lambda *args, **kw: ["mini1"])
+        with mock.patch.multiple(heavy, **fakes), mock.patch.dict(heavy.__dict__, CIQ_SILENT={}), \
+                mock.patch.dict(os.environ, {}, clear=True), self.assertRaises(StopIteration):
+            heavy.pick_measured("compute", cfg, None, (2, 1), [], lambda *args, **kw: True, "medium", None)
+        waiting = [text for text in notes if "; waiting (" in text]
+        self.assertEqual(len(waiting), 3, notes)
+        for text in waiting[:2]:
+            self.assertRegex(text, r"\Athe queue does not answer since [0-9]{2}:[0-9]{2} [^;]+; waiting \([0-9]+s\)\Z")
+        self.assertIn("an earlier job goes first", waiting[2])
+
+
+    def test_the_waiting_line_has_the_day_when_the_silence_began_before_today(self):
+        for ago, form in ((0, r"\A[0-9]{2}:[0-9]{2} \S+\Z"), (26 * 3600, r"\A[0-9]{2} [A-Z][a-z]{2} [0-9]{2}:[0-9]{2} \S+\Z")):
+            with mock.patch.dict(heavy.__dict__, CIQ_SILENT={"since": time.time() - ago}):
+                self.assertRegex(heavy.ciq_silent_since(), form)
+
+
 class OlderQueue(unittest.TestCase):
-    """A queue below protocol 3 gives no CPU placement turns. heavy keeps the hosts of its turn list (the path of
-    the release before 1b20e5bd) and refuses no host because the queue is older (SIMPLER.md 2.3, Stage 0 PR 3)."""
+    """A queue below protocol 3 gives no CPU placement turns. heavy keeps the hosts of its turn list and refuses no host because the queue is older."""
 
     class Client(object):
         API = 2
@@ -136,7 +172,7 @@ class OlderQueue(unittest.TestCase):
     def run_pass(self, client):
         candidates, reasons = [(0.5, T("{mini2}")), (0.4, T("{mini3}"))], {}
         cfg = {"machines": {T("{mini2}"): {}, T("{mini3}"): {}}}
-        with mock.patch.object(heavy, "ciq_client", client), mock.patch.object(heavy, "_GATE_JOB", {"job": "j1"}), \
+        with mock.patch.object(heavy, "ciq_client", client), mock.patch.object(heavy, "_GATE_JOB", heavy.job_record.Job({"job": "j1"})), \
                 mock.patch.object(heavy, "queue_note", lambda text, state: None):
             heavy.ciq_pass("compute", None, False, object(), time.time(), [1], candidates, reasons, {}, [], {}, cfg=cfg)
         return [name for _, name in candidates], reasons
@@ -166,7 +202,7 @@ class MergeBatchTurnWait(unittest.TestCase):
         candidates = [(0.5, T("{mini2}")), (0.4, T("{mini3}")), (0.3, heavy.LOCAL_HOST)]
         reasons = {}
         cfg = {"machines": {T("{mini2}"): {}, T("{mini3}"): {}}}
-        job = {"job": "j1", "merge_batch": {"project": "beta", "id": "unit-2", "recovery": False}}
+        job = heavy.job_record.Job({"job": "j1", "merge_batch": {"project": "beta", "id": "unit-2", "recovery": False}})
         with mock.patch.object(heavy, "ciq_client", self.Client(3, None)), mock.patch.object(heavy, "_GATE_JOB", job), \
                 mock.patch.object(heavy, "queue_note", lambda text, state: None):
             heavy.ciq_pass("compute", None, False, object(), time.time(), [1], candidates, reasons, {}, [], {}, cfg=cfg)
@@ -176,7 +212,7 @@ class MergeBatchTurnWait(unittest.TestCase):
 
 class StaleClientHeals(unittest.TestCase):
     """A heavy process that imported an old ciq_client (no take_turn) before a CIQ rollback and roll-forward heals
-    itself and keeps its place; if it cannot, it stays queued, yields its turns and alerts once (rule R147)."""
+    itself and keeps its place; if it cannot, it stays queued, yields its turns and alerts once."""
 
     OLD = ("calls = []\n"
            "def _drop(failed=True):\n    calls.append('drop')\n"
@@ -200,7 +236,7 @@ class StaleClientHeals(unittest.TestCase):
         self.old = old
         self.addCleanup(self.restore, saved)
         self.alerts = []
-        for patcher in (mock.patch.object(heavy, "ciq_client", old), mock.patch.object(heavy, "_GATE_JOB", {"job": "j1"}),
+        for patcher in (mock.patch.object(heavy, "ciq_client", old), mock.patch.object(heavy, "_GATE_JOB", heavy.job_record.Job({"job": "j1"})),
                         mock.patch.object(heavy, "queue_note", lambda text, state: None),
                         mock.patch.object(heavy, "say", lambda text: None), mock.patch.object(heavy, "warn", lambda text: None),
                         mock.patch.object(heavy, "ciq_heal_alert", lambda text, cfg: self.alerts.append(text))):

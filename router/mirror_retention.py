@@ -1,15 +1,31 @@
 """Verify eviction candidates against the independent source's remote refs."""
-from functools import lru_cache
 import json
 import os
 import re
 import subprocess
+from collections.abc import Mapping
+from functools import lru_cache
+from typing import Protocol, cast
+
+from typed import Json
+
+
+class Backend(Protocol):
+    """heavy's SSH backend of one machine."""
+
+    def _ssh(self, remote_cmd: str, *, timeout: int, input: str) -> subprocess.CompletedProcess[str]: ...
+
+    def remote_command(self, action: str) -> str: ...
+
+    @staticmethod
+    def mirror_candidates(backend: "Backend", request: str) -> subprocess.CompletedProcess[str]:
+        return backend._ssh(backend.remote_command("mac-mirror-candidates"), timeout=60, input=request)
 
 
 @lru_cache(maxsize=4)
-def source_objects(path):
-    # Reachable objects in the source's published refs can be fetched again.
-    # Avoid a lazy fetch while making a cleanup decision.
+def source_objects(path: str) -> set[str]:
+    """Reachable objects in the source's published refs can be fetched again. Avoid a lazy fetch while making a
+    cleanup decision."""
     seen = subprocess.run(
         ["git", "-C", path, "rev-list", "--objects", "--no-object-names", "--remotes=origin"],
         env=dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0"),
@@ -21,19 +37,13 @@ def source_objects(path):
     return objects
 
 
-def verify_mirrors(backend, source_paths, min_free_gb, cap_gib, idle_s):
-    candidates = backend._ssh(
-        backend.remote_command("mac-mirror-candidates"),
-        timeout=60,
-        input=json.dumps({"keys": sorted(source_paths), "min_free_gb": min_free_gb,
-                          "cap_gib": cap_gib, "min_idle_s": idle_s}),
-    )
-    if candidates.returncode:
+def verify_mirrors(backend: Backend, source_paths: Mapping[str, str], min_free_gb: float, cap_gib: float,
+                   idle_s: float) -> dict[str, str]:
+    candidates = Backend.mirror_candidates(backend, json.dumps(
+        {"keys": sorted(source_paths), "min_free_gb": min_free_gb, "cap_gib": cap_gib, "min_idle_s": idle_s}))
+    if candidates.returncode or not isinstance(rows := cast(Json, json.loads(candidates.stdout)), dict):
         return {}
-    verified = {}
-    rows = json.loads(candidates.stdout)
-    if not isinstance(rows, dict):
-        return {}
+    verified: dict[str, str] = {}
     for key, row in rows.items():
         if key not in source_paths or not isinstance(row, dict):
             continue

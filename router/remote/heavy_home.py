@@ -2,7 +2,7 @@ import os
 import pwd
 
 
-def heavy_home():
+def heavy_home() -> str:
     override = (os.environ.get("HEAVY_HOME") or "").strip()
     if override:
         return os.path.abspath(override)

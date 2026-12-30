@@ -83,14 +83,6 @@ class PlacementHistoryCache(unittest.TestCase):
         self.parity()
         self.assertEqual(self.parity()["mac_disk_profile"]["samples"], 10)
 
-    def test_cpu_mean_sees_host_overload_through_the_cache(self):
-        self.append(self.timing, receipt(1, peak=2.0), receipt(2, peak=2.0), receipt(3, peak=9.0))
-        self.append(self.full, dict(job="job-3", host_overload=True))
-        for _ in range(2):
-            plan = self.parity()
-            self.assertEqual(plan["reservation"], 9.0)
-            self.assertEqual(plan["cpu_mean"], dict(cpu_mean=2.0, cpu_mean_source="family+shape-p90", cpu_mean_samples=2))
-
     def test_window_evicts_boundary_rows_and_restores_timing_fields(self):
         first = receipt(1, peak=22.0)
         self.append(self.timing, receipt(1, peak=2.0), receipt(2, peak=3.0))

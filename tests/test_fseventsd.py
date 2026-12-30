@@ -2,6 +2,7 @@
 host sample reports fseventsd's RSS so the watcher can warn at 3 GB before the memory guard closes a host."""
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -42,8 +43,17 @@ class MacJobRoots(unittest.TestCase):
 
 class FseventsdRss(unittest.TestCase):
     def test_reads_ps(self):
-        table = " 11534336 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd\n 2048 /usr/libexec/other\n"
-        self.assertEqual(cr_remote.fseventsd_gb(table.replace("\\\n", "\n")), 11.0)
+        # An unrelated process can have a non-UTF-8 name. Exercise the real subprocess decoder.
+        table = (b" 11534336 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/"
+                 b"FSEvents.framework/Versions/A/Support/fseventsd\n 2048 /usr/libexec/caf\xe9\n")
+        run = subprocess.run
+
+        def fake_ps(_argv, **kwargs):
+            return run([sys.executable, "-B", "-c", "import sys; sys.stdout.buffer.write(%r)" % table], **kwargs)
+
+        with mock.patch.object(cr_remote, "LINUX", False), mock.patch.object(
+                cr_remote.subprocess, "run", side_effect=fake_ps):
+            self.assertEqual(cr_remote.fseventsd_gb(), 11.0)
         self.assertIsNone(cr_remote.fseventsd_gb(" 2048 /usr/libexec/other\n"))
 
 

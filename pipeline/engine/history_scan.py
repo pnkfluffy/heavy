@@ -1,9 +1,15 @@
 """Canary patterns for exported history. Keep these independent of the scrubber."""
 
+from __future__ import annotations
+
 import ipaddress
 import json
 import re
+from collections.abc import Iterator
+from typing import cast
 from urllib.parse import unquote
+
+Hit = tuple[str, None]
 
 _MARK = '[redacted]'
 _FIELDS = ('authorization', 'auth', 'cookie', 'password', 'passwd', 'secret', 'token', 'api_key', 'api-key', 'apikey',
@@ -41,55 +47,53 @@ _SECRET_FLAG = re.compile(r'(?i)(?:^|[^a-z0-9-])--([a-z0-9_-]+)[ \t]+' + _VALUE)
 _IPV6 = re.compile(r'(?<![\w.:])[a-f0-9]*:[a-f0-9:]+(?![\w:])', re.I)
 _URL = re.compile(r"""https?://[^<>"'\s]+""", re.I)
 _SIGNED = re.compile(r'[?&](?:amp;)?(?:sig(?:nature)?|(?:(?:access|auth|oauth|id)_)?token|'
-                     r'x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential)|key|code|chatid|chat_id|chat-id)=([^&#]+)',
+                     + r'x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential)|key|code|chatid|chat_id|chat-id)=([^&#]+)',
                      re.I)
 _WEBHOOK = re.compile(r'(?i)(?:/(?:hooks/|webhooks?(?:b2)?(?:[/?]|$))|'
-                      r'//(?:[^/@\s]+@)?(?:[a-z0-9-]+\.)*(?:hooks|webhooks?)\.[a-z0-9.-]+(?::\d+)?/[^\s]+)')
+                      + r'//(?:[^/@\s]+@)?(?:[a-z0-9-]+\.)*(?:hooks|webhooks?)\.[a-z0-9.-]+(?::\d+)?/[^\s]+)')
 
 
-def _secret_key(key):
+def _secret_key(key: str) -> bool:
     lower = key.lower()
     camel_key = len(key) > 3 and key.endswith('Key') and key[-4].isalnum()
     return (re.split(r'[_.-]', lower)[-1] in ('session', 'passphrase') or lower.endswith(('_key', '-key')) or camel_key
             or any(part in lower for part in _FIELDS))
 
 
-def _chat_key(key):
+def _chat_key(key: str) -> bool:
     return re.search(r'(?:^|[_.-])chat[_-]?id$', key, re.I) is not None
 
 
-def _has_ipv6(text):
+def _has_ipv6(text: str) -> Iterator[Hit]:
     for match in _IPV6.finditer(text):
         try:
             addr = ipaddress.IPv6Address(match.group())
         except ipaddress.AddressValueError:
             continue
-        if int(addr) and len([group for group in match.group().split(':') if group]) >= 2:
+        if int(addr) and sum(map(bool, match.group().split(':'))) >= 2:
             yield ('ipv6', None)
 
 
-def _scan_urls(text):
+def _scan_urls(text: str) -> Iterator[Hit]:
     for match in _URL.finditer(text):
         url = unquote(match.group())
-        if any(value.rstrip(').,') != _MARK for value in _SIGNED.findall(url)):
+        if any(value.rstrip(').,') != _MARK for value in cast(list[str], _SIGNED.findall(url))):
             yield ('signed-url', None)
         if _WEBHOOK.search(url) and not url.rstrip(').,').endswith('/' + _MARK):
             yield ('webhook', None)
 
 
-def scan(text):
+def scan(text: str) -> list[Hit]:
     """Return (class, None) for each match. Matched text stays out of results and diagnostics."""
-    found = []
+    found: list[Hit] = []
     for name, pattern in _TEXT_PATTERNS.items():
         for match in pattern.finditer(text):
             if name != 'ipv4' or all(int(part) < 256 for part in match.group().split('.')):
                 found.append((name, None))
     for name, pattern in _VALUE_PATTERNS.items():
-        found.extend((name, None) for value in pattern.findall(text) if value.strip('"\'') != _MARK)
-    for key in _STRUCTURES.findall(text):
-        if _secret_key(key):
-            found.append(('secret-structure', None))
-    for key, value in _ASSIGNMENT.findall(text) + _SECRET_FLAG.findall(text):
+        found.extend((name, None) for value in cast(list[str], pattern.findall(text)) if value.strip('"\'') != _MARK)
+    found.extend(('secret-structure', None) for match in _STRUCTURES.finditer(text) if _secret_key(match[1]))
+    for key, value in cast(list[tuple[str, str]], _ASSIGNMENT.findall(text) + _SECRET_FLAG.findall(text)):
         scalar = value.strip('"\'')
         opaque_key = key.lower() == 'key' and re.match(r'[A-Za-z0-9_-]{32,}', scalar)
         if _chat_key(key) and re.fullmatch(r'-?[0-9]+', scalar):
@@ -99,14 +103,14 @@ def scan(text):
     return found + list(_has_ipv6(text)) + list(_scan_urls(text))
 
 
-def scan_value(value):
+def scan_value(value: object) -> list[Hit]:
     if isinstance(value, str):
         return scan(value)
     if isinstance(value, list):
-        return [hit for item in value for hit in scan_value(item)]
+        return [hit for item in cast(list[object], value) for hit in scan_value(item)]
     if isinstance(value, dict):
-        found = []
-        for key, item in value.items():
+        found: list[Hit] = []
+        for key, item in cast(dict[str, object], value).items():
             found.extend(scan(key))
             if _secret_key(key) and item != _MARK:
                 found.append(('secret-key', None))
@@ -119,19 +123,18 @@ def scan_value(value):
     return []
 
 
-def scan_file(text):
+def scan_file(text: str) -> list[Hit]:
     """Scan JSON, JSON Lines or text. Handle structured values even in a mixed text file."""
     try:
-        return scan_value(json.loads(text))
+        return scan_value(cast(object, json.loads(text)))
     except ValueError:
-        found = []
+        found: list[Hit] = []
     for line in text.split('\n'):
         try:
-            value = json.loads(line)
+            value = cast(object, json.loads(line))
         except ValueError:
             found.extend(scan(line))
-            unescaped = _ESCAPED_QUOTE.sub(r'\1', line)
-            if unescaped != line:
+            if (unescaped := _ESCAPED_QUOTE.sub(r'\1', line)) != line:
                 found.extend(scan(unescaped))
         else:
             found.extend(scan_value(value))

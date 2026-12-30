@@ -1,14 +1,31 @@
-"""What a post-merge batch tests, and the recent landings: pure shaping (no I/O; tests feed recorded data).
+"""Map ledger and local landings to the batches that test them.
 
-App: a batch run tests the commit at its head; its window is every PR that landed after the head of the
-previous batch run, up to and including its own head (land ledger: pr, mergeSha, mergedAt).
-Web: a batch lists its window itself (batch-state "rows" = landing commits; landings.jsonl names the job).
-A crate on a station is one test job (a shard), never a PR.
+Use ledger entries and batch tips to infer the window unless local batch state records it directly.
 """
-import re
-import sys as _s, pathlib as _p; _s.path.append(str(next(d / "router" for d in _p.Path(__file__).resolve().parents if (d / "router" / "site_names.py").is_file()))); from site_names import T  # noqa: E402,E702  (real names: the site file's names)
+from __future__ import annotations
 
-# Web post-merge batch kinds, by batch name (one list; batch-state.json, batches/<name>.md, landing rows).
+import re
+import sys
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import cast
+
+from model import Json, Obj, Row, items, must, num, obj, objs, raw, record, text
+
+sys.path.append(str(next(d / "router" for d in Path(__file__).resolve().parents if (d / "router" / "site_names.py").is_file())))
+import site_names
+
+T = cast("Callable[[str], str]", site_names.T)
+Landed = tuple[float, object, Json]
+Windows = dict[str, "Row | None"]
+Titles = Mapping[int, "str | None"]
+ParseTime = Callable[[object], "float | None"]
+ProjectHistory = Mapping[str, Row]
+Runs = Sequence[Obj]
+Kits = Mapping[str, Row]
+
+
+# local post-merge batch kinds, by batch name (one list; batch-state.json, batches/<name>.md, landing rows).
 # "core" replaces the earlier feature browser batches and daily full browser run.
 WEB_KINDS = [
     (r"^core-core-[0-9a-f]{12}$", "core"),
@@ -24,50 +41,32 @@ WEB_KINDS = [
 ]
 
 
-def web_kind(name):
-    for pat, kind in WEB_KINDS:
-        if re.search(pat, name or ""):
-            return kind
-    return "other"
+def web_kind(name: str | None) -> str:
+    return next((kind for pat, kind in WEB_KINDS if re.search(pat, name or "")), "other")
 
 
-def app_windows(runs, landed, parse):
-    """runs: GitHub batch runs [{databaseId, headSha, createdAt}]; landed: [(merged ts, pr, mergeSha)].
-    -> {run id: {"head", "base", "prs": [pr, ...] oldest first} or None when the head is not a landing}."""
-    at = {sha[:8]: (t, pr) for t, pr, sha in landed if sha}
-    order = sorted(runs, key=lambda r: parse(r["createdAt"]))
-    out, prev = {}, None
-    for r in order:
-        head = r["headSha"][:8]
-        h = at.get(head)
-        base = prev
-        if h is None:
-            out[str(r["databaseId"])] = None
-        else:
-            lo = at.get(base, (None,))[0] if base else None
-            prs = [pr for t, pr, sha in sorted(landed) if t <= h[0] and (lo is None or t > lo)]
-            if lo is None:          # no earlier batch head in the ledger: only the head PR is certain
-                prs = [h[1]]
-            out[str(r["databaseId"])] = {"head": head, "base": base, "prs": prs}
-        if base != head:
-            prev = head
+def app_windows(runs: Iterable[Obj], landed: Sequence[Landed], parse: ParseTime) -> Windows:
+    """Map each run to the landings since the previous run, or None if its head did not land."""
+    at = {text(sha)[:8]: (t, pr) for t, pr, sha in landed if sha}
+    ordered = sorted(cast("Sequence[tuple[float, int, str]]", landed))
+    out: Windows = {}
+    prev: str | None = None
+    for r in sorted(runs, key=lambda r: cast(float, parse(r["createdAt"]))):
+        rid, head = str(r["databaseId"]), cast(str, r["headSha"])[:8]
+        out[rid] = None
+        if hit := at.get(head):
+            prior = at.get(prev) if prev is not None else None
+            prs = [raw(pr) for t, pr, _ in ordered if prior[0] < t <= hit[0]] if prior else [raw(hit[1])]
+            out[rid] = {"head": head, "base": prev, "prs": prs}
+        prev = head
     return out
 
 
-def holder_of(pr_time, runs_windows, kits):
-    """The batch run whose window holds a landing, with the kit verdict when known."""
-    for rid, w in runs_windows.items():
-        if w and pr_time[1] in w["prs"]:
-            return rid, (kits.get(rid) or {}).get("verdict")
-    return None, None
-
-
-def run_state(rid, by_id, kits):
-    """One batch run -> green / red / flaky (ci-kit verdict), running, cancelled (superseded), skipped (finished, no
-    verdict) or None (not read)."""
-    k, r = kits.get(rid) or {}, by_id.get(rid)
-    if k.get("verdict"):
-        return k["verdict"]
+def run_state(rid: str, by_id: Mapping[str, Obj], kits: Kits) -> str | None:
+    """Prefer the recorded verdict, then use the run or kit status."""
+    k, r = record(kits, rid), by_id.get(rid)
+    if verdict := text(k.get("verdict")):
+        return verdict
     if r is None:
         return ("skipped" if k.get("final") else "running") if k else None
     if r.get("status") != "completed":
@@ -75,207 +74,211 @@ def run_state(rid, by_id, kits):
     return "cancelled" if r.get("conclusion") == "cancelled" else "skipped"
 
 
-def tested_by(rid, runs, kits):
-    """The run that tests a landing (including superseded runs): a cancelled (superseded) run hands its PRs to the
-    next newer run that was not cancelled; it tests a later head of main, so it holds them. -> (run id or None, state)."""
-    by_id = {str(r["databaseId"]): r for r in runs or []}
-    st = run_state(rid, by_id, kits)
-    if st != "cancelled":
-        return rid, st
-    order = sorted(runs, key=lambda r: r.get("createdAt") or "")
-    me = by_id[rid].get("createdAt") or ""
-    for r in order:
-        nid = str(r["databaseId"])
-        if (r.get("createdAt") or "") > me and run_state(nid, by_id, kits) != "cancelled":
-            return nid, run_state(nid, by_id, kits)
-    return None, "next"
+def _created(run: Obj) -> str:
+    return cast(str, run.get("createdAt") or "")
 
 
-def run_end(rid, runs, ts):
-    """When a batch run gave its verdict: the finish time of a completed run, else None (still running)."""
-    for r in runs or []:
-        if str(r.get("databaseId")) == str(rid) and r.get("status") == "completed" and r.get("updatedAt"):
-            return ts(r["updatedAt"])
-    return None
+def _tested_by(rid: str, runs: Runs, by_id: Mapping[str, Obj], kits: Kits,
+               state: str | None) -> tuple[str | None, str | None]:
+    if state != "cancelled":
+        return rid, state
+    created = _created(by_id[rid])
+    later = (str(r["databaseId"]) for r in sorted(runs, key=_created) if _created(r) > created)
+    return next(((nid, state) for nid in later if (state := run_state(nid, by_id, kits)) != "cancelled"), (None, "next"))
 
 
-def app_last(landed, windows, kits, titles, n=20, runs=None, ts=None):
-    """Last n App landings, newest first: pr, title, at, batch run, verdict ('next batch' when none yet).
-    With runs: state of its own run, the run that tests it (tested_by; differs when its own run was superseded) and
-    that run's state (tested_state)."""
-    out = []
-    for t, pr, sha in sorted(landed, reverse=True)[:n]:
-        rid, v = holder_of((t, pr), windows, kits)
-        k = kits.get(rid) or {}
-        if rid and v is None:      # a finished run without a ci-kit verdict skipped its tests; a run not read yet: no data
-            v = "no verdict: tests skipped" if k.get("final") else ("running" if k else None)
-        x = {"pr": pr, "title": titles.get(pr), "at": t, "sha": (sha or "")[:8], "batch": rid, "verdict": v}
+def tested_by(rid: str, runs: Runs | None, kits: Kits) -> tuple[str | None, str | None]:
+    """A cancelled run hands its landings to the next newer run that was not cancelled."""
+    by_id = {str(r["databaseId"]): r for r in runs or ()}
+    return _tested_by(rid, runs or (), by_id, kits, run_state(rid, by_id, kits))
+
+
+def run_end(rid: str, runs: Runs | None, ts: ParseTime) -> float | None:
+    end = next((r["updatedAt"] for r in runs or () if str(r.get("databaseId")) == str(rid)
+                and r.get("status") == "completed" and r.get("updatedAt")), None)
+    return ts(end) if end is not None else None
+
+
+def app_last(landed: Iterable[Landed], windows: Windows, kits: Kits, titles: Titles,
+             n: int = 20, runs: Runs | None = None, ts: ParseTime | None = None, parents: Obj | None = None) -> list[Row]:
+    """Recent ledger landings and their batch verdicts, with tested-by coverage when runs are available."""
+    by_id = {str(r["databaseId"]): r for r in runs or ()}
+    window_for: dict[object, str] = {}
+    for rid, window in windows.items():
+        for pr in items(window["prs"]) if window else ():
+            window_for.setdefault(pr, rid)
+    out: list[Row] = []
+    for t, pr, sha in sorted(cast("Iterable[tuple[float, int, str]]", landed), reverse=True)[:n]:
+        rid, short = window_for.get(pr), text(sha)[:8]
+        k = record(kits, rid or "")
+        verdict = k.get("verdict")
+        if rid and verdict is None:
+            verdict = "no verdict: tests skipped" if k.get("final") else ("running" if k else None)
+        row: Row = {"pr": pr, "title": titles.get(pr), "at": t, "sha": short, "batch": rid, "verdict": raw(verdict)}
         if runs is not None:
-            if rid:
-                by, st = tested_by(rid, runs, kits)
-                x.update(state=run_state(rid, {str(r["databaseId"]): r for r in runs}, kits), tested_by=by, tested_state=st)
-                if ts and by:
-                    x["tested_at"] = run_end(by, runs, ts)
-            else:
-                x.update(state="next", tested_by=None, tested_state="next")
-        out.append(x)
+            state = run_state(rid, by_id, kits) if rid else "next"
+            by, tested = _tested_by(rid, runs, by_id, kits, state) if rid else (None, "next")
+            row.update(state=state, tested_by=by, tested_state=tested)
+            if ts and by:
+                row["tested_at"] = run_end(by, runs, ts)
+            if parents is not None and (covered := covering_run(short, runs, kits, parents)):
+                by, result = covered
+                row.update(tested_by=by, tested_state=result, verdict=result, tested_at=run_end(by, runs, cast(ParseTime, ts)))
+        out.append(row)
     return out
 
 
-def shards(jobs):
-    """GitHub jobs of a App batch run -> (done, total) of its test shards ("tests (i)")."""
-    t = [j for j in jobs if (j.get("name") or "").startswith("tests (")]
+def shards(jobs: Iterable[Obj]) -> tuple[int, int]:
+    """Count the completed and total test shards of a batch run."""
+    t = [j for j in jobs if text(j.get("name")).startswith("tests (")]
     return sum(1 for j in t if j.get("status") == "completed"), len(t)
 
 
-def groups(land):
-    """Land requests that share a group -> {group: [pr, ...]} (active, queued and held)."""
-    g = {}
+def groups(land: Obj | None) -> Row:
+    """Group the PRs in active, queued and held land requests."""
+    grouped: dict[str, set[int]] = {}
     for k in ("active", "queued", "held"):
-        for p in (land or {}).get(k) or []:
-            if p.get("group"):
-                g.setdefault(p["group"], []).append(p["pr"])
-    return {k: sorted(set(v)) for k, v in g.items()}
+        for p in objs((land or {}).get(k)):
+            if group := text(p.get("group")):
+                grouped.setdefault(group, set()).add(cast(int, p["pr"]))
+    return {k: raw(sorted(v)) for k, v in grouped.items()}
 
 
 # A named-tip batch run's headSha is the workflow commit, not the tested commit. The tested
-# commit is the full SHA in the run title "Batch (ci-kit) batch <sha>". Today's kit puts the same SHA in both, so this
+# commit is the full SHA in a matching workflow title. Today's kit puts the same SHA in both, so this
 # preserves the workflow commit in workflowHeadSha.
 _NAMED = re.compile(r"Batch \(ci-kit\) batch ([0-9a-f]{40})")
 
 
-def tested_heads(runs):
-    """runs: gh run list rows with displayTitle. Sets headSha to the tested commit (in place); returns runs."""
-    for r in runs or []:
-        m = _NAMED.fullmatch((r.get("displayTitle") or "").strip())
-        if m and r.get("headSha") != m.group(1):
-            r["workflowHeadSha"], r["headSha"] = r.get("headSha"), m.group(1)
+def tested_heads(runs: list[Row] | None) -> list[Row] | None:
+    """Set headSha to the tested commit in place and return the supplied rows."""
+    for r in runs or ():
+        if (m := _NAMED.fullmatch(text(r.get("displayTitle")).strip())) and r.get("headSha") != m[1]:
+            r["workflowHeadSha"], r["headSha"] = r.get("headSha"), m[1]
     return runs
 
 
-def covering_run(merge_sha, runs, kits, first_parent):
-    """Newest finished, verdict-bearing batch whose first-parent path contains merge_sha."""
+def _ancestry(head: str | None, parents: Obj) -> Iterator[str]:
+    seen: set[str] = set()
+    while head and head not in seen:
+        yield head
+        seen.add(head)
+        head = text(parents.get(head) or parents.get(head[:8]))
+
+
+def covering_run(merge_sha: str, runs: Runs | None, kits: Kits, first_parent: Obj | None) -> tuple[str, str] | None:
+    """Find the newest finished batch with a verdict whose first-parent path covers the merge."""
     if not merge_sha:
         return None
-    targets = {merge_sha.lower(), merge_sha[:8].lower()}
-    candidates = []
-    for run in runs or []:
-        rid = str(run.get("databaseId"))
-        verdict = (kits.get(rid) or {}).get("verdict")
-        if run.get("status") != "completed" or not verdict:
-            continue
-        head = (run.get("headSha") or "").lower()
-        seen = set()
-        while head and head not in seen:
-            if head in targets or head[:8] in targets:
-                candidates.append((run.get("createdAt") or "", rid, verdict))
-                break
-            seen.add(head)
-            head = (first_parent or {}).get(head) or (first_parent or {}).get(head[:8])
-    if not candidates:
-        return None
-    _, rid, verdict = max(candidates)
-    return rid, verdict
+    target, parents = merge_sha[:8].lower(), first_parent or {}
+    candidates = ((_created(run), rid, verdict) for run in runs or () if run.get("status") == "completed"
+                  and (verdict := text(record(kits, rid := str(run.get("databaseId"))).get("verdict")))
+                  and any(head[:8] == target for head in _ancestry(text(run.get("headSha")).lower(), parents)))
+    return best[1:] if (best := max(candidates, default=None)) else None
 
 
-def batch_results(runs, parse, verdict_of, finished_of=lambda run: None):
-    """Finished runs with a verdict and their measured start and end."""
-    full = {}
+def batch_results(runs: Iterable[Obj], parse: ParseTime, verdict_of: Callable[[Obj], str | None],
+                  finished_of: ParseTime = lambda run: None) -> dict[str, Row]:
+    """Return the result, start and end of each finished run with a verdict."""
+    full: dict[str, Row] = {}
     for run in runs:
-        verdict = verdict_of(run)
-        finished = finished_of(run)
+        verdict, finished = verdict_of(run), finished_of(run)
         if finished is None and run.get("status") == "completed":
             finished = parse(run.get("updatedAt"))
-        if verdict and finished is not None and run.get("headSha"):
+        if verdict and finished is not None and (head := text(run.get("headSha"))):
             rid = str(run["databaseId"])
-            full[rid] = {"run": rid, "head": run["headSha"].lower(), "verdict": verdict,
+            full[rid] = {"run": rid, "head": head.lower(), "verdict": verdict,
                          "started_at": parse(run.get("startedAt")), "finished_at": finished}
     return full
 
 
-def first_batch_by_merge(windows, results, parents, merges):
+def first_batch_by_merge(windows: Windows, results: Mapping[str, Row], parents: Obj,
+                         merges: Mapping[object, tuple[str, float]]) -> dict[object, Row]:
     """Use explicit members or a recorded first-parent path to prove coverage."""
     by_sha = {sha.lower(): pr for pr, (sha, _) in merges.items() if sha}
-    covered = {}
-    for run, result in sorted(results.items(), key=lambda item: item[1]["finished_at"]):
-        members = set((windows.get(run) or {}).get("prs", []))
-        head, seen = result["head"], set()
-        while head and head not in seen:
-            seen.add(head)
-            pr = by_sha.get(head) or by_sha.get(head[:8])
-            if pr is not None:
-                members.add(pr)
-            head = parents.get(head) or parents.get(head[:8])
+    covered: dict[object, Row] = {}
+    for run, result in sorted(results.items(), key=lambda item: must(item[1]["finished_at"])):
+        members = set(items(record(windows, run).get("prs")))
+        finished = must(result["finished_at"])
+        members.update(pr for head in _ancestry(text(result["head"]), parents)
+                       if (pr := by_sha.get(head) or by_sha.get(head[:8])) is not None)
         for pr in members & merges.keys():
-            if pr not in covered and merges[pr][1] <= result["finished_at"]:
-                covered[pr] = result
+            if merges[pr][1] <= finished:
+                covered.setdefault(pr, result)
     return covered
 
 
-def batch_history(land, process, merged_prs, reds_data, options, *,
-                  cutoff, runs_by_project, app_landings, app_titles, app_parents, kits, parse):
+def _reverted(process: Obj, app: str) -> set[tuple[object, object]]:
+    reverted: set[tuple[object, object]] = {(app, r["pr"]) for r in objs(process.get("back")) if r.get("at")}
+    reverted_episodes = (e for e in objs(process.get("episodes")) if any(
+        s.get("id") == "revert_landed" and s.get("state") == "done" for s in objs(e.get("steps"))))
+    for episode in reverted_episodes:
+        c = record(episode, "culprit")
+        reverted.update((episode["line"], key) for key in (c.get("pr"), text(c.get("sha"))[:8]) if key)
+    return reverted
+
+
+def _first_result(result: Row | None, native: Obj, merged: float, not_code: Obj) -> Row | None:
+    at, verdict = num(native.get("batch_at")), text(native.get("batch_verdict"))
+    if at and verdict and at >= merged and (not result or at < must(result["finished_at"])):
+        name = cast(str, native["batch"])
+        return {"run": name, "verdict": "infra" if not_code.get(name) else verdict, "finished_at": at, "started_at": None}
+    return result if result and must(result["finished_at"]) >= merged else None
+
+
+def _batch_outcome(batch: Row, reverted: set[tuple[object, object]], line: str, app: str,
+                   pr: object, sha: str, kits: Kits) -> Json:
+    if (verdict := batch["verdict"]) != "red":
+        return verdict
+    if (line, pr) in reverted or (line, sha[:8]) in reverted:
+        return "reverted"
+    culprits = items(record(kits, cast(str, batch["run"]), "bisect").get("culprits")) if line == app else ()
+    return "culprit" if any(text(c)[:8].lower() == sha[:8] for c in culprits) else verdict
+
+
+def batch_history(land: Obj, process: Obj, merged_prs: ProjectHistory, reds_data: Row | None, options: Iterable[Obj], *,
+                  cutoff: float, runs_by_project: Mapping[str, list[Row]], app_landings: list[Landed],
+                  app_titles: Titles, app_parents: Obj, kits: Kits, parse: ParseTime) -> list[Row]:
     app, web = T("{app}"), T("{web}")
-    web_merges = {r["sha"][:12]: r for r in ((land.get(web) or {}).get("last") or []) if r.get("sha")}
-    not_code = (reds_data or {}).get("not_code", {})
-    reverted = {(app, r["pr"]) for r in process.get("back", []) if r.get("at")}
-    for case in process.get("episodes", []):
-        if any(s.get("id") == "revert_landed" and s.get("state") == "done" for s in case.get("steps", [])):
-            culprit = case.get("culprit") or {}
-            if culprit.get("pr"):
-                reverted.add((case["line"], culprit["pr"]))
-            if culprit.get("sha"):
-                reverted.add((case["line"], culprit["sha"][:8]))
-    history = []
-    for project in options:
-        if not project["batch"]:
-            continue
-        line = project["id"]
-        pulls = {p["number"]: p for p in (merged_prs.get(line) or {}).get("rows", ())
-                 if p["number"] is not None and p["mergedAt"] >= cutoff}
-        if line == app:
-            for merged, pr, sha in app_landings:
-                if merged >= cutoff:
-                    pulls.setdefault(pr, {"mergedAt": merged, "sha": sha, "title": app_titles.get(pr) or ""})
+    web_merges = {text(r["sha"])[:12]: r for r in objs(record(land, web).get("last")) if r.get("sha")}
+    not_code, reverted = record(reds_data or {}, "not_code"), _reverted(process, app)
+    history: list[Row] = []
+    for line in (cast(str, project["id"]) for project in options if project["batch"]):
+        pulls = {p["number"]: p for p in objs(record(merged_prs, line).get("rows"))
+                 if p["number"] is not None and must(p["mergedAt"]) >= cutoff}
+        for merged, pr, sha in (m for m in app_landings if line == app and m[0] >= cutoff):
+            pulls.setdefault(pr, {"mergedAt": merged, "sha": sha, "title": app_titles.get(cast(int, pr)) or ""})
         if not pulls:
             continue
-        runs = runs_by_project.get(line, ())
+        runs, failures = runs_by_project.get(line, []), record(not_code, line)
+        app_line = line == app
 
-        def verdict_of(run):
+        def verdict_of(run: Obj) -> str | None:
             rid = str(run["databaseId"])
-            if not_code.get(line, {}).get(rid):
+            if failures.get(rid):
                 return "infra"
-            if line == app:
-                return (kits.get(rid) or {}).get("verdict")
-            return {"success": "green", "failure": "red"}.get(run.get("conclusion"))
+            if run.get("flaky") and run.get("conclusion") == "success":
+                return "flaky"
+            return cast("str | None", record(kits, rid).get("verdict")) if app_line else _CONCLUSIONS.get(text(run.get("conclusion")))
 
-        def finished_of(run):
-            return parse((kits.get(str(run["databaseId"])) or {}).get("red_at")) if line == app else None
+        def finished_of(run: object) -> float | None:
+            return parse(record(kits, str(obj(run)["databaseId"])).get("red_at")) if app_line else None
 
         results = batch_results(runs, parse, verdict_of, finished_of)
-        windows = app_windows(runs, app_landings, parse) if line == app else {}
-        merges = {pr: (p.get("sha") or "", p["mergedAt"]) for pr, p in pulls.items()}
-        covering = first_batch_by_merge(windows, results, app_parents if line == app else {}, merges)
-        for pr, pull in pulls.items():
-            merged, sha = pull["mergedAt"], (pull.get("sha") or "").lower()
-            result = covering.get(pr)
-            if line == web and (native := web_merges.get(sha[:12])) and native.get("batch_at") and native.get("batch_verdict"):
-                if native["batch_at"] >= merged and (not result or native["batch_at"] < result["finished_at"]):
-                    name = native["batch"]
-                    result = {"run": name, "verdict": "infra" if not_code.get(line, {}).get(name) else native["batch_verdict"],
-                              "started_at": None, "finished_at": native["batch_at"]}
-            if not result or result["finished_at"] < merged:
+        windows = app_windows(runs, app_landings, parse) if app_line else {}
+        merges = {pr: (text(p.get("sha")), must(p["mergedAt"])) for pr, p in pulls.items()}
+        covering = first_batch_by_merge(windows, results, app_parents if app_line else {}, merges)
+        for pr, (sha, merged) in merges.items():
+            sha = sha.lower()
+            native: Obj = web_merges.get(sha[:12], {}) if line == web else {}
+            if not (batch := _first_result(covering.get(pr), native, merged, failures)):
                 continue
-            verdict = result["verdict"]
-            if verdict == "red" and ((line, pr) in reverted or (line, sha[:8]) in reverted):
-                verdict = "reverted"
-            elif line == app and verdict == "red":
-                culprits = ((kits.get(result["run"]) or {}).get("bisect") or {}).get("culprits") or []
-                if sha[:8] in {c[:8].lower() for c in culprits}:
-                    verdict = "culprit"
-            start = result["started_at"]
-            if start is not None and start > result["finished_at"]:
-                start = None
-            history.append({"line": line, "pr": pr, "title": pull["title"], "at": merged,
-                            "started_at": max(merged, start) if start is not None else None,
-                            "finished_at": result["finished_at"], "outcome": verdict, "run": result["run"]})
-    return sorted(history, key=lambda row: (-row["at"], row["line"], row["pr"]))
+            start, end = num(batch["started_at"]), must(batch["finished_at"])
+            history.append({"line": line, "pr": raw(pr), "title": raw(pulls[pr]["title"]), "at": merged,
+                            "started_at": max(merged, start) if start is not None and start <= end else None,
+                            "finished_at": end, "outcome": _batch_outcome(batch, reverted, line, app, pr, sha, kits),
+                            "run": batch["run"]})
+    return sorted(history, key=lambda row: (-must(row["at"]), cast(str, row["line"]), cast(int, row["pr"])))
+
+
+_CONCLUSIONS = {"success": "green", "failure": "red"}

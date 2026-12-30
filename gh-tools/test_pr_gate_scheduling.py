@@ -8,8 +8,11 @@ from queue import Queue
 from threading import Event
 from unittest import mock
 
+import fast_tools
 import gate_project
 import test_pr_gate as base
+
+fast_tools.install()
 
 
 MAIN = base.MAIN
@@ -63,7 +66,7 @@ class GateSchedulingTest(unittest.TestCase):
             runs.put((suite.id, inputs[0][1]))
             if (suite.id, inputs[0][1]) == ('router', trees[0]):
                 started.set()
-                release.wait(10)
+                release.wait()
             return {'verdict': 'pass'}
 
         trees = []
@@ -105,7 +108,7 @@ class OnDemandGateTest(unittest.TestCase):
         release = Event()
         with ThreadPoolExecutor(1) as pool, mock.patch.object(self.gate, 'target_pool', pool), \
                 mock.patch.object(self.gate, 'heavy', wraps=self.gate.heavy) as heavy:
-            pool.submit(release.wait, 10)
+            pool.submit(release.wait)
             try:
                 self.gate.tick()
                 self.assertEqual(self.fx.states(head), ['pending', 'success', 'pending'])
@@ -126,16 +129,16 @@ class OnDemandGateTest(unittest.TestCase):
         def hold_pr_suite(suite, inputs, attempt, pr_number, stop=None):
             if pr_number == 9:
                 started.set()
-                release.wait(10)
+                release.wait()
             return run(suite, inputs, attempt, pr_number, stop=stop)
 
         with mock.patch.object(self.gate, 'heavy', side_effect=hold_pr_suite):
-            self.gate.tick()
+            self.gate.tick(pr_number=9)
             try:
                 self.assertTrue(started.wait(5))
                 old = base.gate_future(self.gate, head)
                 self.fx.prs[9]['base']['ref'] = base.CIQ
-                self.gate.tick()
+                self.gate.tick(pr_number=9)
                 self.assertEqual(self.fx.states(head), ['pending', 'pending'])
             finally:
                 release.set()
@@ -218,7 +221,7 @@ class OnDemandGateTest(unittest.TestCase):
         pr = self.fx.prs[9]
         pr['base']['sha'] = moved_base
         with mock.patch.object(gate_module, 'state_for_repo', return_value=self.state), \
-                mock.patch.object(gate_module, 'gate_home', return_value=os.environ['HOME']), \
+                mock.patch.object(gate_module.site_config, 'gate_home', return_value=os.environ['HOME']), \
                 mock.patch.object(gate_module.subprocess, 'run', side_effect=lambda *args, **kwargs:
                                   subprocess.CompletedProcess([], 0, json.dumps(pr), '')), mock.patch('sys.stdout', out):
             self.assertEqual(gate_module.main(['status', '9']), 0)

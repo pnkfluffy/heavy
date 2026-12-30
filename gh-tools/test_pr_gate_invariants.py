@@ -1,20 +1,15 @@
-"""The Domain 3 invariants of the PR gate, each as the counterexample that once broke it (the formal audit).
-
-W01 a cached verdict answers only for the same command; W02/S3 no gate posts success for a suite that never
-finished, and a stale gate never becomes live again; W03 one commit has one stable status; W04 only enrolled branches
-pushed by an allowed account run; W06/W08 one process owns a state folder.
-"""
+"""Check verdict reuse, stale results, branch eligibility and exclusive state access."""
 import concurrent.futures
 import json
 import subprocess
 import threading
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import gate_state
 import test_pr_gate as base
+from test_pr_gate_stop import a_later_second, settle
 
 pr_gate = base.pr_gate
 MAIN, CIQ, PROJECT_FILE, project_file = base.MAIN, base.CIQ, base.PROJECT_FILE, base.project_file
@@ -36,9 +31,6 @@ class InlinePool:
             future.set_exception(error)
         return future
 
-    def shutdown(self):
-        pass
-
 
 class GateInvariantTest(unittest.TestCase):
     setUp = base.PrGateTest.setUp
@@ -46,7 +38,6 @@ class GateInvariantTest(unittest.TestCase):
     gate_on = base.PrGateTest.gate_on
     enroll = base.PrGateTest.enroll
 
-    # W01 / R2
     def test_a_cached_pass_never_answers_for_a_changed_command(self):
         old = [check('router', 'exit 0'), base.MAIN_CHECKS[3]]
         new = [check('router', 'echo the new command fails; exit 1'), base.MAIN_CHECKS[3]]
@@ -54,8 +45,8 @@ class GateInvariantTest(unittest.TestCase):
         head = self.fx.open_pr(70, MAIN, {PROJECT_FILE: project_file(MAIN, new)})
         self.gate.tick(wait=True, pr_number=70)
         self.assertEqual(self.fx.states(head)[-1], 'success', "the PR runs its base's command")
-        time.sleep(1.1)     # a squash landing of the same change: the PR's merge tree, another commit
-        landed = self.fx.commit_tree(MAIN, parent, {PROJECT_FILE: project_file(MAIN, new)})
+        with a_later_second():      # a squash landing of the same change: the PR's merge tree, another commit
+            landed = self.fx.commit_tree(MAIN, parent, {PROJECT_FILE: project_file(MAIN, new)})
         del self.fx.prs[70]
         self.gate.tick(wait=True)
         row = self.gate.store.posted(landed)
@@ -74,7 +65,6 @@ class GateInvariantTest(unittest.TestCase):
                          pr_gate.suite_key(suite._replace(env={'B': '2', 'A': '1'}), inputs), 'env order is not identity')
         self.assertEqual(pr_gate.suite_trees(pr_gate.suite_key(suite, inputs)), 'a' * 40 + '+' + 'b' * 40)
 
-    # W02 / S1
     def test_a_suite_verdict_outside_the_known_verdicts_never_posts_success(self):
         head = self.fx.open_pr(71, MAIN, {'x.py': 'x = 1\n'})
         for verdict in ('stopped', 'surprise', None):
@@ -86,31 +76,37 @@ class GateInvariantTest(unittest.TestCase):
         self.assertNotIn('success', self.fx.states(head))
 
     def test_a_gate_that_starts_before_submit_returns_is_never_stopped_as_stale(self):
-        held, release = Path(self.tmp.name) / 'HELD', threading.Event()
+        held, release = threading.Event(), threading.Event()
 
         def holding(argv, *, cwd, env, stdout, stderr, timeout, stop=None):
             if (Path(cwd) / 'HOLD').exists():
-                held.touch()
+                held.set()
                 while not release.wait(0.02):
                     if stop is not None and stop.is_set():
-                        return pr_gate.SuiteRun(None)
-            return pr_gate.SuiteRun(subprocess.run(argv, cwd=cwd, env=env, stdout=stdout, stderr=stderr).returncode)
+                        return pr_gate.merge_core.HeavyExit(None)
+            return pr_gate.merge_core.HeavyExit(subprocess.run(argv, cwd=cwd, env=env, stdout=stdout, stderr=stderr).returncode)
 
         files = {'HOLD': '', 'tests/run.sh': 'echo broken; exit 1\n', 'shared.py': 'x = 1\n'}
         self.fx.open_pr(24, MAIN, files)
-        time.sleep(1.1)
-        kept = self.fx.open_pr(25, MAIN, files)       # another head, the same merge tree: shared suite runs
+        with a_later_second():
+            kept = self.fx.open_pr(25, MAIN, files)       # another head, the same merge tree: shared suite runs
         pr25 = self.fx.prs.pop(25)
         gate = self.new_gate(suite_runner=holding)
+        self.addCleanup(release.set)
         gate.tick()
-        deadline = time.monotonic() + 20
-        while not held.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
+        held.wait(20)
         self.fx.prs[25] = pr25
         del self.fx.prs[24]
         gate.target_pool = InlinePool()
-        threading.Timer(3, release.set).start()
+        ticking, stop_stale = threading.get_ident(), gate.stop_stale
+
+        def stop_stale_then_release():
+            stop_stale()
+            if threading.get_ident() == ticking:
+                release.set()
+        gate.stop_stale = stop_stale_then_release
         gate.tick()
+        settle(gate)
         row = gate.store.posted(kept)
         self.assertEqual(row['state'], 'failure', row['description'])
         self.assertNotIn('stopped', row['description'])
@@ -129,7 +125,6 @@ class GateInvariantTest(unittest.TestCase):
             self.fx.prs[72] = pr        # reopened
         self.assertEqual(len(set(seen)), len(seen), f'a stale gate of an earlier generation becomes live: {seen}')
 
-    # W03 / S6
     def test_one_commit_that_is_a_branch_head_and_a_pr_head_converges_on_one_status(self):
         self.gate_on(MAIN, [*base.MAIN_CHECKS, check('guard', 'test ! -e DEV_BAD')])
         dev = self.fx.commit_tree('dev', self.fx.head(MAIN), {
@@ -193,7 +188,8 @@ class GateInvariantTest(unittest.TestCase):
 
     def test_a_tests_job_without_a_known_verdict_is_the_worst_job(self):
         rows = {'router': {'verdict': 'pass'}, 'tests-1': {'verdict': 'stopped'}, 'tests-2': {'verdict': 'pass'}}
-        self.assertEqual(pr_gate.worst_verdict(pr_gate.one_tests_row(rows).values()), 'error')
+        verdicts = [row['verdict'] for row in pr_gate.one_tests_row(rows).values()]
+        self.assertEqual(pr_gate.merge_core.commit_state(pr_gate.merge_core.fold(verdicts)), 'error')
 
     def test_a_gate_that_could_not_be_submitted_leaves_no_wait(self):
         head = self.fx.open_pr(75, MAIN, {'x.py': 'x = 1\n'})
@@ -215,7 +211,6 @@ class GateInvariantTest(unittest.TestCase):
         pr_gate.forget(gate.store, dev)
         self.assertEqual(failed(), [])
 
-    # W04 / T9, T10
     def test_an_unenrolled_protected_branch_never_runs(self):
         marker = Path(self.tmp.name) / 'PWNED'
         tip = self.fx.commit_tree('release/x', None, {
@@ -252,7 +247,6 @@ class GateInvariantTest(unittest.TestCase):
         self.assertNotIn('a-hotfix', gate.sides)
         self.assertEqual(self.fx.states(victim), ['pending', 'success'])
 
-    # W05 / P2
     def test_a_status_forged_by_another_account_is_repaired_on_the_next_pass(self):
         head = self.fx.open_pr(60, MAIN, {'tests/run.sh': 'exit 1\n'})
         self.gate.tick(wait=True)
@@ -266,7 +260,6 @@ class GateInvariantTest(unittest.TestCase):
             self.gate.tick(wait=True)
         self.assertEqual(len(self.fx.posts), before, 'its own newest status is not posted again')
 
-    # W06, W08 / S5, S7
     def test_a_second_writer_of_a_state_folder_is_refused(self):
         with self.assertRaises(gate_state.Busy):
             pr_gate.Gate(runner=self.fx.runner, state_dir=self.state, origin=str(self.fx.origin))
@@ -277,7 +270,7 @@ class GateInvariantTest(unittest.TestCase):
         other.close()
 
     def test_tick_refuses_while_the_service_owns_the_state(self):
-        with mock.patch.object(pr_gate, 'gate_home', return_value=str(Path.home())), \
+        with mock.patch.object(pr_gate.site_config, 'gate_home', return_value=str(Path.home())), \
                 mock.patch.object(pr_gate, 'state_for_repo', return_value=self.state), \
                 mock.patch.object(pr_gate, 'GH', str(Path(self.tmp.name) / 'no-gh')), \
                 self.assertRaises(SystemExit) as refused:
@@ -287,7 +280,7 @@ class GateInvariantTest(unittest.TestCase):
     def test_status_reads_while_the_service_owns_the_state(self):
         head = self.fx.open_pr(74, MAIN, {'x.py': 'x = 1\n'})
         self.gate.tick(wait=True)
-        with mock.patch.object(pr_gate, 'gate_home', return_value=str(Path.home())), \
+        with mock.patch.object(pr_gate.site_config, 'gate_home', return_value=str(Path.home())), \
                 mock.patch.object(pr_gate, 'state_for_repo', return_value=self.state), \
                 mock.patch('builtins.print') as shown:
             self.assertEqual(pr_gate.main(['status', head]), 0)

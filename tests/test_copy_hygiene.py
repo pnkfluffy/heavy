@@ -240,6 +240,22 @@ class Runner(CopyFixture):
         self.assertEqual(p.returncode,0,err.decode())
         return out.decode()
 
+    def test_pull_changed_never_offers_a_partial_manifest(self):
+        self.header['pull_changed'] = True
+        for rel in self.files:
+            os.utime(self.wt / rel, (1, 1))
+        for count in (5000, 5001):
+            with self.subTest(count=count):
+                job = f'changed-{count}'
+                command = f"from pathlib import Path\nfor i in range({count}): Path('out-' + str(i)).touch()"
+                self.execute(job, command, mode='off')
+                manifest = self.base / 'results' / (job + '.changed')
+                if count == 5000:
+                    self.assertEqual(set(manifest.read_text().split('\0')), {f'out-{i}' for i in range(count)})
+                else:
+                    self.assertFalse(manifest.exists(), 'a partial manifest would acknowledge unsaved outputs')
+                    self.assertTrue((self.wt / f'out-{count - 1}').is_file())
+
     def test_node_selection_reads_the_current_manifest_without_enforce(self):
         self.write('.node-version', '22.23.4')
         self.files.append('.node-version')
@@ -279,6 +295,21 @@ class Runner(CopyFixture):
         self.assertTrue((self.wt/'tests/probe.py').exists())
         self.execute('second',"from pathlib import Path; assert not Path('tests/probe.py').exists(); print('clean copy')")
         self.assertFalse((self.wt/'tests/probe.py').exists())
+
+    def test_pull_clears_old_outputs_but_keeps_the_current_input_for_the_command(self):
+        import hashlib
+        self.header['proof_pulls'] = ['dist']
+        for mode in ('off', 'enforce'):
+            with self.subTest(mode=mode):
+                self.write('dist/old.txt')
+                self.write('dist/plan.txt', 'current')
+                item = dict(path='dist/plan.txt', sha256=hashlib.sha256(b'current').hexdigest())
+                output = self.execute('overlap-' + mode,
+                                      "from pathlib import Path; print(Path('dist/plan.txt').read_text()); "
+                                      "assert not Path('dist/old.txt').exists()", dict(inputs=[item]), mode=mode)
+                self.assertIn('current', output)
+                if mode == 'enforce':
+                    self.assertFalse((self.wt / 'dist/plan.txt').exists())
 
     def test_runner_end_removes_declared_inputs_before_next_job(self):
         import hashlib

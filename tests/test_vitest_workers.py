@@ -42,7 +42,7 @@ class VitestWorkers(unittest.TestCase):
             self.assertIn("VITEST_MAX_WORKERS=1", notes)
 
     def test_a_script_of_the_capped_project_gets_the_value_too(self):
-        # `sh .gate-example/gate.sh` starts vitest itself and held 15 GB with no value
+        # A project gate script starts vitest itself
         for argv in (["sh", ".gate-example/gate.sh"], ["env", "EXTRA=test/mcp/a.test.ts", "sh", ".gate-example/short.sh"],
                      ["python3", ".kitland-x/runner.py", "--remote", "."], ["node", "scripts/check-types.mjs"]):
             _, env, notes = caps(argv)

@@ -8,22 +8,14 @@ import ctypes
 import select
 import errno
 import pwd
-import bisect
 import gzip
 import fnmatch
 import traceback
 from functools import lru_cache
-from pathlib import Path
 from statistics import median_low
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from typing import Optional
-
-if "heavy_home" not in globals():
-    if __package__:
-        from .heavy_home import heavy_home
-    else:
-        from heavy_home import heavy_home
 
 # Node heap helper embedded by Heavy.
 if "default_node_heap" not in globals():
@@ -43,12 +35,12 @@ if "nested_shim" not in globals():
 if "git_seed_checkout_slot" not in globals():
     if __package__:
         from .copy_stage import (UNACKNOWLEDGED_OUTPUT_RETENTION_S, copy_collection_pending, copy_name_lock, copy_owner_blockers,
-                                 detached_lease_live, flock_until, git_seed_checkout_slot, index_copy_receipts,
-                                 mac_copy_finished_at, pending_copy_blocks_reserve, renew_command_lease, job_storage_ended, names_open_file, write_record)
+                                 detached_lease_live, flock_until, git_seed_checkout_slot, index_copy_receipts, lease_held,
+                                 mac_copy_finished_at, pending_copy_blocks_reserve, process_alive, renew_command_lease, job_storage_ended, names_open_file, write_record)
     else:
         from copy_stage import (UNACKNOWLEDGED_OUTPUT_RETENTION_S, copy_collection_pending, copy_name_lock, copy_owner_blockers,
-                                detached_lease_live, flock_until, git_seed_checkout_slot, index_copy_receipts,
-                                mac_copy_finished_at, pending_copy_blocks_reserve, renew_command_lease, job_storage_ended, names_open_file, write_record)
+                                detached_lease_live, flock_until, git_seed_checkout_slot, index_copy_receipts, lease_held,
+                                mac_copy_finished_at, pending_copy_blocks_reserve, process_alive, renew_command_lease, job_storage_ended, names_open_file, write_record)
 
 # Gate admission helper embedded by Heavy.
 if "RemoteGateStart" not in globals():
@@ -71,13 +63,23 @@ if "disposable_mirror_name" not in globals():
     else:
         from mirror_cache import disposable_mirror_name, copy_borrows_mirror, mac_mirror_snapshot
 
+if "heavy_home" not in globals():
+    if __package__:
+        from .heavy_home import heavy_home
+    else:
+        from heavy_home import heavy_home
+
 if "JobScope" not in globals():
     if __package__:
-        from .job_scope import (JobScope, end_facts, hold_supervisor, lease_or_cancel, runner_ended, runner_failed,
-                                supervisor_alive)
+        from .job_scope import JobScope, disk_probe_reply, end_facts, held_reply, hold_supervisor, lease_or_cancel, runner_ended, runner_failed, stream_proofs, supervisor_alive
     else:
-        from job_scope import (JobScope, end_facts, hold_supervisor, lease_or_cancel, runner_ended, runner_failed,
-                               supervisor_alive)
+        from job_scope import JobScope, disk_probe_reply, end_facts, held_reply, hold_supervisor, lease_or_cancel, runner_ended, runner_failed, stream_proofs, supervisor_alive
+
+if "CleanupPass" not in globals():
+    if __package__:
+        from .cleanup_pass import CleanupPass, CleanupTools, Probes, Rules, Target, files_open, reap, same_entry, scanned
+    else:
+        from cleanup_pass import CleanupPass, CleanupTools, Probes, Rules, Target, files_open, reap, same_entry, scanned
 
 RUNNER_VERSION = "__VERSION__"
 STORAGE_PRESSURE_POLICY = {}  # Per-host safe subset embedded by push_runner.
@@ -111,39 +113,31 @@ def hold_runner_bundle():
 
 
 def reap_runner_bundles(parent, dry):
-    cutoff = time.time() - RUNNER_RETENTION_S
-    removed, errors = [], []
     try:
         names = os.listdir(parent)
     except FileNotFoundError:
-        return {"removed": removed, "errors": errors}
-    for name in names:
-        if not RUNNER_HASH.fullmatch(name):
-            continue
-        path = os.path.join(parent, name)
+        return {"removed": [], "errors": []}
+    opened = {}
+
+    @contextmanager
+    def locked(entry):
+        fd = os.open(entry.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            info = os.stat(path, follow_symlinks=False)
-            if not stat.S_ISDIR(info.st_mode) or info.st_mtime >= cutoff:
-                continue
-            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                opened = os.fstat(fd)
-                if (opened.st_mtime >= cutoff
-                        or not os.path.samestat(opened, os.stat(path, follow_symlinks=False))):
-                    continue
-                if not dry:
-                    # Keep the hash either complete or absent for concurrent installers.
-                    with tempfile.TemporaryDirectory(prefix=".expired-", dir=parent) as staging:
-                        os.rename(path, os.path.join(staging, name))
-                removed.append(name)
-            finally:
-                os.close(fd)
-        except (FileNotFoundError, BlockingIOError):
-            continue
-        except OSError as error:
-            errors.append("%s: %s" % (name, error))
-    return {"removed": removed, "errors": errors}
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            opened[entry.path] = os.fstat(fd)
+            yield
+        finally:
+            os.close(fd)
+
+    def remove(one):
+        with tempfile.TemporaryDirectory(prefix=".expired-", dir=parent) as staging:
+            os.rename(one.found.path, os.path.join(staging, one.found.name))
+
+    entries = [one for name in names if RUNNER_HASH.fullmatch(name) for one in scanned(os.path.join(parent, name), name)]
+    swept = reap(entries, Rules(RUNNER_BUNDLE, RUNNER_RETENTION_S, remove, lock=locked,
+                                still=lambda entry: "go" if same_entry(opened[entry.path], entry.info) else "skip"),
+                 reap_probes(), dry=dry, now=time.time())
+    return {"removed": [one.found.name for one in swept.removed], "errors": swept.errors}
 
 
 if BUNDLED:
@@ -231,10 +225,8 @@ PEAK_SAMPLE_S = 5
 SYS_PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SHORT_TMP_BASE = "/tmp"
 # Chromium binds its SingletonSocket at $TMPDIR/<caller folders>/org.chromium.Chromium.XXXXXX/SingletonSocket. A Unix
-# socket path has at most 107 bytes on Linux (sun_path is 108 with the NUL). With TMPDIR /var/tmp/crj-<job id>/tmp
-# (36 bytes) a Web batch folder (web-actions-<pid>-<n>-<n>, 27 bytes) made it 108 bytes and Chromium
-# stopped ("Socket path too long", job 20260101085019-2bab). The job TMPDIR keeps CALLER_TEMP_NEST_BYTES free for
-# the folders a caller makes in it.
+# socket path has at most 107 bytes on Linux (sun_path is 108 with the NUL).
+# Reserve CALLER_TEMP_NEST_BYTES for folders that a caller creates in TMPDIR.
 UNIX_SOCKET_PATH_MAX = 107
 CHROMIUM_SOCKET_TAIL = "/org.chromium.Chromium.XXXXXX/SingletonSocket"
 CALLER_TEMP_NEST_BYTES = 38
@@ -311,8 +303,7 @@ def fsync_ms(folder, n=40):
 
 def job_root_fsync(path, now=None, measure=fsync_ms, internal=None):
     """{path, ms, internal_ms, ok, t} for a candidate job-root folder, measured at most once an hour (cached in
-    <base>/job-root-fsync.json). A CI volume on a USB SSD took 1.01 s for 300 small fsync writes against 0.03 s on the
-    internal disk, and gate jobs with their roots there failed on message time-outs."""
+    <base>/job-root-fsync.json). Slow writes here can cause gate timeouts."""
     now = time.time() if now is None else now
     cache = os.path.join(BASE, JOB_ROOT_FSYNC_FILE)
     try:
@@ -339,9 +330,7 @@ def configured_job_root_base():
     if os.environ.get("CR_JOB_ROOT_BASE"):
         return os.environ["CR_JOB_ROOT_BASE"]
     if not LINUX:
-        # On a Mac, <base>/job-root-base may name a folder on the CI volume (where .fseventsd/no_log stops fseventsd
-        # from logging the jobs' file churn; with job roots in the user's TMPDIR fseventsd grew to 10-13 GB). Used while it exists, is writable and its volume has
-        # JOB_ROOT_MIN_FREE_GB free; else the user's TMPDIR as before.
+        # A writable job volume with JOB_ROOT_MIN_FREE_GB free can keep file churn off the system volume.
         try:
             with open(JOB_ROOT_CONF) as stream:
                 path = stream.read().strip()
@@ -555,9 +544,7 @@ class LinuxCounters:
             return linux_memory()[1]
         if name == "kern.memorystatus_vm_pressure_level":
             return linux_memory()[0]
-        if name == "hw.memsize":
-            return linux_memory()[2]
-        return None
+        return linux_memory()[2] if name == "hw.memsize" else None
 
 
 class LinuxProcPaths:
@@ -617,64 +604,190 @@ def same_process(pid, start):
     return bool(current) and current[0] == (pid, start)
 
 
-def job_contain(job, wt=None, roots=(), why="job end", recorded=(), rule=None, dry=False, pgid=None, rounds=6):
+def tree_of(roots, rows, stop=()):
+    """roots and every process below them in rows ({pid: (ppid, ...)}), not going into a pid in stop."""
+    kids = {}
+    for pid, row in rows.items():
+        kids.setdefault(row[0], []).append(pid)
+    found, stack = set(), list(roots)
+    while stack:
+        pid = stack.pop()
+        if pid not in found and pid not in stop:
+            found.add(pid)
+            stack.extend(kids.get(pid, ()))
+    return found
+
+
+PRE_COPY_HOLDER_MARGIN_S = 60.0
+
+
+def _holder_entries(items):
+    """Normalize copy_holders entries ([(fd, path)]) or legacy test inputs ([path]) to [(fd, path)]."""
+    out = []
+    for item in items:
+        if isinstance(item, tuple) and len(item) == 2:
+            out.append(item)
+        else:
+            out.append(("<argv>" if item == "<argv>" else None, item))
+    return out
+
+
+def _valid_stamp(value):
+    if isinstance(value, tuple) and len(value) == 2:
+        wall, mono = value
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        wall, mono = float(value), None
+    else:
+        return (None, None)
+    wall = float(wall) if isinstance(wall, (int, float)) and not isinstance(wall, bool) and math.isfinite(wall) and wall > 0 else None
+    mono = float(mono) if isinstance(mono, (int, float)) and not isinstance(mono, bool) and math.isfinite(mono) else None
+    return (wall, mono)
+
+
+def record_copy_taken(wt):
+    """Record when this runner took copy wt (after acquire_copy_lock, before setup). -> (wall, mono) for in-process
+    use; writes only wall time to .heavy/taken_at since time.monotonic() is only comparable within one process."""
+    stamp = (time.time(), time.monotonic())
+    tmp = None
+    try:
+        target = copy_meta(wt, "taken_at")
+        fd, tmp = tempfile.mkstemp(prefix="taken-at-", dir=os.path.join(wt, ".heavy"))
+        with os.fdopen(fd, "w") as stream:
+            json.dump({"wall": stamp[0]}, stream)
+        os.replace(tmp, target)
+        tmp = None
+    except (OSError, ValueError):
+        if tmp:
+            with suppress(OSError):
+                os.unlink(tmp)
+    return stamp
+
+
+def copy_taken_at(wt):
+    """(wall, None) when the latest runner took copy wt (before setup), or fallback lock/copy creation time.
+    Never creates files or follows symlinks."""
+    try:
+        fd = os.open(copy_meta(wt, "taken_at"), os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd) as stream:
+            data = json.load(stream)
+        if isinstance(data, dict):
+            stamp = _valid_stamp(data.get("wall"))
+            if stamp[0] is not None:
+                return stamp
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        st = os.lstat(copy_meta(wt, "lock"))
+        birth = getattr(st, "st_birthtime", None)
+        wall = min(birth, st.st_mtime) if birth is not None else min(st.st_mtime, st.st_ctime)
+        return _valid_stamp(wall)
+    except (OSError, ValueError):
+        pass
+    try:
+        return _valid_stamp(getattr(os.lstat(wt), "st_birthtime", None))
+    except OSError:
+        return (None, None)
+
+
+def spared_copy_holder_reason(wt, age_s, entries, cmd="", taken_at=None, now=None, mono_now=None):
+    """Shared exception to the live copy-holder rule (used by stale_copy_holders, job_contain, and reapers).
+    Returns a reason string to spare the holder ONLY when both are true:
+      1. It holds only open file descriptor(s) in copy wt (numeric lsof fds only; not cwd, binary/txt/mem, or argv).
+      2. It started more than PRE_COPY_HOLDER_MARGIN_S (60 s) before the runner took copy wt (before setup).
+    When the start time is missing or unclear, returns None so the live rule decides."""
+    if not entries or not all(isinstance(fd, str) and fd.isdigit() for fd, _ in entries):
+        return None
+    if cmd:
+        roots = {os.path.abspath(wt), os.path.realpath(wt)}
+        if re.search(r"(" + "|".join(re.escape(p) for p in sorted(roots)) + r")(?:/|\s|[\"']|$)", cmd):
+            return None
+    if not (isinstance(age_s, (int, float)) and not isinstance(age_s, bool) and math.isfinite(age_s)):
+        return None
+    wall, mono = copy_taken_at(wt) if taken_at is None else _valid_stamp(taken_at)
+    if wall is None:
+        return None
+    now = time.time() if now is None else now
+    elapsed_wall = now - wall
+    if mono is not None:
+        mono_now = time.monotonic() if mono_now is None else mono_now
+        elapsed_mono = mono_now - mono
+        if elapsed_mono < -PRE_COPY_HOLDER_MARGIN_S and elapsed_wall < -PRE_COPY_HOLDER_MARGIN_S:
+            return None
+        elapsed = max(0.0, elapsed_wall, elapsed_mono)
+    else:
+        if elapsed_wall < -PRE_COPY_HOLDER_MARGIN_S:
+            return None
+        elapsed = max(0.0, elapsed_wall)
+    if age_s > elapsed + PRE_COPY_HOLDER_MARGIN_S:
+        return "started before copy was taken (%d s, open fd only)" % int(age_s)
+    return None
+
+
+def spared_pids(job, rows):
+    """What containment never ends: this process and its parents, every other sshd and runner (cr_remote.py), every
+    other live job's command and process group (running/*.json), and all their descendants."""
+    mine, pid = set(), os.getpid()
+    while pid and pid not in mine:
+        mine.add(pid)
+        pid = rows.get(pid, (0,))[0]
+    others = {int(j["pid"]) for j in running_jobs(prune=False) if j["job"] != job}
+    return mine | tree_of([pid for pid, (_, group, _, cmd) in rows.items() if "cr_remote.py" in cmd
+                           or cmd.startswith("sshd") or pid in others or group in others], rows, mine)
+
+
+def job_contain(job, wt=None, roots=(), why="job end", recorded=(), rule=None, dry=False, pgid=None, since=None,
+                copy_taken=None):
     """End what a process scan shows of an ended job. A kernel proof that nothing is left comes only from JobScope.
-    Ends the job's process group (pgid), the processes the sampler recorded for this job (pid with its start time,
-    so a reused pid is never hit), processes in the groups those started, their descendants, and every process whose
-    cwd, open file or command line is inside the job's root (its temp) or, under the copy's flock, inside its copy
-    (stale_copy_holders: never a runner, rsync, sshd, or a copy reserved for another job's sync). Each round STOPs every
-    victim first, then KILLs them, so a tree that respawns itself when its parent dies cannot outrun the sweep; rounds
-    repeat until a scan finds nothing. Never reads process environments. Logged to job-containment.jsonl."""
-    ids = set(recorded) | read_job_pids(job)
-    groups = {int(pgid)} if pgid else set()
-    groups |= {pid for pid, _ in ids}
-    ended, left = [], []
-    for _ in range(max(1, rounds)):
+    Victims: the processes the sampler recorded that are still the same process (pid and start time) and the groups
+    they lead; the job's group (pgid) while its holder is this runner's child or gone, or, for a caller in another
+    process (since: when pgid was recorded), while its holder is as old; processes inside the job's root or, under the
+    copy's flock, its copy (stale_copy_holders); and all their descendants. A recorded pid that is gone names no group:
+    macOS reuses pids. spared_pids are never ended, and a group holding one is never killpg'd. Each round STOPs, then
+    KILLs, so a respawning tree cannot outrun it; rounds repeat until a scan finds nothing."""
+    ids, groups = set(recorded) | read_job_pids(job), None
+    ended, left, spared_copy = [], [], {}
+    for _ in range(6):
         rows = process_rows()
         if rows is None:
             return {"error": "process scan failed", "ended": ended}
-        mine, pid = set(), os.getpid()
-        while pid and pid not in mine:
-            mine.add(pid)
-            pid = rows.get(pid, (0,))[0]
-        victims = {}
-        for pid, start in sorted(ids):
-            if pid not in mine and pid in rows and same_process(pid, start):
-                victims[pid] = "recorded"
+        spared = spared_pids(job, rows)
+        victims = {pid: "recorded" for pid, start in sorted(ids)
+                   if pid in rows and pid not in spared and same_process(pid, start)}
+        if groups is None:
+            leader, row = int(pgid or 0), rows.get(int(pgid or 0))
+            if since is not None:
+                ours = row is not None and row[2] >= time.time() - since - 2
+            else:
+                ours = leader and (row[0] == os.getpid() if row else not pid_alive(leader))
+            groups = set(victims) | ({leader} if ours else set())
         for pid, row in rows.items():
-            if pid not in mine and pid not in victims and row[1] in groups and row[1] not in mine:
+            if pid not in spared and pid not in victims and row[1] in groups:
                 victims[pid] = "job process group %d" % row[1]
         for root in roots:
             if not root or not os.path.isdir(root):
                 continue
-            for pid, paths in (copy_holders(root) or {}).items():
-                if pid in mine or pid not in rows or pid in victims:
-                    continue
-                cmd = rows[pid][3]
-                if "cr_remote.py" in cmd or cmd.startswith("sshd") or re.match(r"(\S*/)?rsync\b", cmd):
-                    continue
-                victims[pid] = "in job root (%s)" % paths[0]
+            for pid, raw_paths in (copy_holders(root) or {}).items():
+                if pid in rows and pid not in spared and not re.match(r"(\S*/)?rsync\b", rows[pid][3]):
+                    entries = _holder_entries(raw_paths)
+                    victims.setdefault(pid, "in job root (%s)" % entries[0][1])
         if wt and os.path.isdir(wt):
             held = stale_copy_holders(wt, dict(rule or copy_busy_rule({"copy_busy": {"enabled": True}}), min_age_s=0),
-                                      rows=rows, job=job) or {}
-            for pid, reason in (held.get("stale") or {}).items():
-                if pid not in mine:
+                                      rows=rows, job=job, copy_taken=copy_taken)
+            for pid, reason in (held["stale"] if held else {}).items():
+                if pid not in spared:
                     victims.setdefault(pid, reason)
-        kids = {}
-        for pid, row in rows.items():
-            kids.setdefault(row[0], []).append(pid)
-        stack = list(victims)
-        while stack:                                   # descendants of every victim
-            for child in kids.get(stack.pop(), []):
-                if child not in victims and child not in mine:
-                    victims[child] = "descendant"
-                    stack.append(child)
+            for pid, reason in (held.get("spared") if held else {}).items():
+                if pid not in spared and pid not in victims:
+                    spared_copy.setdefault(pid, {"pid": pid, "age_s": rows[pid][2], "why": reason,
+                                                 "cmd": rows[pid][3][:140]})
+        for pid in tree_of(victims, rows, spared):
+            victims.setdefault(pid, "descendant")
         if not victims:
             break
         ended.extend({"pid": pid, "why": why_, "cmd": rows[pid][3][:140]} for pid, why_ in sorted(victims.items()))
         if dry:
             break
-        hit_groups = {rows[pid][1] for pid in victims if pid in rows and rows[pid][1] in groups and rows[pid][1] not in mine}
+        hit_groups = groups & {rows[pid][1] for pid in victims} - {rows[pid][1] for pid in spared if pid in rows}
         for sig in (signal.SIGSTOP, signal.SIGKILL):
             for group in hit_groups:                # a whole group at once: a member forked meanwhile is in it too
                 try:
@@ -690,13 +803,27 @@ def job_contain(job, wt=None, roots=(), why="job end", recorded=(), rule=None, d
         while time.time() < deadline and any(pid_alive(pid) for pid in victims):
             time.sleep(0.05)
         left = [pid for pid in victims if pid_alive(pid)]
-    if not ended:
+    spared_list = [spared_copy[pid] for pid in sorted(spared_copy)]
+    if not ended and not spared_list:
         return {"ended": []}
-    contain_record({"job": job, "where": why, "dry": dry, "ended": len(ended), "how": "stop+kill",
-                    "processes": ended[:40], "left": left})
-    log("%s: %s %d process(es) the job left: %s%s" % (why, "would end" if dry else "ended", len(ended),
-        ", ".join("%d (%s)" % (e["pid"], e["cmd"][:60]) for e in ended[:8]), "; still alive: %s" % left if left else ""))
-    return {"ended": ended, "left": left}
+    row = {"job": job, "where": why, "dry": dry, "ended": len(ended), "how": "stop+kill" if ended else "spared",
+           "processes": ended[:40], "left": left}
+    if spared_list:
+        row["spared"] = spared_list[:40]
+        if wt:
+            row["copy"] = os.path.basename(wt)
+    contain_record(row)
+    if ended:
+        log("%s: %s %d process(es) the job left: %s%s" % (why, "would end" if dry else "ended", len(ended),
+            ", ".join("%d (%s)" % (e["pid"], e["cmd"][:60]) for e in ended[:8]), "; still alive: %s" % left if left else ""))
+    if spared_list:
+        log("%s: spared %d pre-copy open-fd holder(s) of copy %s: %s" % (
+            why, len(spared_list), os.path.basename(wt) if wt else "",
+            ", ".join("%d (%s)" % (e["pid"], e["cmd"][:60]) for e in spared_list[:8])))
+    out = {"ended": ended, "left": left}
+    if spared_list:
+        out["spared"] = spared_list
+    return out
 
 
 def contain_record(row):
@@ -802,10 +929,6 @@ class MemoryPeak:
         self.samples += bool(footprints)
 
 
-def maxrss_gb(value, system=None):
-    return max(0, value) * (1 if (system or sys.platform) == "darwin" else 1024) / 1024**3
-
-
 class JobPeaks:
     def __init__(self, pid, started_monotonic=None, started_at=None):
         self.pid = pid
@@ -826,6 +949,7 @@ class JobPeaks:
         self.members = set()
         self.pids_file = None        # macOS job containment records (pid, start) of every member
         self.recorded = set()
+        self.holding = False
 
     def sample(self):
         with self.lock:
@@ -859,6 +983,14 @@ class JobPeaks:
             for identity in footprints:
                 if identity[0] != self.pid and identity[0] in members:
                     self.descendants[identity[0]] = identity
+            held = False
+            with suppress(KeyError, OSError, TypeError, ValueError):  # this host's call signal: one lstat, never opened
+                info = os.lstat(SITE["hold_file"][HOSTLABEL])
+                held = stat.S_ISREG(info.st_mode) and abs(time.time() - info.st_mtime) < 30
+            self.holding |= held  # from a hold until a restore with a good scan, each sample sets every job process
+            for pid, _ in footprints if self.holding else ():
+                ctypes.CDLL(None).setpriority(4, pid, 0x1000 * held)  # PRIO_DARWIN_PROCESS, PRIO_DARWIN_BG; children inherit it
+            self.holding &= held or not self.members  # after a failed scan (no members) the restore is still owed
             if self.pids_file:
                 fresh = [identity for identity in footprints if identity[0] in members and identity not in self.recorded]
                 if fresh:
@@ -892,10 +1024,8 @@ class JobPeaks:
         for pid, identity in self.descendants.items():
             current = process_footprint(pid)
             if current and current[0] == identity:
-                try:
+                with suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
 
     def wait(self, process):
         # NOTE_EXIT observes a zombie without reaping it, so its final ledger remains readable.
@@ -921,7 +1051,7 @@ class JobPeaks:
         return usage
 
     def resources(self, usage):
-        fallback = maxrss_gb(usage.ru_maxrss)
+        fallback = max(0, usage.ru_maxrss) * (1 if sys.platform == "darwin" else 1024) / 1024**3
         out = dict(memory_peak_gb=round(max(self.memory.peak_gb, self.rss or 0, fallback), 3),
                    memory_peak_source=("phys-footprint-cohort-lifetime+wait4-rss" if self.memory.samples
                                        else "sampled-rss+wait4-rss"),
@@ -1000,33 +1130,7 @@ def copy_reservation_lock(name, shared=False, reserving=False):
 
 def begin_storage(header):
     with storage_lock(header["job_id"], wait_s=5):
-        try:
-            return _begin_storage_locked(header)
-        except Exception:
-            cancel_unbegun_storage(header["job_id"])
-            raise
-
-
-def cancel_unbegun_storage(job):
-    """Undo a begin that this runner started and could not finish (for example, no room for the job root): remove
-    the empty folders it made and cancel the record, so the copy is free for the next job."""
-    try:
-        with open(storage_path(job)) as stream:
-            record = json.load(stream)
-    except (OSError, ValueError):
-        return
-    if record.get("state") != "running" or record.get("runner_pid") != os.getpid():
-        return
-    root = record.get("root") or ""
-    with suppress(OSError):
-        os.unlink((record.get("short_tmp") or {}).get("path") or "")
-    for remove, path in ((os.unlink, os.path.join(root, JOB_ROOT_OWNER)), (os.rmdir, os.path.join(root, "tmp")),
-                         (os.rmdir, root), (os.rmdir, os.path.join(BASE, "jobs", job))):
-        with suppress(OSError):
-            remove(path)
-    record["state"] = "cancelled"
-    save_storage(record)
-    overlay_release_for_record(record, "the runner could not begin the job")
+        return _begin_storage_locked(header)
 
 
 def _begin_storage_locked(header):
@@ -1051,13 +1155,38 @@ def _begin_storage_locked(header):
     if "disk_free_at_reserve_bytes" in prior:
         record["disk_free_at_reserve_bytes"] = prior["disk_free_at_reserve_bytes"]
     save_storage(record)
+    with ExitStack() as rollback:
+        rollback.callback(cancel_unbegun_storage, record)
+        prepare_job_folders(record, link, rollback)
+        rollback.pop_all()
+    return record
+
+
+def cancel_unbegun_storage(record):
+    record["state"] = "cancelled"
+    save_storage(record)
+    overlay_release_for_record(record, "the runner could not begin the job")
+
+
+def remove_unbegun_path(remove, path):
+    with suppress(OSError):
+        remove(path)
+
+
+def prepare_job_folders(record, link, rollback):
+    """Only undo paths this attempt created. A pre-existing path may be another job's."""
+    root = record["root"]
     os.mkdir(root, 0o700)
+    rollback.callback(remove_unbegun_path, os.rmdir, root)
     os.chmod(root, 0o700)               # private to the CI user whatever the umask; it is the job's TMPDIR
     os.mkdir(os.path.join(root, "tmp"), 0o700)
+    rollback.callback(remove_unbegun_path, os.rmdir, os.path.join(root, "tmp"))
     if os.path.basename(root).startswith(SHORT_JOB_ROOT_PREFIX):
         with open(os.path.join(root, JOB_ROOT_OWNER), "x") as stream:
-            stream.write(job + "\n")
+            rollback.callback(remove_unbegun_path, os.unlink, stream.name)
+            stream.write(record["job"] + "\n")
     os.mkdir(link)
+    rollback.callback(remove_unbegun_path, os.rmdir, link)
     record["outputs"] = link
     output_st = os.lstat(link)
     record["outputs_identity"] = [output_st.st_dev, output_st.st_ino]
@@ -1065,20 +1194,20 @@ def _begin_storage_locked(header):
     record.update(device=st.st_dev, inode=st.st_ino)
     save_storage(record)
     if LINUX:
-        return record
+        return
     while True:
         short = os.path.join(SHORT_TMP_BASE, "cr-" + os.urandom(4).hex())
         record["short_tmp"] = dict(path=short, target=os.path.join(root, "tmp"))
         save_storage(record)
         try:
             os.symlink(record["short_tmp"]["target"], short)
+            rollback.callback(remove_unbegun_path, os.unlink, short)
             break
         except FileExistsError:
             continue
     st = os.lstat(short)
     record["short_tmp"].update(device=st.st_dev, inode=st.st_ino)
     save_storage(record)
-    return record
 
 
 def job_tmpdir(storage):
@@ -1086,9 +1215,7 @@ def job_tmpdir(storage):
     if LINUX and storage.get("root"):
         return os.path.join(storage["root"], "tmp")
     entry = storage["short_tmp"]
-    if LINUX:
-        return entry["target"]
-    return entry["path"]
+    return entry["target"] if LINUX else entry["path"]
 
 
 def set_job_temp(env, storage, temporary=None):
@@ -1203,6 +1330,61 @@ def native_job_temp_root(host):
     return None
 
 
+JOB_TEMP = Target("job-temp", "job temp", "dir", own_only=True, age="tree", mount="busy", process="busy", size="tree",
+                  unknown_size="error")
+WT_JOB_SCRATCH = Target("wt-job-scratch", "wt job scratch", "dir", own_only=True, age="tree", mount="busy",
+                        process="busy", size="tree", unknown_size="error")
+JOB_FOLDER = Target("job-folder", "job folder", "dir", age="tree", mount="error", size="tree", unknown_size="error")
+JOB_ROOT = Target("job-root", "job root", "dir", own_only=True, age="tree", size="tree", unknown_size="zero")
+INCOMING = Target("incoming", "incoming", "file", mount="off", size="file")
+ROUTER_TRASH = Target("router-trash", "router Trash", "dir")
+RUNNER_BUNDLE = Target("runner-bundle", "runner bundle", "dir")
+TOOL_STAGE = Target("tool-stage", "tool stage", "dir", own_only=True, size="tree")
+MAC_RESULT_SUFFIXES = (
+    ".resources.json", ".hygiene.json", ".hygiene-paths.json.gz",
+    ".git-state.json", ".hygiene-error.json", ".command-timing.json",
+)
+MAC_ARTIFACTS = (
+    (r"(\d{14}-[0-9a-f]{4})", "cache_h", Target("job-caches", "job cache", "dir", own_only=True, size="tree")),
+    (r"(\d{14}-[0-9a-f]{4})(?:" + "|".join(map(re.escape, MAC_RESULT_SUFFIXES)) + ")", "results_h",
+     Target("results", "job result", "file", own_only=True, mount="off", size="blocks")),
+    (r"(\d{14}-[0-9a-f]{4})\.json", None, Target("owners", "owner record", "file", own_only=True, mount="off", size="blocks")),
+)
+ENDED_STATES = ("finished", "removed", "retired", "purged", "cancelled")
+
+
+def reap_probes():
+    return Probes(contains_mount, size_bytes, newest_mtime)
+
+
+def idle_owner(job, now, ended, hold_copy=False):
+    """The ended job's owner record ({} for none), or None while the record is not this job's, a state ended() refuses,
+    a live runner, group or lease, or with hold_copy uncollected outputs hold it."""
+    try:
+        fd = os.open(storage_path(job), os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd) as stream:
+            owner = json.load(stream)
+            if not isinstance(owner, dict) or hold_copy and pending_copy_blocks_reserve(owner, now, stream.fileno(),
+                                                                                       detached_dir):
+                return None
+    except FileNotFoundError:
+        return None if detached_lease_live({"job": job}, now, detached_dir) else {}
+    if owner.get("job") != job or not ended(owner.get("state")):
+        return None
+    if owner.get("runner_pid") and pid_alive(owner["runner_pid"]) or group_alive(owner.get("pgid")):
+        return None
+    return None if detached_lease_live(owner, now, detached_dir) else owner
+
+
+def group_alive(pgid):
+    """True while the process group lives or the record's group is not a positive number (fail closed)."""
+    return bool(pgid) and (type(pgid) is not int or pgid < 0 or process_alive(pgid, os.killpg))
+
+
+def cwd_inside(path, cwds):
+    return any(cwd == path or cwd.startswith(path + "/") for cwd in cwds)
+
+
 def reap_job_temp(live, dry=False, now=None, bases=None, native_host=None):
     """Sweep recognized job temp after 24 h and legacy test fixtures after 48 h."""
     now = time.time() if now is None else now
@@ -1232,56 +1414,142 @@ def reap_job_temp(live, dry=False, now=None, bases=None, native_host=None):
             continue
         candidates.update(glob.glob(os.path.join(base, "heavy-job-tmp-*")))
         candidates.update(glob.glob(os.path.join(base, "tmp.*", "job")))
-    fixture_checks_left = NATIVE_FIXTURE_CHECKS_PER_SWEEP
+    owners = {}
     for path in sorted(candidates):
         try:
-            identity = os.lstat(path)
-            if now - identity.st_mtime < 86400:
-                continue
-            owner = job_temp_owner(path, native_jobs)
-            if not owner or owner.get("job") in live:
-                continue
-            fixture = owner["kind"] == "native-test-fixture"
-            min_age_h = 48 if fixture else 24
-            if now - newest_mtime(path) < min_age_h * 3600:
-                continue
-            if fixture:
-                # Open-file checks scan the user process table. Bound the work
-                # from old fixture backlogs on regular job-end cleanup passes.
-                if fixture_checks_left == 0:
-                    continue
-                fixture_checks_left -= 1
-            # lsof includes open files and cwd; pgrep catches a command that names
-            # this path while it has no file open. Unknown checks fail closed.
-            if copy_has_process(path) or contains_mount(path):
-                out["kept_busy"].append(path)
-                continue
-            size = size_bytes([path], timeout_s=60)
-            if size is None:
-                raise RuntimeError("job temp size unavailable")
-            current = os.lstat(path)
-            if (current.st_dev, current.st_ino, current.st_mtime_ns) != (identity.st_dev, identity.st_ino, identity.st_mtime_ns):
-                continue
-            native = owner["kind"] == "native-job-temp"
-            with storage_lock(owner["job"]) if native and not dry else nullcontext():
-                if native:
-                    job = owner["job"]
-                    if (idle_artifact_owner(job, now) is None or copy_claimed("ovl-" + job)
-                            or job_temp_owner(path, native_jobs) != owner or contains_mount(path)):
-                        out["kept_busy"].append(path)
-                        continue
-                if (copy_has_process(path) or now - newest_mtime(path) < min_age_h * 3600
-                        or (fixture and (job_temp_owner(path, native_jobs) != owner or contains_mount(path)))):
-                    out["kept_busy"].append(path)
-                    continue
-                if not dry:
-                    shutil.rmtree(path)
-                out["deleted"].append(dict(owner, path=path, bytes=size,
-                                           reason="job temp idle >=%dh; no live process" % min_age_h))
-        except BlockingIOError:
-            out["kept_busy"].append(path)
+            if now - os.lstat(path).st_mtime >= 86400:
+                owners[path] = job_temp_owner(path, native_jobs)
+        except FileNotFoundError:
+            continue
         except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
             out["errors"].append("%s: %s" % (path, error))
+    fixture_checks = [NATIVE_FIXTURE_CHECKS_PER_SWEEP]
+
+    def min_age_s(entry):
+        return (48 if owners[entry.path]["kind"] == "native-test-fixture" else 24) * 3600
+
+    def keep(entry):
+        kind = owners[entry.path]["kind"]
+        if entry.job in live or now - newest_mtime(entry.path) < min_age_s(entry):
+            return "skip"
+        if kind == "native-test-fixture":
+            if not fixture_checks[0]:
+                return "skip"
+            fixture_checks[0] -= 1
+        if kind == "native-job-temp" and (idle_owner(entry.job, now, ENDED_STATES.__contains__) is None
+                                         or copy_claimed("ovl-" + entry.job)):
+            return "busy"
+        return "go"
+
+    def still(entry):
+        return "busy" if (job_temp_owner(entry.path, native_jobs) != owners[entry.path] or copy_has_process(entry.path)
+                          or now - newest_mtime(entry.path) < min_age_s(entry)) else "go"
+
+    def lock(entry):
+        return storage_lock(entry.job) if owners[entry.path]["kind"] == "native-job-temp" and not dry else nullcontext()
+
+    entries = [one for path, owner in owners.items() if owner for one in scanned(path, job=owner.get("job", ""))]
+    swept = reap(entries, Rules(JOB_TEMP, 24 * 3600, lambda one: shutil.rmtree(one.found.path), keep=keep, still=still,
+                                busy=lambda entry: copy_has_process(entry.path), lock=lock, size_timeout_s=60),
+                 reap_probes(), dry=dry, now=now)
+    out["deleted"].extend(dict(owners[one.found.path], path=one.found.path, bytes=one.size,
+                               reason="job temp idle >=%dh; no live process" % (min_age_s(one.found) // 3600))
+                          for one in swept.removed)
+    out["errors"].extend(swept.errors)
+    out["kept_busy"].extend(swept.kept_busy)
+    return out
+
+
+def wt_job_scratch_owner(path, projects=()):
+    """Recognize sibling job scratch folders created beside a job copy in BASE/wt without .heavy markers."""
+    wt_root = os.path.join(BASE, "wt")
+    if (os.path.islink(wt_root) or os.path.dirname(path) != wt_root
+            or os.path.islink(path) or os.path.lexists(os.path.join(path, ".heavy"))):
+        return None
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_dev != os.stat(BASE).st_dev:
+        return None
+    name = os.path.basename(path)
+    if re.fullmatch(r"unit-batch-static-[a-z0-9_]{8}", name):
+        pkg = os.path.join(path, "package.json")
+        if os.path.isfile(pkg) and not os.path.islink(pkg):
+            return dict(kind="unit-batch-static")
+        return None
+    for project in projects:
+        if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", project):
+            continue
+        if re.fullmatch(re.escape(project) + r"-journeys\.[A-Za-z0-9_]{6}", name):
+            if os.path.lexists(os.path.join(path, ".git")):
+                return None
+            children = os.listdir(path)
+            if ("home" not in children or "tmp" not in children
+                    or not all(re.fullmatch(r"home|tmp|shots|results(?:-collision-\d+)?", child) for child in children)):
+                return None
+            for required in ("home", "tmp"):
+                sub = os.path.join(path, required)
+                if os.path.islink(sub) or not os.path.isdir(sub):
+                    return None
+            return dict(kind="journeys-scratch", project=project)
+    return None
+
+
+def wt_job_scratch_active(owner, jobs, unit_batch_prefix=None):
+    """True while a running job of the matching family could still own this sibling scratch directory."""
+    if owner["kind"] == "unit-batch-static":
+        prefix = unit_batch_prefix if isinstance(unit_batch_prefix, str) and unit_batch_prefix else "unit-batch-"
+        return any(str(job.get("task") or "").startswith(prefix) for job in jobs)
+    if owner["kind"] == "journeys-scratch":
+        prefix = owner["project"] + "-journeys"
+        return any(str(job.get("task") or "").startswith(prefix) for job in jobs)
+    return True
+
+
+def reap_wt_job_scratch(dry=False, now=None, min_idle_s=1800, projects=(), unit_batch_prefix=None):
+    """Sweep idle unit-batch-static-* and <project>-journeys.* sibling scratch folders in BASE/wt."""
+    now = time.time() if now is None else now
+    min_idle_s = max(1800.0, float(min_idle_s))
+    out = dict(deleted=[], errors=[], kept_busy=[])
+    wt_root = os.path.join(BASE, "wt")
+    if os.path.islink(wt_root) or not os.path.isdir(wt_root):
+        return out
+    owners = {}
+    for entry in sorted(os.scandir(wt_root), key=lambda item: item.name):
+        try:
+            owner = wt_job_scratch_owner(entry.path, projects)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            out["errors"].append("%s: %s" % (entry.path, error))
+            continue
+        if owner:
+            owners[entry.path] = owner
+
+    def keep(entry):
+        owner = owners[entry.path]
+        if wt_job_scratch_active(owner, running_jobs(prune=False), unit_batch_prefix):
+            return "busy"
+        return "go"
+
+    def still(entry):
+        owner = owners[entry.path]
+        if (wt_job_scratch_owner(entry.path, projects) != owner
+                or wt_job_scratch_active(owner, running_jobs(prune=False), unit_batch_prefix)
+                or copy_has_process(entry.path)
+                or now - newest_mtime(entry.path) < min_idle_s):
+            return "busy"
+        return "go"
+
+    entries = [one for path in owners for one in scanned(path, name=os.path.basename(path))]
+    swept = reap(entries, Rules(WT_JOB_SCRATCH, min_idle_s, lambda one: remove_runner_directory(one.found.path),
+                                keep=keep, still=still, busy=lambda entry: copy_has_process(entry.path),
+                                size_timeout_s=60),
+                 reap_probes(), dry=dry, now=now)
+    out["deleted"].extend(dict(owners[one.found.path], name=one.found.name, path=one.found.path, bytes=one.size,
+                               gb=round(one.size / 1e9, 2),
+                               reason="wt job scratch idle >=%gm; no live job" % (min_idle_s / 60))
+                          for one in swept.removed)
+    out["errors"].extend(swept.errors)
+    out["kept_busy"].extend(os.path.basename(path) for path in swept.kept_busy)
     return out
 
 
@@ -1342,15 +1610,8 @@ def remove_private_mac_npm(record):
     path = os.path.join(BASE, "job-caches", record["job"])
     identity = record["private_npm"]
     if (os.path.realpath(path) != os.path.join(os.path.realpath(BASE), "job-caches", record["job"])
-            or identity.get("path") != path):
+            or identity.get("path") != path or group_alive(record.get("pgid"))):
         return False
-    if record.get("pgid"):
-        try:
-            os.killpg(int(record["pgid"]), 0)
-        except ProcessLookupError:
-            pass
-        else:
-            return False
     if contains_mount(path) or copy_has_process(path, process_copy_paths([path], max_age_s=LSOF_CACHE_S)):
         return False
     return remove_owned_tree(path, (identity.get("device"), identity.get("inode")))
@@ -1359,7 +1620,7 @@ def remove_private_mac_npm(record):
 def empty_scratch(record):
     """When a Linux job ends, empty its TMPDIR (<root>/tmp) and private caches (<root>/caches)
     at once. They are scratch only (outputs are in BASE/jobs/<id>); before, they stayed until the outputs were
-    acknowledged or 24 h passed, which kept about 90 roots at a time on a busy host. The folders themselves stay, so the root keeps its
+    acknowledged or 24 h passed. The folders themselves stay, so the root keeps its
     identity for retire_storage. Not while the job's process group lives. Symlinks are removed, never followed."""
     root = record.get("root")
     if not root or root not in job_roots(record.get("job") or "") or not os.path.isdir(root) or os.path.islink(root):
@@ -1627,9 +1888,7 @@ def maintain_storage(dry=False, grace_s=24 * 3600, floor_frac=0.10, internal_nee
                             os.unlink(path)
                     continue
                 if state == "removed":
-                    # Nothing to retire; its record is deleted above after 24 h. These records filled the 45 s budget
-                    # (about 50 "already-removed" calls a pass, the oldest first), so new finished roots were never
-                    # reached on hosts with many old owners records.
+                    # Skip removed roots so they do not consume the retirement budget.
                     continue
                 candidates.append((0 if record.get("outputs_saved") is True else 1, record.get("finished_at") or os.path.getmtime(path), job, state))
             except (OSError, ValueError, KeyError, TypeError):
@@ -1684,9 +1943,6 @@ def maintain_storage(dry=False, grace_s=24 * 3600, floor_frac=0.10, internal_nee
                 usage[1] += sizes.get("outputs") or 0
             except (OSError, ValueError, TypeError):
                 continue
-        pressure_disks = {disk for disk, needed in (
-            ("internal", internal_need_gb > 0 or usage[0] > internal_budget_gb * 1073741824),
-            ("civol", civol_need_gb > 0 or usage[1] > civol_budget_gb * 1073741824)) if needed}
         if internal_need_gb > 0 or civol_need_gb > 0 or usage[0] > internal_budget_gb * 1073741824 or usage[1] > civol_budget_gb * 1073741824:
             for _, _, job, state in sorted(candidates):
                 if state != "finished":
@@ -1838,12 +2094,15 @@ def reserve_copy_storage(req):
         if enforce and req.get("copy_policy_protocol") != 1:
             raise RuntimeError("fresh caller copy reservation protocol required; no copy input was written")
         record = dict(job=req["job"], wt_name=req["wt_name"], worktree=req["worktree"], state="reserved")
+        owner_host = req.get("owner_host")
+        if isinstance(owner_host, str) and owner_host.strip():
+            record["owner_host"] = owner_host.strip()
         prior = None
         if os.path.exists(storage_path(req["job"])):
             with open(storage_path(req["job"])) as source:
                 prior = json.load(source)
             if prior.get("state") not in RESERVE_REPLACEABLE_STATES:
-                if any(prior.get(key) != value for key, value in record.items()):
+                if any(prior.get(key) != record[key] for key in ("job", "wt_name", "worktree", "state")):
                     raise RuntimeError("job ownership already exists (state %s)" % prior.get("state"))
         expired = []
         blockers = copy_reservation_blockers(req["wt_name"], req["job"], expired)
@@ -1886,11 +2145,35 @@ def reserve_copy_storage(req):
     return dict(job=req["job"], action="reserved")
 
 
+def save_outputs(items):
+    acknowledgments = []
+    with open(os.path.join(BASE, "owners", ".acknowledgments.lock"), "a") as batch_lock:
+        fcntl.flock(batch_lock, fcntl.LOCK_EX)
+        for item in items:
+            job = item.get("job")
+            try:
+                with storage_lock(job):
+                    with open(storage_path(job)) as stream:
+                        record = json.load(stream)
+                    if record.get("job") != job:
+                        raise ValueError("job identity changed")
+                    record.update(outputs_saved=True, copy_outputs_pending=False)
+                    record["collection"] = {key: item[key] for key in ("copied_bytes", "pulls") if key in item}
+                    save_storage(record)
+                overlay_release_for_record(record, "outputs saved")   # the per-job layer goes now
+                acknowledgments.append(dict(job=job, action="outputs-saved"))
+            except FileNotFoundError:
+                acknowledgments.append(dict(job=job, action="already-removed"))
+            except (OSError, ValueError, TypeError, KeyError):
+                acknowledgments.append(dict(job=job, action="held", reason="acknowledgment unavailable"))
+    return acknowledgments
+
+
 def cmd_storage():
     req = json.load(sys.stdin)
     ensure_dirs()
     if req.get("action") == "reserve":
-        print(json.dumps(reserve_copy_storage(req)))
+        print(json.dumps(dict({"acknowledgments": save_outputs(req["acknowledgments"])} if req.get("acknowledgments") else {}, **reserve_copy_storage(req), **disk_probe_reply(req))))
     elif req.get("action") == "cancel-reserve":
         cancelled = None
         with storage_lock(req["job"], wait_s=60):
@@ -1914,27 +2197,7 @@ def cmd_storage():
                                           internal_budget_gb=max(0, float(req.get("internal_scratch_gb", 40))),
                                           civol_budget_gb=max(0, float(req.get("civol_jobs_gb", 40))))))
     elif req.get("action") == "outputs-saved-batch":
-        acknowledgments = []
-        with open(os.path.join(BASE, "owners", ".acknowledgments.lock"), "a") as batch_lock:
-            fcntl.flock(batch_lock, fcntl.LOCK_EX)
-            for item in req.get("acknowledgments", []):
-                job = item.get("job")
-                try:
-                    with storage_lock(job):
-                        with open(storage_path(job)) as stream:
-                            record = json.load(stream)
-                        if record.get("job") != job:
-                            raise ValueError("job identity changed")
-                        record.update(outputs_saved=True, copy_outputs_pending=False)
-                        record["collection"] = {key: item[key] for key in ("copied_bytes", "pulls") if key in item}
-                        save_storage(record)
-                    overlay_release_for_record(record, "outputs saved")   # the per-job layer goes now
-                    acknowledgments.append(dict(job=job, action="outputs-saved"))
-                except FileNotFoundError:
-                    acknowledgments.append(dict(job=job, action="already-removed"))
-                except (OSError, ValueError, TypeError, KeyError):
-                    acknowledgments.append(dict(job=job, action="held", reason="acknowledgment unavailable"))
-        print(json.dumps(dict(acknowledgments=acknowledgments)))
+        print(json.dumps(dict(acknowledgments=save_outputs(req.get("acknowledgments", [])))))
     else:
         with storage_lock(req["job"]):
             with open(storage_path(req["job"])) as stream:
@@ -2510,39 +2773,63 @@ def mem_free_pct():
 TOOLS = ("magick", "ffmpeg", "python3", "uv", "docker", "git", "cargo", "go", "make", "git-lfs", "java")
 DOCKER_LIVE_CACHE = os.path.join(SHORT_TMP_BASE, "cr-probe-docker-live-%d.json" % os.getuid())
 DOCKER_LIVE_TTL_S = 45
+CAP_TTL_S = 600
+MAX_PROBE_TIMEOUTS = 3
 
 
-def cached_docker_live(now):
-    try:
-        with open(DOCKER_LIVE_CACHE) as stream:
-            cached = json.load(stream)
-        if now - cached.get("t", 0) < DOCKER_LIVE_TTL_S:
-            return bool(cached.get("live"))
-    except (OSError, ValueError):
-        pass
+def keep_probe_success(previous, code, now, docker):
+    """Keep the successful timestamp. Only a real answer breaks a timeout streak."""
+    if code in (126, 127):
+        return None
+    if (docker or code == 124) and not 0 <= now - previous.get("t", 0) < CAP_TTL_S:
+        return None
+    if code == 124:
+        count = previous.get("timeouts", 0) + 1
+        return dict(previous, timeouts=count) if count < MAX_PROBE_TIMEOUTS else None
+    if not previous.get("miss") and (docker or code < 0 or code >= 128):
+        return dict(previous, miss=True, timeouts=0)
     return None
 
 
+def cached_docker_live(now):
+    cached = read_cap_cache(DOCKER_LIVE_CACHE)
+    if not isinstance(cached, dict) or type(cached.get("live")) is not bool:
+        return None, True, {}
+    stamp = cached.get("t")
+    if not isinstance(stamp, (int, float)) or not 0 <= now - stamp < CAP_TTL_S:
+        return None, True, {}
+    checked = cached.get("checked", stamp)
+    stale = not isinstance(checked, (int, float)) or not 0 <= now - checked < DOCKER_LIVE_TTL_S
+    return cached["live"], stale, cached
+
+
 def docker_live():
-    """Refresh the Docker daemon verdict using a bounded docker info call."""
-    cached = cached_docker_live(time.time())
-    if cached is not None:
-        return cached
-    live = False
+    """Refresh in the background. A failed check never advances the last success."""
+    live, stale, previous = cached_docker_live(time.time())
+    if not stale:
+        return live
     try:
         r = subprocess.run(["docker", "info", "--format", "{{.ServerVersion}}"], env=dict(os.environ, PATH=SYS_PATH),
                            capture_output=True, text=True, timeout=5)
-        live = r.returncode == 0 and bool(r.stdout.strip())
+        code = r.returncode or (0 if r.stdout.strip() else 1)
+    except subprocess.TimeoutExpired:
+        code = 124
     except (OSError, subprocess.SubprocessError):
-        live = False
+        code = 127
+    now = time.time()
+    cached = {"t": now, "live": code == 0}
+    if live and code:
+        kept = keep_probe_success(previous, code, now, docker=True)
+        if kept:
+            cached = dict(kept, checked=now)
     try:
         tmp = DOCKER_LIVE_CACHE + ".%d" % os.getpid()
         with open(tmp, "w") as stream:
-            json.dump({"t": time.time(), "live": live}, stream)
+            json.dump(cached, stream)
         os.replace(tmp, DOCKER_LIVE_CACHE)
     except OSError:
         pass
-    return live
+    return cached["live"]
 
 
 DOCKER_START_STAMP = os.path.join(SHORT_TMP_BASE, "cr-docker-start-%d.stamp" % os.getuid())
@@ -2573,7 +2860,6 @@ def revive_docker():
 
 
 CAP_CACHE = os.path.join(SHORT_TMP_BASE, "cr-probe-caps-%d.json" % os.getuid())
-CAP_TTL_S = 600
 
 
 def cap_probe_key(name, cmd):
@@ -2599,6 +2885,13 @@ def capability_ttl(name):
     return 30 if name.startswith("gate_") or name in ("headed-session", "gui_session") else CAP_TTL_S
 
 
+def capability_due(name, hit, now):
+    # Leave room for the 120 s Docker check and a retry before the success expires.
+    if name == "tool_docker" and hit["v"]["ok"]:
+        return not 0 <= now - hit.get("t", 0) < CAP_TTL_S / 2
+    return now - hit.get("t", 0) >= capability_ttl(name)
+
+
 def probe_capabilities():
     """Heavy sends a cache scope and a map of capability names to shell commands in CR_CAP_PROBES.
     Verdicts come from a cache (CAP_TTL_S). Stale or missing ones are refreshed
@@ -2619,8 +2912,11 @@ def probe_capabilities():
         key = cap_probe_key(name, cmd)
         hit = cache.get(key) or shared.get(key)
         if hit:
-            out[name] = dict(hit["v"], age_s=int(now - hit.get("t", 0)))
-        if not hit or now - hit.get("t", 0) >= capability_ttl(name):
+            age = now - hit.get("t", 0)
+            out[name] = dict(hit["v"], age_s=int(age))
+            if hit["v"]["ok"] and (name == "tool_docker" or hit.get("timeouts")) and not 0 <= age < CAP_TTL_S:
+                out[name].update(ok=False, error="probe pending")
+        if not hit or capability_due(name, hit, now):
             stale[name] = cmd
     if stale and path:
         lock_path = path + ".lock"
@@ -2642,28 +2938,41 @@ def cmd_cap_refresh():
     path = cap_write_path(request.get("scope", ""))
     if path is None:
         return
-    probes = request["probes"]
-    lock = open(path + ".refresh", "a")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return
+    with open(path + ".refresh", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        refresh_capabilities(path, request["probes"])
+
+
+def refresh_capabilities(path, probes):
     cache = read_cap_cache(path)
+    shared = read_cap_cache(CAP_CACHE) if path != CAP_CACHE else {}
     now = time.time()
     for name, cmd in sorted(probes.items()):
         hit = cache.get(key := cap_probe_key(name, cmd))
-        if hit and now - hit.get("t", 0) < capability_ttl(name):
+        if hit and not capability_due(name, hit, now):
             continue
         t0 = time.time()
         try:
             r = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=120,
                                env=dict(os.environ, BASE=BASE, PATH=SYS_PATH + ":" + os.environ.get("PATH", "")))
-            verdict = {"ok": r.returncode == 0, "s": round(time.time() - t0, 1),
-                       "error": None if r.returncode == 0 else (" ".join((r.stderr or r.stdout).split())[-160:] or "exit %d" % r.returncode)}
-        except (OSError, subprocess.SubprocessError) as error:
-            verdict = {"ok": False, "s": round(time.time() - t0, 1), "error":
-                       f"probe timed out after {error.timeout:g}s" if isinstance(error, subprocess.TimeoutExpired) else str(error)[:160]}
-        cache[key] = {"t": time.time(), "v": verdict, "name": name}       # the name, for the sample
+            code = r.returncode
+            error = None if not code else (" ".join((r.stderr or r.stdout).split())[-160:] or "exit %d" % code)
+        except subprocess.TimeoutExpired as exc:
+            code, error = 124, f"probe timed out after {exc.timeout:g}s"
+        except (OSError, subprocess.SubprocessError) as exc:
+            code, error = 127, str(exc)[:160]
+        finished = time.time()
+        previous = hit or shared.get(key)
+        if code and name.startswith("tool_") and previous and previous["v"]["ok"]:
+            kept = keep_probe_success(previous, code, finished, docker=name == "tool_docker")
+            if kept:
+                cache[key] = kept
+                continue
+        verdict = {"ok": code == 0, "s": round(finished - t0, 1), "error": error}
+        cache[key] = {"t": finished, "v": verdict, "name": name}
     try:
         tmp = path + ".%d" % os.getpid()
         with open(tmp, "w") as stream:
@@ -2695,7 +3004,7 @@ def start_probe_details(docker, memory):
         with open(lock_path, "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             previous = os.fstat(lock.fileno())
-            if previous.st_size and time.time() - previous.st_mtime < 2:
+            if previous.st_size and 0 <= time.time() - previous.st_mtime < 2:
                 return
             if not previous.st_size:
                 lock.write("\n")
@@ -2732,10 +3041,10 @@ def probe_details(memory_used):
     now = time.time()
     refresh_docker = False
     if "docker" in tools:
-        live = cached_docker_live(now)
+        live, stale, _ = cached_docker_live(now)
         if not live:
             tools.remove("docker")
-        refresh_docker = live is None or (live is False and bool(os.environ.get("CR_DOCKER_START")))
+        refresh_docker = stale or (live is False and bool(os.environ.get("CR_DOCKER_START")))
     high_memory = isinstance(memory_used, (int, float)) and memory_used >= MEM_TOP_FROM_PCT
     top = cached_mem_top(now) if high_memory else None
     if refresh_docker or (high_memory and top is None):
@@ -2892,12 +3201,8 @@ BASE_USAGE_REFRESH_MIN_S = 120
 
 
 def base_usage():
-    """GB per top-level tree of BASE (du, cached BASE_USAGE_TTL_S). "foreign" lists trees that are not router
-    directories (a job once wrote 27 GB into a folder of its own under <base> and filled the internal disk).
-
-    The probe never waits for du. It returns the last result, also when it is old, and a detached
-    `base-usage-refresh` run writes the next one. Before, each 600 s one probe ran du for 20 s or more (the du of
-    wt timed out each time); heavy then had no sample of the mini and refused all jobs on it for 20 to 60 s."""
+    """Cache disk use by top-level folder, including unrecognized folders. Return the last sample
+    while a detached refresh runs so a slow disk scan cannot block host probes."""
     usage, fresh = {"trees": {}, "foreign": {}, "partial": True}, False
     try:
         with open(BASE_USAGE_CACHE) as stream:
@@ -3154,9 +3459,7 @@ def busy_cores(previous, current, cores):
         return None
     delta = [(c - p) % 2 ** 32 for p, c in zip(previous, current)]
     total = sum(delta)
-    if total <= 0:
-        return None
-    return round(cores * (delta[0] + delta[1] + delta[3]) / total, 2)
+    return None if total <= 0 else round(cores * (delta[0] + delta[1] + delta[3]) / total, 2)
 
 
 class ProcPaths:
@@ -3318,13 +3621,14 @@ SAMPLE_CAPS_EVERY_S = 30
 
 
 def fseventsd_gb(table=None):
-    """The resident memory of macOS's fseventsd in GB, or None elsewhere. It can grow to 10-13 GB and close a host
+    """The resident memory of macOS's fseventsd in GB, or None elsewhere. High usage can close a host
     through the memory guard; the watcher warns at 3 GB."""
     if LINUX and table is None:
         return None
     try:
         if table is None:
-            table = subprocess.run(["/bin/ps", "-axo", "rss=,comm="], capture_output=True, text=True, timeout=5).stdout
+            table = subprocess.run(["/bin/ps", "-axo", "rss=,comm="], capture_output=True,
+                                   encoding="utf-8", errors="replace", timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     total, seen = 0, False
@@ -3426,7 +3730,7 @@ def host_sample(counters, state):
         loop = core | (parents - in_jobs - heavy)
         cpu_ps = round(total(processes, 2), 2)
         heavy_cpu = round(total(heavy, 2), 2)
-        # CPU of processes of no job, not heavy's and not this loop: the owner's own work and the system
+        # CPU of processes of no job, not heavy's and not this loop: interactive work and the system
         other_cpu = round(max(0.0, cpu_ps - total(in_jobs, 2) - heavy_cpu - total(loop, 2)), 2)
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
@@ -4459,7 +4763,6 @@ def redis_job_lock(names):
 
 def redis_auth_metadata(marker):
     """Read non-secret activation metadata; missing marker leaves old behavior intact."""
-    import stat
     try:
         fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -4530,7 +4833,7 @@ def redis_authenticated_url(env, container, metadata, docker):
 
 
 
-# ---------------- Linux docker and services jobs (rule R007) ----------------
+# ---------------- Linux docker and services jobs ----------------
 # A Linux host has Docker CE natively. A docker job uses the host daemon; its PATH starts with a per-job `docker` shim that
 # adds the label heavy.job=<job> to every container, network, volume and image it creates (run, create, network
 # create, volume create, build) and sets COMPOSE_PROJECT_NAME=heavy-<job>, so compose resources carry the project
@@ -4809,7 +5112,7 @@ def acquire_copy_lock(wt, ignore_waiters=False, rule=None, job=None):
     rule = rule or copy_busy_rule()
     lock = open(copy_meta(wt, "lock"), "a")
     try:
-        announced, since, last_end = False, None, 0.0
+        announced, since, last_end, spared_logged = False, None, 0.0, False
         while True:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not names_open_file(copy_meta(wt, "lock"), lock):
@@ -4828,7 +5131,9 @@ def acquire_copy_lock(wt, ignore_waiters=False, rule=None, job=None):
                 announced, since = True, now
             if rule["enabled"] and now - since >= rule["end_stale_after_s"] and now - last_end >= rule["end_stale_after_s"]:
                 last_end = now
-                if end_stale_copy_holders(wt, rule, job):
+                ended_stale = end_stale_copy_holders(wt, rule, job, log_spared=not spared_logged)
+                spared_logged = True
+                if ended_stale:
                     fcntl.flock(lock, fcntl.LOCK_UN)
                     continue                       # check again at once
             if rule["enabled"] and now - since >= rule["max_wait_s"]:
@@ -5065,8 +5370,11 @@ def cleanup_copy_runtime(wt, header):
 def clear_pulled_strays(wt, header, manifest=None):
     """A --pull path brings back only this run's outputs: remove what an earlier job left below one."""
     pulled = {os.path.normpath(path) for path in header.get("proof_pulls") or []}
-    files = copy_manifest(wt, manifest) if pulled else set()
-    for rel, _, _, _ in (copy_strays(wt, files, copy_generated_paths(wt, header, files), runtime_names=copy_runtime_names(header)) if pulled else []):
+    if not pulled:
+        return
+    files = copy_manifest(wt, manifest)
+    files.update(item["path"] for item in (header.get("remote_ref") or {}).get("inputs", []))
+    for rel, _, _, _ in copy_strays(wt, files, copy_generated_paths(wt, header, files), runtime_names=copy_runtime_names(header)):
         if any(path == "." or (rel + "/").startswith(path + "/") for path in pulled):
             remove_copy_stray(wt, rel, pulled)
 
@@ -5920,18 +6228,11 @@ def proof_context(directory):
     return os.path.join(BASE, "wt", name), [proof_path(path) for path in paths]
 
 
-def proof_allowed(path, pulls):
-    return any(not pull or path == pull or path.startswith(pull + "/") for pull in pulls)
-
-
 def proof_list(directory):
     root, pulls = proof_context(directory)
-    found = {}
-    found_dirs = set()
-    missing_pulls = []
-    fallback = []
-    complete = True
-    visited = 0
+    found, found_dirs = {}, set()
+    missing_pulls, fallback = [], []
+    complete, visited = True, 0
 
     def add_file(relative, st):
         nonlocal complete
@@ -6000,10 +6301,9 @@ def proof_list(directory):
 def proof_read(directory, request):
     root, pulls = proof_context(directory)
     path = proof_path(request.get("path"))
-    if not path or not proof_allowed(path, pulls):
+    if not path or not any(not pull or path == pull or path.startswith(pull + "/") for pull in pulls):
         raise ValueError("proof path not allowed")
-    offset = request.get("offset")
-    length = request.get("length")
+    offset, length = request.get("offset"), request.get("length")
     if type(offset) is not int or type(length) is not int or offset < 0 or not 0 < length <= PROOF_CHUNK_BYTES:
         raise ValueError("invalid proof range")
     fd = proof_open(root, path)
@@ -6058,13 +6358,18 @@ def cmd_pull_rsync():
 
 def cmd_detached():
     ensure_dirs()
-    print(json.dumps(detached_reply(json.load(sys.stdin))))
+    print(json.dumps(held_reply(json.load(sys.stdin), detached_reply, detached_dir, BASE)))
 
 
 def cmd_detached_stream():
     ensure_dirs()
     for line in sys.stdin:
-        print(json.dumps(detached_reply(json.loads(line))), flush=True)
+        print(json.dumps(held_reply(json.loads(line), detached_reply, detached_dir, BASE)), flush=True)
+
+
+def cmd_proof_stream():
+    ensure_dirs()
+    stream_proofs(detached_reply)
 
 
 def detached_reply(request):
@@ -6080,36 +6385,28 @@ def detached_reply(request):
         try:
             root, _ = proof_context(directory)
             with collection_read(job, os.path.basename(root), allow_running=True):
-                result = proof_list(directory) if request["action"] == "proof_list" else proof_read(directory, request)
+                return proof_list(directory) if request["action"] == "proof_list" else proof_read(directory, request)
         except (OSError, ValueError, TypeError, KeyError):
-            result = {"error": "proof_unavailable"}
-        return result
+            return {"error": "proof_unavailable"}
     os.makedirs(directory, mode=0o700, exist_ok=True)
     with open(os.path.join(directory, "lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        pidfile, exitfile = [os.path.join(directory, name) for name in ("pid", "exit")]
-        lease = os.path.join(directory, "lease")
+        pidfile, exitfile, lease = [os.path.join(directory, name) for name in ("pid", "exit", "lease")]
         if request["action"] == "start" and not os.path.exists(pidfile) and not os.path.exists(exitfile):
             if not renew_command_lease(storage_path(job), lease, storage_lock(job, shared=True, wait_s=5), (None, "reserved")):
                 return dict(state="missing")
-            header = dict(request["header"], detached=True)
-            manifest = base64.b64decode(request["manifest"])
+            header, manifest = dict(request["header"], detached=True), base64.b64decode(request["manifest"])
             if len(manifest) != header["manifest_len"]:
                 raise ValueError("manifest length mismatch")
-            env = header.pop("env", {})
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            env, flags = header.pop("env", {}), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
             with os.fdopen(os.open(os.path.join(directory, "input"), flags, 0o600), "wb") as stream:
-                os.fchmod(stream.fileno(), 0o600)
-                stream.write(json.dumps(header).encode() + b"\n" + manifest)
+                os.fchmod(stream.fileno(), 0o600); stream.write(json.dumps(header).encode() + b"\n" + manifest)
             with open(os.path.join(directory, "log"), "ab", buffering=0) as log_stream:
                 supervisor = subprocess.Popen([sys.executable, os.path.abspath(__file__), "supervise", job, str(lock.fileno())],
                                               stdin=subprocess.PIPE, stdout=log_stream, stderr=subprocess.STDOUT,
                                               start_new_session=True, pass_fds=(lock.fileno(),))
-            try:
-                with supervisor.stdin:
-                    supervisor.stdin.write(json.dumps(env).encode())
-            except BrokenPipeError:
-                pass
+            with suppress(BrokenPipeError), supervisor.stdin:
+                supervisor.stdin.write(json.dumps(env).encode())
             return dict(state="starting")
         cancelling = request["action"] == "cancel"
         alive = supervisor_alive(directory)
@@ -6147,7 +6444,8 @@ def detached_reply(request):
                 else:
                     raise ValueError("runner still active; wait for cancellation")
                 contained = JobScope.recorded(directory).end(lambda: job_contain(
-                    job, roots=[owner["root"]], pgid=owner.get("pgid"), why="missing supervisor cancellation"))
+                    job, roots=[owner["root"]], pgid=owner.get("pgid"), why="missing supervisor cancellation",
+                    since=owner.get("pgid_at", 0)))
                 if not contained.get("error") and not contained.get("left"):
                     state = dict(state="finished", exit=255, cancellation_confirmed=True)
             except (OSError, ValueError, TypeError):
@@ -6172,7 +6470,7 @@ def detached_reply(request):
         except FileNotFoundError:
             output, more = b"", False
         state.update(output=base64.b64encode(output).decode("ascii"), offset=offset, more=more,
-                     output_start=output_start, output_sha256=hashlib.sha256(output).hexdigest())
+                     output_start=output_start, output_sha256=hashlib.sha256(output).hexdigest(), platform=sys.platform)
         if state["state"] == "running":
             pending = nested_active(directory)
             if pending:
@@ -6193,10 +6491,7 @@ def detached_reply(request):
 
 def cmd_supervise():
     """Run the job's runner. The -e values come on stdin and reach the runner through a pipe, never a file."""
-    env = json.loads(sys.stdin.buffer.read())
-    job = sys.argv[2]
-    directory = detached_dir(job)
-    lock = int(sys.argv[3])
+    env, job, directory, lock = json.loads(sys.stdin.buffer.read()), sys.argv[2], detached_dir(sys.argv[2]), int(sys.argv[3])
     alive = hold_supervisor(directory)
     with open(os.path.join(directory, "pid"), "w") as stream:
         stream.write(str(os.getpid()))
@@ -6204,16 +6499,13 @@ def cmd_supervise():
     try:
         with open(os.path.join(directory, "input"), "rb") as stream:
             header, body = json.loads(stream.readline()), stream.read()
-        child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "run"], stdin=subprocess.PIPE,
-                                 start_new_session=True)
+        child = subprocess.Popen([sys.executable, os.path.abspath(__file__), "run"], stdin=subprocess.PIPE, start_new_session=True)
         child.communicate(json.dumps(dict(header, env=env)).encode() + b"\n" + body)
         rc = child.returncode
         runner_ended(directory, child.pid, rc)
-        if rc < 0:
-            rc = 128 - rc
+        rc = 128 - rc if rc < 0 else rc
     except Exception:
-        import traceback
-        traceback.print_exc()
+        import traceback; traceback.print_exc()
         rc = 255
     with open(os.path.join(directory, "exit.new"), "w") as stream:
         stream.write(str(rc))
@@ -6342,7 +6634,6 @@ def run_job(context):
     def watchdog():
         # stdin stays open for the lifetime of the local `heavy`; EOF means it went away.
         # With heartbeats (a byte every hb s), 30s of silence also counts as gone (link dropped without a FIN).
-        import select
         fd = stdin.fileno()
         expired = False
         try:
@@ -6367,7 +6658,8 @@ def run_job(context):
                     if p is None:
                         os.unlink(rjson)
                     if contain and p is not None:
-                        scope.end(lambda: job_contain(job, wt, contain_roots(), why="lease expired", pgid=p.pid))
+                        scope.end(lambda: job_contain(job, wt, contain_roots(), why="lease expired", pgid=p.pid,
+                                                      copy_taken=child.get("copy_taken")))
                     os.killpg(p.pid if p is not None else os.getpgrp(), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
@@ -6385,7 +6677,8 @@ def run_job(context):
             except ProcessLookupError:
                 pass
             if contain:
-                scope.end(lambda: job_contain(job, wt, contain_roots(), why="client gone or cancelled", pgid=p.pid))
+                scope.end(lambda: job_contain(job, wt, contain_roots(), why="client gone or cancelled", pgid=p.pid,
+                                              copy_taken=child.get("copy_taken")))
         elif p is None:
             scope.cancelled()
             try:
@@ -6450,7 +6743,7 @@ def run_job(context):
 
     prep_t0 = time.time()
     os.makedirs(os.path.join(wt, ".heavy"), exist_ok=True)
-    try:   # cleanup metadata: which Pro worktree this copy mirrors, and when it was last used
+    try:   # cleanup metadata: which caller worktree this copy mirrors, and when it was last used
         open(os.path.join(wt, ".heavy", "source"), "w").write(header.get("worktree") or "")
         if header.get("owner_host"):   # the caller host whose worktree this is (cleanup judges its own)
             open(os.path.join(wt, ".heavy", "owner_host"), "w").write(str(header["owner_host"]))
@@ -6469,6 +6762,9 @@ def run_job(context):
         except OSError:
             pass
         sys.exit(COPY_BUSY_EXIT)
+    copy_taken = record_copy_taken(wt)
+    with child_lock:
+        child["copy_taken"] = copy_taken
     context.update(wt=wt, copy_lock=lf, header=header)
     gate.before_prepare()
     git_refs = None
@@ -6610,7 +6906,7 @@ def run_job(context):
         gate.after_command_start(directory)
     sampling_done = threading.Event()
     if storage:
-        storage.update(pgid=p.pid)
+        storage.update(pgid=p.pid, pgid_at=time.time())
         save_storage(storage)
     register(p.pid, t0)
     write_watcher = None
@@ -6686,7 +6982,8 @@ def run_job(context):
         except ProcessLookupError:
             pass
     if contain:
-        scope.end(lambda: job_contain(job, wt, contain_roots(), why="job end", recorded=peak.recorded, pgid=p.pid))
+        scope.end(lambda: job_contain(job, wt, contain_roots(), why="job end", recorded=peak.recorded, pgid=p.pid,
+                                      copy_taken=copy_taken))
         finish_job_pids(job)
     wall = max(time.time() - t0, 0.001)
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -6721,8 +7018,14 @@ def run_job(context):
                     continue
                 if st.st_mtime >= t0 - 1 and st.st_size < 50 * 1024 * 1024:
                     changed.append(os.path.relpath(fp, wt))
-        open(os.path.join(BASE, "results", job + ".changed"), "wb").write(
-            "\0".join(changed[:5000]).encode("utf-8", "surrogateescape"))
+        changed_path = os.path.join(BASE, "results", job + ".changed")
+        if len(changed) > 5000:
+            with suppress(FileNotFoundError):
+                os.unlink(changed_path)
+            log("--pull-changed exceeds 5000 files. Use --pull with the output directory.")
+        else:
+            with open(changed_path, "wb") as stream:
+                stream.write("\0".join(changed).encode("utf-8", "surrogateescape"))
     try:
         os.unlink(rjson)
     except OSError:
@@ -6809,19 +7112,28 @@ def lsof_user_rows(max_age_s=None):
 
 def lsof_scan():
     """[(pid, path)] of this user's open files and cwds now, or None when lsof fails."""
+    rows = lsof_scan_fds()
+    return None if rows is None else [(pid, path) for pid, _, path in rows]
+
+
+def lsof_scan_fds():
+    """[(pid, fd, path)] of this user's open files and cwds now, or None when lsof fails."""
     try:
-        result = subprocess.run([LSOF, "-nP", "-a", "-u", str(os.getuid()), "-Fpn"], capture_output=True, text=True,
+        result = subprocess.run([LSOF, "-nP", "-a", "-u", str(os.getuid()), "-Fpfn"], capture_output=True, text=True,
                                 timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
     if result.returncode not in (0, 1) or (result.returncode and result.stderr.strip()):
         return None
-    rows, pid = [], None
+    rows, pid, fd = [], None, ""
     for line in result.stdout.splitlines():
         if line.startswith("p"):
             pid = int(line[1:]) if line[1:].isdigit() else None
+            fd = ""
+        elif line.startswith("f"):
+            fd = line[1:]
         elif line.startswith("n/") and pid:
-            rows.append((pid, line[1:]))
+            rows.append((pid, fd, line[1:]))
     return rows
 
 
@@ -6860,24 +7172,11 @@ def copy_has_process(wt, cwds=None):
 def copy_in_use(wt):
     """True if a job holds this copy's lock right now (flock, no waiting)."""
     lp = os.path.join(wt, ".heavy", "lock")
-    if not os.path.exists(lp):
-        return False
-    try:
-        f = open(lp, "a")
-    except OSError:
-        return True
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(f, fcntl.LOCK_UN)
-        return False
-    except OSError:
-        return True
-    finally:
-        f.close()
+    return lease_held(lp)
 
 
 # Process groups of ENDED jobs (a `node --test` run plus detached test servers, ppid 1, hours old) can keep shared
-# --ref copies "busy": jobs waited 10-15 min at "copy busy" and the cleanup reaper never ended them, because a copy
+# --ref copies "busy": a copy
 # with any process in it was added to `busy` before reap_orphans ran. Now (a) while a runner holds the copy's flock no
 # other job can run in that copy (a runner holds it from preparation to job end), so a process that still uses the copy
 # then belongs to an ended job: it is ended (after end_stale_after_s, and only processes at least min_age_s old);
@@ -6932,14 +7231,14 @@ def process_rows():
 
 
 def copy_holders(wt):
-    """{pid: [paths]} of this user's processes that use the copy: an open file or cwd inside it (lsof), or the copy's
-    path on the command line (pgrep; path "<argv>"). None when either scan fails (then nothing is ended)."""
+    """{pid: [(fd, path)]} of this user's processes that use the copy: an open file, cwd, or executable inside it
+    (lsof -Fpfn), or the copy's path on the command line (pgrep; fd/path "<argv>"). None when either scan fails."""
     roots = {os.path.abspath(wt), os.path.realpath(wt)}
 
     def inside(path):
         return any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots)
     try:
-        rows = lsof_user_rows(0)         # a decision to end processes: a fresh scan (it also refreshes the shared one)
+        rows = lsof_scan_fds()           # a decision to end processes: a fresh scan with fd types
         if rows is None:
             return None
         pattern = "(" + "|".join(re.escape(p) for p in sorted(roots)) + ")(/|[[:space:]]|$)"
@@ -6950,12 +7249,12 @@ def copy_holders(wt):
     except (OSError, subprocess.SubprocessError):
         return None
     holders = {}
-    for pid, path in rows:
+    for pid, fd, path in rows:
         if inside(path):
-            holders.setdefault(pid, []).append(path)
+            holders.setdefault(pid, []).append((fd, path))
     for word in found.stdout.split():
         if word.isdigit():
-            holders.setdefault(int(word), []).append("<argv>")
+            holders.setdefault(int(word), []).append(("<argv>", "<argv>"))
     return holders
 
 
@@ -6984,13 +7283,14 @@ def copy_reserved_by(name, exclude_job=None, max_age_s=3600):
     return sorted(out)
 
 
-def stale_copy_holders(wt, rule=None, holders=None, rows=None, job=None):
+def stale_copy_holders(wt, rule=None, holders=None, rows=None, job=None, copy_taken=None):
     """Sort the processes that use a copy. Call ONLY while this process holds the copy's flock (or proved it free with a
     non-blocking flock): then no runner prepares or runs a job in this copy, so a process that still uses it was left
-    by an ended job. -> {"stale": {pid: why}, "waiters": [..], "kept": {pid: why}} or None when a scan fails.
-    Never stale: this process and its parents, other runners (cr_remote.py) and sshd, a process whose only path in the
-    copy is its lock file (a job waiting for the copy), a process in the process group of a running job's command, and
-    a process younger than min_age_s (an ended job's group may still be exiting)."""
+    by an ended job. -> {"stale": {pid: why}, "waiters": [..], "kept": {pid: why}, "spared": {pid: why}} or None when a
+    scan fails. Never stale: this process and its parents, other runners (cr_remote.py) and sshd, a process whose only
+    path in the copy is its lock file (a job waiting for the copy), a process in the process group of a running job's
+    command, a holder spared by spared_copy_holder_reason (started > 60 s before the copy was taken and holds only open
+    file descriptors in the copy), and a process younger than min_age_s."""
     rule = rule or copy_busy_rule()
     holders = copy_holders(wt) if holders is None else holders
     rows = process_rows() if rows is None else rows
@@ -7003,18 +7303,22 @@ def stale_copy_holders(wt, rule=None, holders=None, rows=None, job=None):
         mine.add(pid)
         pid = rows.get(pid, (0,))[0]
     groups = set()
-    for job in running_jobs(prune=False):
-        if job.get("phase") == "run":
+    for running in running_jobs(prune=False):
+        if running.get("phase") == "run":
             try:
-                groups.add(int(job["pid"]))
+                groups.add(int(running["pid"]))
             except (KeyError, TypeError, ValueError):
                 pass
-    out = {"stale": {}, "waiters": [], "kept": {}}
-    for pid, paths in sorted(holders.items()):
+    taken = copy_taken_at(wt) if copy_taken is None else _valid_stamp(copy_taken)
+    now, mono_now = time.time(), time.monotonic()
+    out = {"stale": {}, "waiters": [], "kept": {}, "spared": {}}
+    for pid, raw_paths in sorted(holders.items()):
         if pid in mine:
             continue
         if pid not in rows:
             continue                                   # ended between the two scans
+        entries = _holder_entries(raw_paths)
+        paths = [path for _, path in entries]
         _, pgid, age, cmd = rows[pid]
         if all(path in lock_paths for path in paths):
             out["waiters"].append(pid)
@@ -7026,6 +7330,10 @@ def stale_copy_holders(wt, rule=None, holders=None, rows=None, job=None):
             out["kept"][pid] = "copy reserved by job %s (sync before its runner)" % syncing[0]
         elif pgid in groups or pid in groups:
             out["kept"][pid] = "running job group"
+        elif (spared_why := spared_copy_holder_reason(wt, age, entries, cmd=cmd, taken_at=taken,
+                                                      now=now, mono_now=mono_now)):
+            out["kept"][pid] = spared_why
+            out["spared"][pid] = spared_why
         elif age < rule["min_age_s"]:
             out["kept"][pid] = "younger than %d s" % rule["min_age_s"]
         else:
@@ -7035,16 +7343,7 @@ def stale_copy_holders(wt, rule=None, holders=None, rows=None, job=None):
 
 def end_process_trees(roots, rows, term_wait_s=3.0):
     """SIGTERM each root and its descendants (by ppid), SIGKILL what is left after term_wait_s. -> pids still alive."""
-    kids = {}
-    for pid, row in rows.items():
-        kids.setdefault(row[0], []).append(pid)
-    victims, stack = [], list(roots)
-    while stack:
-        pid = stack.pop()
-        if pid in victims or pid == os.getpid():
-            continue
-        victims.append(pid)
-        stack.extend(kids.get(pid, []))
+    victims = list(tree_of(roots, rows, {os.getpid()}))
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for pid in victims:
             try:
@@ -7060,13 +7359,23 @@ def end_process_trees(roots, rows, term_wait_s=3.0):
     return victims
 
 
-def end_stale_copy_holders(wt, rule=None, job=None, where="copy busy", dry=False):
+def end_stale_copy_holders(wt, rule=None, job=None, where="copy busy", dry=False, log_spared=True):
     """End the stale holders of a copy (see stale_copy_holders; the caller holds the copy's flock) and log them to
     copy-busy.jsonl. -> [{pid, procs, age_s, why, cmd}] (empty when there was nothing to end)."""
     rule = rule or copy_busy_rule()
     rows = process_rows()
     sorted_ = stale_copy_holders(wt, rule, rows=rows, job=job)
-    if not sorted_ or not sorted_["stale"]:
+    if not sorted_:
+        return []
+    spared_list = [{"pid": pid, "age_s": rows[pid][2], "why": why, "cmd": rows[pid][3][:140]}
+                   for pid, why in sorted((sorted_.get("spared") or {}).items()) if pid in rows]
+    if spared_list and log_spared:
+        contain_record({"job": job, "where": where, "dry": dry, "ended": 0, "how": "spared",
+                        "copy": os.path.basename(wt), "processes": [], "spared": spared_list[:40], "left": []})
+        log("%s: spared %d pre-copy open-fd holder(s) of copy %s: %s" % (
+            where, len(spared_list), os.path.basename(wt),
+            ", ".join("%d (%s)" % (e["pid"], e["cmd"][:60]) for e in spared_list[:8])))
+    if not sorted_["stale"]:
         return []
     ended = [{"pid": pid, "age_s": rows[pid][2], "why": why, "cmd": rows[pid][3][:140]}
              for pid, why in sorted_["stale"].items()]
@@ -7108,10 +7417,10 @@ def last_used(wt):
     return max(ts)
 
 
-def copy_owner_receipts(max_age_s=None):
+def copy_owner_receipts(max_age_s=None, base=None):
     cutoff = time.time() - max_age_s if max_age_s is not None else None
     try:
-        ents = os.scandir(os.path.join(BASE, "owners"))
+        ents = os.scandir(os.path.join(base or BASE, "owners"))
     except FileNotFoundError:
         return
     with ents:
@@ -7126,6 +7435,8 @@ def copy_owner_receipts(max_age_s=None):
                 fd = os.open(e.path, os.O_RDONLY | os.O_NOFOLLOW)
                 with os.fdopen(fd) as stream:
                     rec = json.load(stream)
+                if base is not None and (not isinstance(rec, dict) or rec.get("job") != e.name[:-5]):
+                    raise ValueError("owner record identity mismatch: %s" % e.name)
             except FileNotFoundError:
                 continue
             yield rec
@@ -7172,10 +7483,14 @@ def rm_tree(p, min_idle_s=0, claims_snapshot=None, prerequisite=None, cache_scan
         with copy_reservation_lock(os.path.basename(p)):
             if ended_before is not None:
                 name = os.path.basename(p)
-                receipts, busy = mac_copy_receipts()
-                finished = mac_copy_finished_at(receipts.get(name, {}), time.time())
-                if name in busy or finished is None or finished > ended_before:
-                    raise RuntimeError("copy owner no longer eligible for warm cleanup")
+                records = mac_copy_owners({name}).get(name, [])
+                finished = mac_copy_activity(records, time.time())
+                if (finished is None or max(finished, cleanup_last_used(p)) > ended_before
+                        or not known_router_copy(p) or copy_in_use(p) or copy_has_process(p)):
+                    raise RuntimeError("copy no longer eligible for warm cleanup")
+                for record in records:
+                    if record.get("state") == "running" or copy_collection_pending(record):
+                        close_abandoned_claim(record)
             trash = _rm_tree_locked(p, min_idle_s, claims_snapshot, prerequisite, purge=False)
         subprocess.run(RM_TREE + [trash], check=True)
         return
@@ -7243,11 +7558,18 @@ def _rm_tree_locked(p, min_idle_s=0, claims_snapshot=None, prerequisite=None, pu
     return trash
 
 
-def nm_hashes_in_use(excluded=(), owned_only=False):
+def cache_last_used(path):
+    """The newer mtime of a dependency cache and its .last_used marker; links are not followed."""
+    marker = os.path.join(path, ".last_used")
+    return max(os.lstat(path).st_mtime, os.lstat(marker).st_mtime if os.path.lexists(marker) else 0)
+
+
+def nm_hashes_in_use(excluded=(), owned_only=False, links=False):
+    """The lock hashes the node_modules of each copy use; links=True also reads a linked copy's target."""
     used = set()
     for wt in glob.glob(os.path.join(BASE, "wt", "*")):
         name = os.path.basename(wt)
-        if (os.path.islink(wt) or name in excluded
+        if (os.path.islink(wt) and not links or name in excluded
                 or (owned_only and not (overlay_copy_name(name) or known_router_copy(wt)))):
             continue
         for root, dirs, files in os.walk(wt):
@@ -7325,86 +7647,30 @@ def reap_old_job_folders(max_age_s, dry=False, now=None, cwds=None):
         cwds = process_cwds()
     if cwds is None:
         return {"deleted": [], "errors": ["process cwd scan unavailable"]}
-    out = {"deleted": [], "errors": []}
-    live = {j.get("job") for j in running_jobs(prune=False)}
-    jobs_dir = os.path.join(BASE, "jobs")
-    for path in glob.glob(os.path.join(jobs_dir, "*")):
-        name = os.path.basename(path)
-        match = re.fullmatch(r"(\d{14}-[0-9a-f]{4})(?:\.remote)?", name)
-        if not match or not os.path.isdir(path) or os.path.islink(path):
-            continue
-        job = match.group(1)
-        try:
-            if job in live or any(p == path or p.startswith(path + "/") for p in cwds):
-                continue
-            with storage_lock(job):
-                if job in {j.get("job") for j in running_jobs(prune=False)}:
-                    continue
-                try:
-                    fd = os.open(storage_path(job), os.O_RDONLY | os.O_NOFOLLOW)
-                    with os.fdopen(fd) as stream:
-                        owner = json.load(stream)
-                        if pending_copy_blocks_reserve(owner, now, stream.fileno(), detached_dir):
-                            continue
-                except FileNotFoundError:
-                    owner = None
-                if owner is not None and (owner.get("job") != job or owner.get("state") in ("reserved", "running", "retiring", "purging")):
-                    continue
-                if owner and owner.get("runner_pid") and pid_alive(owner["runner_pid"]):
-                    continue
-                if owner and owner.get("pgid"):
-                    try:
-                        os.killpg(int(owner["pgid"]), 0)
-                    except ProcessLookupError:
-                        pass
-                    except (PermissionError, ValueError, TypeError):
-                        continue
-                    else:
-                        continue
-                if detached_lease_live(owner or {"job": job}, now, detached_dir):
-                    continue
-                if now - newest_mtime(path, depth=2) < max_age_s:
-                    continue
-                if owner and now - float(owner.get("finished_at") or 0) < max_age_s:
-                    continue
-                if contains_mount(path):
-                    out["errors"].append("job folder contains a mount: %s" % path)
-                    continue
-                size = size_bytes([path])
-                if size is None:
-                    raise RuntimeError("size unavailable")
-                if not dry:
-                    rm_tree(path)
-                    if owner and copy_collection_pending(owner):
-                        owner["copy_outputs_pending"] = False
-                        save_storage(owner)
-                out["deleted"].append({"kind": "job-folder", "name": name, "reason": "results age", "gb": round(size / 1e9, 2), "bytes": size})
-        except (OSError, ValueError, TypeError, subprocess.SubprocessError, RuntimeError) as error:
-            out["errors"].append("%s: %s" % (path, error))
-    return out
+    entries = []
+    for path in glob.glob(os.path.join(BASE, "jobs", "*")):
+        match = re.fullmatch(r"(\d{14}-[0-9a-f]{4})(?:\.remote)?", os.path.basename(path))
+        entries.extend(scanned(path, os.path.basename(path), match[1]) if match else [])
+    owners = {}
 
+    def keep(entry):
+        if entry.job in {j.get("job") for j in running_jobs(prune=False)}:
+            return "skip"
+        owners[entry.job] = owner = idle_owner(entry.job, now, lambda state: state not in (
+            "reserved", "running", "retiring", "purging"), hold_copy=True)
+        return "skip" if owner is None or owner and now - float(owner.get("finished_at") or 0) < max_age_s else "go"
 
-def idle_artifact_owner(job, now):
-    """Check job state under storage_lock. Missing legacy metadata is handled by the caller."""
-    try:
-        fd = os.open(storage_path(job), os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd) as stream:
-            owner = json.load(stream)
-    except FileNotFoundError:
-        owner = {}
-    if owner and (owner.get("job") != job or owner.get("state") not in
-                  ("finished", "removed", "retired", "purged", "cancelled")):
-        return None
-    if owner.get("runner_pid") and pid_alive(owner["runner_pid"]):
-        return None
-    if owner.get("pgid"):
-        try:
-            os.killpg(int(owner["pgid"]), 0)
-        except ProcessLookupError:
-            pass
-        else:
-            return None
-    return None if detached_lease_live(owner or {"job": job}, now, detached_dir) else owner
+    def remove(one):
+        rm_tree(one.found.path)
+        owner = owners[one.found.job]
+        if owner and copy_collection_pending(owner):
+            owner["copy_outputs_pending"] = False
+            save_storage(owner)
+
+    swept = reap(entries, Rules(JOB_FOLDER, max_age_s, remove, keep=keep, lock=lambda entry: storage_lock(entry.job),
+                                busy=lambda entry: cwd_inside(entry.path, cwds)),
+                 reap_probes(), dry=dry, now=now)
+    return {"deleted": swept.rows("results age"), "errors": swept.errors}
 
 
 def removed_owner_has_artifacts(job, owner):
@@ -7413,8 +7679,8 @@ def removed_owner_has_artifacts(job, owner):
     paths = [*job_roots(job), detached_dir(job), *[
         os.path.join(BASE, parent, name) for parent, name in (
             ("jobs", job), ("job-caches", job), ("results", job), ("results", job + ".changed"),
-            ("results", job + ".resources.json"), ("results", job + ".hygiene.json"),
-            ("results", job + ".hygiene-paths.json.gz"), ("wt", "ovl-" + job), ("ovl", "ovl-" + job))
+            *(("results", job + suffix) for suffix in MAC_RESULT_SUFFIXES),
+            ("wt", "ovl-" + job), ("ovl", "ovl-" + job))
     ], owner.get("trash"), owner.get("deleting_root"),
              (owner.get("short_tmp") or {}).get("path"), (owner.get("short_tmp") or {}).get("trash")]
     return any(path and os.path.lexists(path) for path in paths)
@@ -7424,75 +7690,66 @@ def reap_mac_job_artifacts(rule, live, dry=False, now=None):
     """Bound each sweep and reclaim only runner-named disposable artifacts."""
     now = time.time() if now is None else now
     out = {"removed": {}, "bytes": 0, "errors": []}
-    patterns = (
-        ("job-caches", r"(\d{14}-[0-9a-f]{4})", stat.S_ISDIR, float(rule["cache_h"]) * 3600),
-        ("results", r"(\d{14}-[0-9a-f]{4})\.(?:resources\.json|hygiene\.json|hygiene-paths\.json\.gz)",
-         stat.S_ISREG, float(rule["results_h"]) * 3600),
-        ("owners", r"(\d{14}-[0-9a-f]{4})\.json", stat.S_ISREG, 86400),
-    )
-    for directory, pattern, mode, max_age in patterns:
-        root = os.path.join(BASE, directory)
+    for pattern, hours, target in MAC_ARTIFACTS:
+        root = os.path.join(BASE, target.kind)
         if os.path.islink(root) or not os.path.isdir(root):
             continue
-        deadline = time.monotonic() + 20
         opened = process_copy_paths([root], max_age_s=0)
         if opened is None:
-            out["errors"].append(directory + ": open-file scan unavailable")
+            out["errors"].append(target.kind + ": open-file scan unavailable")
             continue
-        busy = {path[len(root) + 1:].split("/", 1)[0] for path in opened if path.startswith(root + "/")}
-        candidates = []
-        for entry in os.scandir(root):
-            match = re.fullmatch(pattern, entry.name)
-            if not match or match[1] in live or entry.name in busy:
-                continue
-            try:
-                item = entry.stat(follow_symlinks=False)
-                if item.st_uid == os.getuid() and mode(item.st_mode) and now - item.st_mtime >= max_age:
-                    candidates.append((item.st_mtime_ns, entry.path, match[1], item))
-            except FileNotFoundError:
-                continue
-        for _, path, job, original in sorted(candidates):
+        swept = reap_mac_artifact_dir(root, target, float(rule[hours]) * 3600 if hours else 86400, live,
+                                      {path[len(root) + 1:].split("/", 1)[0] for path in opened if path.startswith(root + "/")},
+                                      pattern, out, dry, now)
+        if swept.removed:
+            out["removed"][target.kind] = len(swept.removed)
+            out["bytes"] += sum(one.size or 0 for one in swept.removed)
+        out["errors"].extend(swept.errors[:max(0, 20 - len(out["errors"]))])
+    return out
+
+
+def reap_mac_artifact_dir(root, target, max_age, live, busy, pattern, out, dry, now):
+    with os.scandir(root) as scan:
+        entries = [one for entry in scan for match in [re.fullmatch(pattern, entry.name)]
+                   if match and match[1] not in live and entry.name not in busy
+                   for one in scanned(entry.path, entry.name, match[1])]
+    deadline = time.monotonic() + 20
+    private = set()
+
+    def bounded():
+        for entry in sorted(entries, key=lambda one: one.info.st_mtime_ns):
             if time.monotonic() >= deadline:
                 out["more"] = True
-                break
-            try:
-                with nullcontext() if dry else storage_lock(job):
-                    owner = idle_artifact_owner(job, now)
-                    if owner is None or now - float(owner.get("finished_at") or 0) < max_age:
-                        continue
-                    current = os.lstat(path)
-                    if (current.st_dev, current.st_ino, current.st_mtime_ns) != (
-                            original.st_dev, original.st_ino, original.st_mtime_ns):
-                        continue
-                    reclaimed = current.st_blocks * 512
-                    if directory == "owners" and removed_owner_has_artifacts(job, owner):
-                        continue
-                    if directory == "job-caches":
-                        with os.scandir(path) as entries:
-                            empty = next(entries, None) is None
-                        if not empty:
-                            identity = owner.get("private_npm") or {}
-                            if (identity.get("path") != path or identity.get("device") != current.st_dev
-                                    or identity.get("inode") != current.st_ino or contains_mount(path)
-                                    or copy_has_process(path)):
-                                continue
-                            reclaimed = size_bytes([path], timeout_s=10)
-                            if reclaimed is None:
-                                continue
-                            if not dry:
-                                remove_owned_tree(path)
-                        elif not dry:
-                            os.rmdir(path)
-                    elif not dry:
-                        os.unlink(path)
-                    out["removed"][directory] = out["removed"].get(directory, 0) + 1
-                    out["bytes"] += reclaimed
-            except (BlockingIOError, FileNotFoundError):
-                continue
-            except (OSError, ValueError, TypeError, RuntimeError) as error:
-                if len(out["errors"]) < 20:
-                    out["errors"].append("%s: %s" % (path, error))
-    return out
+                return
+            yield entry
+
+    def keep(entry):
+        owner = idle_owner(entry.job, now, ENDED_STATES.__contains__)
+        if owner is None or now - float(owner.get("finished_at") or 0) < max_age:
+            return "skip"
+        if target.kind == "owners" and removed_owner_has_artifacts(entry.job, owner):
+            return "skip"
+        if target.kind == "job-caches":
+            with os.scandir(entry.path) as entries:
+                if next(entries, None) is not None:
+                    identity = owner.get("private_npm") or {}
+                    if (identity.get("path"), identity.get("device"), identity.get("inode")) != (entry.path, *entry.identity):
+                        return "skip"
+                    private.add(entry.path)
+        return "go"
+
+    def remove(one):
+        if one.found.path in private:
+            remove_owned_tree(one.found.path)
+        elif target.shape == "dir":
+            os.rmdir(one.found.path)
+        else:
+            os.unlink(one.found.path)
+
+    return reap(bounded(), Rules(target, max_age, remove, keep=keep, size_timeout_s=10,
+                                 busy=lambda entry: target.shape == "dir" and copy_has_process(entry.path),
+                                 lock=lambda entry: nullcontext() if dry else storage_lock(entry.job)),
+                reap_probes(), dry=dry, now=now)
 
 
 def reap_mac_tool_stages(max_age_s, dry=False, now=None):
@@ -7508,78 +7765,202 @@ def reap_mac_tool_stages(max_age_s, dry=False, now=None):
     ) + (((os.path.join(home, toolchain), r"\.stage\.[A-Za-z0-9]{6}", r"\.install-lock"),) if toolchain else ())
     out = {"removed": [], "held": [], "errors": []}
     for root, stage_pattern, lock_pattern in roots:
-        if os.path.realpath(root) != root or not os.path.isdir(root):
-            continue
-        try:
-            entries = list(os.scandir(root))
-            if any(re.fullmatch(lock_pattern, entry.name) for entry in entries):
-                out["held"].append(root)
-                continue
-            for entry in entries:
-                if not re.fullmatch(stage_pattern, entry.name):
-                    continue
-                item = entry.stat(follow_symlinks=False)
-                if (not stat.S_ISDIR(item.st_mode) or item.st_uid != os.getuid() or now - item.st_mtime < max_age_s
-                        or contains_mount(entry.path) or copy_has_process(entry.path)):
-                    continue
-                size = size_bytes([entry.path], timeout_s=30)
-                if size is None:
-                    continue
-                if any(re.fullmatch(lock_pattern, name) for name in os.listdir(root)):
-                    out["held"].append(root)
-                    break
-                current = os.lstat(entry.path)
-                if ((current.st_dev, current.st_ino, current.st_mtime_ns) !=
-                        (item.st_dev, item.st_ino, item.st_mtime_ns) or contains_mount(entry.path)):
-                    continue
-                if not dry:
-                    remove_owned_tree(entry.path, (item.st_dev, item.st_ino))
-                out["removed"].append({"path": entry.path, "bytes": size})
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            out["errors"].append("%s: %s" % (root, error))
+        if os.path.realpath(root) == root and os.path.isdir(root):
+            reap_tool_root(root, stage_pattern, lock_pattern, max_age_s, out, dry, now)
     return out
+
+
+def reap_tool_root(root, stage_pattern, lock_pattern, max_age_s, out, dry, now):
+    def held(_=None):
+        if not any(re.fullmatch(lock_pattern, name) for name in os.listdir(root)):
+            return "go"
+        out["held"].extend([] if root in out["held"] else [root])
+        return "skip"
+
+    try:
+        if held() == "skip":
+            return
+        with os.scandir(root) as scan:
+            entries = [one for entry in scan if re.fullmatch(stage_pattern, entry.name) for one in scanned(entry.path)]
+    except OSError as error:
+        out["errors"].append("%s: %s" % (root, error))
+        return
+    swept = reap(entries, Rules(TOOL_STAGE, max_age_s, lambda one: remove_owned_tree(one.found.path, one.found.identity),
+                                busy=lambda entry: copy_has_process(entry.path), still=held), reap_probes(), dry=dry, now=now)
+    out["removed"].extend({"path": one.found.path, "bytes": one.size} for one in swept.removed)
+    out["errors"].extend(swept.errors)
 
 
 def reap_incoming(max_age_s, dry=False, now=None):
     """Remove old, closed mirror transfer files; fail closed if lsof cannot check a file."""
     now = time.time() if now is None else now
-    out = {"deleted": [], "errors": []}
     live = {j.get("job") for j in running_jobs(prune=False)}
+    entries = []
     for path in glob.glob(os.path.join(BASE, "mirrors", "incoming", "*")):
-        try:
-            st = os.lstat(path)
-            if not stat.S_ISREG(st.st_mode) or now - st.st_mtime < max_age_s:
-                continue
-            match = re.match(r"^(\d{14}-[0-9a-f]{4})(?:-|\.)", os.path.basename(path))
-            if match:
-                job = match.group(1)
-                if job in live:
-                    continue
-                try:
-                    fd = os.open(storage_path(job), os.O_RDONLY | os.O_NOFOLLOW)
-                    with os.fdopen(fd) as stream:
-                        owner = json.load(stream)
-                    if owner.get("job") != job or owner.get("state") in ("reserved", "running"):
-                        continue
-                except FileNotFoundError:
-                    pass
-            check = subprocess.run([LSOF, "-t", "--", path], capture_output=True, text=True, timeout=30)
-            if check.returncode == 0 or check.stdout.strip():
-                continue
-            if check.returncode != 1 or check.stderr.strip():
-                out["errors"].append("open-file check failed: %s" % path)
-                continue
-            current = os.lstat(path)
-            if (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size) != (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size):
-                continue
-            if not dry:
-                os.unlink(path)
-            out["deleted"].append({"kind": "incoming", "name": os.path.basename(path), "reason": "incoming age", "gb": round(st.st_size / 1e9, 2), "bytes": st.st_size})
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            out["errors"].append("%s: %s" % (path, error))
-    return out
+        match = re.match(r"^(\d{14}-[0-9a-f]{4})(?:-|\.)", os.path.basename(path))
+        entries.extend(scanned(path, os.path.basename(path), match[1] if match else ""))
+
+    def keep(entry):
+        if not entry.job:
+            return "go"
+        held = entry.job in live or idle_owner(entry.job, now, lambda state: state not in ("reserved", "running")) is None
+        return "skip" if held else "go"
+
+    swept = reap(entries, Rules(INCOMING, max_age_s, lambda one: os.unlink(one.found.path), keep=keep,
+                                busy=lambda entry: files_open([LSOF, "-t", "--"], entry.path, 30)),
+                 reap_probes(), dry=dry, now=now)
+    return {"deleted": swept.rows("incoming age"), "errors": swept.errors}
+
+
+def mac_owner_ended(record, now, base):
+    """A lost runner must have stopped renewing its detached lease for the full output recovery window."""
+    job = record["job"]
+    runner = record.get("runner_pid")
+    if (type(runner) is not int or runner <= 0 or process_alive(runner, os.kill)
+            or group_alive(record.get("pgid")) or os.path.lexists(os.path.join(base, "running", job + ".json"))):
+        return False
+    directory = os.path.join(base, "jobs", job + ".remote")
+    try:
+        lease = os.lstat(os.path.join(directory, "lease"))
+        owner = os.path.join(base, "owners", job + ".json")
+        return (stat.S_ISREG(lease.st_mode) and not os.path.islink(directory)
+                and max(lease.st_mtime, os.lstat(owner).st_mtime) <= now - UNACKNOWLEDGED_OUTPUT_RETENTION_S
+                and not detached_lease_live(record, now, lambda _: directory)
+                and not any(lease_held(os.path.join(directory, key)) for key in ("lock", "alive")))
+    except OSError:
+        return False
+
+
+def mac_detached_active(base, now, leases, unmatched_only=False):
+    jobs = os.path.join(base, "jobs")
+    if not os.path.isdir(jobs):
+        return False
+    for name in os.listdir(jobs):
+        if not name.endswith(".remote"):
+            continue
+        job = name[:-7]
+        if unmatched_only and job in leases:
+            continue
+        directory = os.path.join(jobs, name)
+        record = {"job": job, "lease_s": leases.get(job, 1260)}
+        if (os.path.islink(directory) or detached_lease_live(record, now, lambda _: directory)
+                or lease_held(os.path.join(directory, "alive")) or lease_held(os.path.join(directory, "lock"))
+                or lease_held(os.path.join(base, "owners", job + ".json.lock"))):
+            return True
+    return False
+
+
+def mac_jobs_active(bases):
+    # A job publishes its record before preparing services. Unknown records also veto a prune.
+    roots = {BASE, *(os.path.join(pwd.getpwuid(os.getuid()).pw_dir, passwd_expanduser(base)) for base in bases)}
+    now = time.time()
+    for base in roots:
+        leases = {}
+        for row in copy_owner_receipts(base=base):
+            if row.get("state") == "running":
+                if not mac_owner_ended(row, now, base):
+                    return True
+            elif row.get("state") not in ENDED_STATES:
+                return True
+            leases[row["job"]] = row.get("lease_s", 1260)
+        if mac_detached_active(base, now, leases):
+            return True
+    for base in roots:
+        folder = os.path.join(base, "running")
+        if base != BASE and not os.path.exists(folder):
+            continue
+        if any(name.endswith(".json") for name in os.listdir(folder)):
+            return True
+    return False
+
+
+def mac_docker(socket, method, path, filters=None):
+    # Use the local engine directly. A selected buildx context may start a builder or point off-host.
+    from urllib.parse import urlencode
+    query = "?" + urlencode({"filters": json.dumps(filters)}) if filters else ""
+    reply = subprocess.run(["/usr/bin/curl", "-q", "-fsS", "--noproxy", "*", "--unix-socket", socket,
+                            "-X", method, "http://localhost" + path + query],
+                           capture_output=True, text=True, check=True, timeout=120 if method == "POST" else 30)
+    return json.loads(reply.stdout)
+
+
+def weekly_mac_docker(home, dry, now, bases=()):
+    socket = os.path.join(home, ".colima/default/docker.sock")
+    stamp = os.path.join(home, "compute-router.noindex", ".docker-prune")
+    week = 7 * 86400
+    if os.path.lexists(stamp) and now - os.lstat(stamp).st_mtime < week:
+        return {"skipped": "already pruned this week"}
+    if not os.path.exists(socket) or not stat.S_ISSOCK(os.lstat(socket).st_mode):
+        return {"skipped": "no Docker socket"}
+    try:
+        mac_docker(socket, "GET", "/version")
+    except (OSError, subprocess.SubprocessError):
+        return {"skipped": "Docker offline"}
+    dangling = {"dangling": ["true"]}
+    rows = []
+    if dry:
+        for item in mac_docker(socket, "GET", "/system/df?type=build-cache")["BuildCache"] or []:
+            used = item.get("LastUsedAt") or item["CreatedAt"]
+            used = re.sub(r"(\.\d{6})\d+", r"\1", used)
+            if not item["InUse"] and datetime.datetime.fromisoformat(used.replace("Z", "+00:00")).timestamp() < now - week:
+                rows.append(dict(path="docker://build-cache/" + item["ID"], bytes=item["Size"],
+                                 reason="unused build cache older than seven days"))
+        for item in mac_docker(socket, "GET", "/images/json", dangling):
+            if not item.get("RepoTags") and not item.get("RepoDigests"):
+                rows.append(dict(path="docker://images/" + item["Id"], bytes=item["Size"], reason="dangling image"))
+        return {"dry": True, "candidates": rows}
+    # Engine equivalents of docker builder prune --filter until=168h and docker image prune.
+    for endpoint, filters in (("/build/prune", {"until": ["168h"]}), ("/images/prune", dangling)):
+        if mac_jobs_active(bases):
+            return {"skipped": "job arrived", "deferred": endpoint}
+        mac_docker(socket, "POST", endpoint, filters)
+    write_record(stamp, {"at": now})
+    return {"dry": False, "pruned": True}
+
+
+def df_available(path):
+    output = subprocess.check_output(["/bin/df", "-Pk", path], text=True, timeout=10)
+    return int(output.splitlines()[-1].split()[3]) * 1024
+
+
+def mac_maintenance(sweep):
+    bases = sweep.req.get("storage_bases") or ()
+    trim_below = sweep.req.get("trim_below_gb")
+    trim_slack = sweep.req.get("trim_slack_gb")
+    deadline = getattr(sweep, "deadline", None)
+    if running_jobs(prune=False) or mac_jobs_active(bases):
+        # Discarding unused VM blocks can run beside jobs. Pruning and file cleanup cannot.
+        trim = maybe_fstrim(sweep.req.get("docker_role"), sweep.dry, bases, trim_below, busy=True,
+                            trim_slack_gb=trim_slack, deadline=deadline)
+        return {"skipped": "jobs active", **({"fstrim": trim} if trim else {})}
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    before = df_available(home)
+    temp = subprocess.check_output(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], text=True, timeout=5).strip()
+    if not os.path.isabs(temp):
+        raise ValueError("unknown Darwin user temp directory")
+    runner_jobs = native_job_temp_root(sweep.req.get("native_temp_host"))
+    sweep.mac_bytecode(home, os.path.realpath(temp))
+    after_bytecode = df_available(home)
+    if not mac_jobs_active(bases):
+        sweep.mac_runner_logs(runner_jobs)
+    after = df_available(home)
+    try:
+        docker = ({"skipped": "job arrived"} if mac_jobs_active(bases)
+                  else weekly_mac_docker(home, sweep.dry, sweep.now, bases))
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        sweep.errors.append("Docker maintenance: %s" % error)
+        docker = {"error": str(error)}
+    trim = maybe_fstrim(sweep.req.get("docker_role"), sweep.dry, bases, trim_below,
+                        trim_slack_gb=trim_slack, deadline=deadline)
+    final = df_available(home)
+    result = dict(docker=docker, df_free_bytes_before=before, df_free_bytes_after_bytecode=after_bytecode,
+                  df_free_bytes_after_files=after, df_free_bytes_after=final)
+    if trim:
+        result["fstrim"] = trim
+    if not sweep.dry:
+        result["df_change_bytes"] = dict(bytecode=after_bytecode - before, runner_logs=after - after_bytecode,
+                                         docker=final - after)
+    return result
 
 
 def prune_linux_docker(max_age_h, dry=False):
@@ -7619,12 +8000,10 @@ def prune_linux_docker(max_age_h, dry=False):
 def reap_job_roots(live, dry=False, idle_s=1800, now=None, bases=None, cwds=None, owner_bases=()):
     """Remove job roots that no live job owns: the job is not in
     the host's running records, nothing in the root changed for idle_s (30 min), and no process of this user has its
-    cwd inside. Before, roots of finished jobs stayed on every host (one host held 21 GB of them). The
+    cwd inside. The
     job's outputs are in BASE/jobs/<id>, never in the root. -> [{job, root, gb}]."""
     now = time.time() if now is None else now
     if bases is None:
-        # Also <base>/job-roots, where a CI-volume job-root-base put roots;
-        # after a rollback of that file the current base is TMPDIR again and those roots were never reaped
         bases = {job_root_base(), tempfile.gettempdir(), os.path.join(BASE, "job-roots")}
         if LINUX:
             bases.update(("/var/tmp", "/var/tmp/crj"))
@@ -7632,7 +8011,7 @@ def reap_job_roots(live, dry=False, idle_s=1800, now=None, bases=None, cwds=None
         cwds = process_cwds()
         if cwds is None:
             return []
-    out = []
+    entries = []
     live_short = {short_job_root_name(job) for job in live} if LINUX else set()
     for base in sorted(bases):
         try:
@@ -7641,43 +8020,25 @@ def reap_job_roots(live, dry=False, idle_s=1800, now=None, bases=None, cwds=None
             continue
         for name in names:
             m = ROOT_RX.fullmatch(name) or (LINUX_ROOT_RX.fullmatch(name) if LINUX else None)
-            if LINUX and not m and SHORT_ROOT_RX.fullmatch(name):
-                if name in live_short:
-                    continue
-                owner = short_root_job(os.path.join(base, name))
-                m = re.match(r"(.*)", owner or "unknown")
-            if not m or m.group(1) in live or not job_storage_ended({BASE, *owner_bases}, m.group(1)):
-                continue
-            root = os.path.join(base, name)
-            try:
-                st = os.lstat(root)
-                if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-                    continue            # a link, a file or another user's folder with a job-root name: not ours
-                if now - newest_mtime(root) < idle_s:
-                    continue
-            except OSError:
-                continue
-            if any(c == root or c.startswith(root + "/") for c in cwds):
-                continue
-            size = 0
-            if not dry:
-                try:
-                    size = int(subprocess.run(["/usr/bin/du", "-sk", root], capture_output=True, text=True,
-                                              timeout=60).stdout.split()[0]) * 1024
-                except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-                    size = 0
-                try:
-                    remove_owned_tree(root)
-                except (OSError, ValueError):
-                    continue
-                try:
-                    with router_log_stream(os.path.join(BASE, "removed.log")) as stream:
-                        stream.write(json.dumps({"ts": now, "job": m.group(1), "root": root, "bytes": size,
-                                                 "why": "reap: no live job, idle %d s, no process" % idle_s}) + "\n")
-                except OSError:
-                    pass
-            out.append({"job": m.group(1), "root": root, "gb": round(size / 1e9, 2)})
-    return out
+            if LINUX and not m and SHORT_ROOT_RX.fullmatch(name) and name not in live_short:
+                m = re.match(r"(.*)", short_root_job(os.path.join(base, name)) or "unknown")
+            if m and m.group(1) not in live:
+                entries.extend(scanned(os.path.join(base, name), name, m.group(1)))
+
+    def remove(one):
+        remove_owned_tree(one.found.path)
+        try:
+            with router_log_stream(os.path.join(BASE, "removed.log")) as stream:
+                stream.write(json.dumps({"ts": now, "job": one.found.job, "root": one.found.path, "bytes": one.size or 0,
+                                         "why": "reap: no live job, idle %d s, no process" % idle_s}) + "\n")
+        except OSError:
+            pass
+
+    swept = reap(entries, Rules(JOB_ROOT, idle_s, remove, size_timeout_s=60,
+                                keep=lambda entry: "go" if job_storage_ended({BASE, *owner_bases}, entry.job) else "skip",
+                                busy=lambda entry: cwd_inside(entry.path, cwds)),
+                 reap_probes(), dry=dry, now=now)
+    return [{"job": one.found.job, "root": one.found.path, "gb": round((one.size or 0) / 1e9, 2)} for one in swept.removed]
 
 
 def reap_orphans(busy, live, dry=False, min_age_s=120):
@@ -7707,8 +8068,10 @@ def reap_orphans(busy, live, dry=False, min_age_s=120):
     wt_root, jobs_root = os.path.join(BASE, "wt") + "/", os.path.join(BASE, "jobs") + "/"
     trash = os.path.join(BASE, "tmp", "trash-")
 
-    def verdict(path):
-        """None = not router-owned; "" = router-owned but in use; else the reason it is stale."""
+    now, mono_now = time.time(), time.monotonic()
+
+    def verdict(path, fd, age, cmd):
+        """None = not router-owned; "" = router-owned but in use or spared; else the reason it is stale."""
         if path.startswith(trash):
             return "trashed copy"
         if path.startswith(wt_root):
@@ -7716,7 +8079,11 @@ def reap_orphans(busy, live, dry=False, min_age_s=120):
             wt = wt_root + name
             if not os.path.isdir(wt):
                 return "copy %s gone" % name
-            return "" if (name in busy or copy_in_use(wt)) else "copy %s has no running job" % name
+            if name in busy or copy_in_use(wt):
+                return ""
+            if spared_copy_holder_reason(wt, age, [(fd, path)], cmd=cmd, now=now, mono_now=mono_now):
+                return ""
+            return "copy %s has no running job" % name
         if path.startswith(jobs_root):
             j = path[len(jobs_root):].split("/")[0].split(".")[0]
             return "" if j in live else "job %s finished" % j
@@ -7726,24 +8093,17 @@ def reap_orphans(busy, live, dry=False, min_age_s=120):
     for p, (pp, age, cmd) in P.items():
         if pp != 1 or age < min_age_s or "cr_remote.py" in cmd or cmd.startswith("sshd"):
             continue
-        v = verdict(cw.get(p, ""))
+        v = verdict(cw.get(p, ""), "cwd", age, cmd)
         if v is None:                  # cwd outside the router dir: judge by paths on the command line
-            vs = [verdict(x) for x in pat.findall(cmd)]
+            vs = [verdict(x, "<argv>", age, cmd) for x in pat.findall(cmd)]
             if not vs or "" in vs:
                 continue
             v = vs[0]
         if v:
             roots[p] = v
-    kids = {}
-    for p, (pp, _, _) in P.items():
-        kids.setdefault(pp, []).append(p)
     out, victims = [], []
     for r, why in roots.items():
-        tree, stack = [], [r]
-        while stack:
-            q = stack.pop()
-            tree.append(q)
-            stack.extend(kids.get(q, []))
+        tree = tree_of([r], P)
         victims.extend(tree)
         out.append({"pid": r, "procs": len(tree), "age_s": P[r][1], "why": why, "cmd": P[r][2][:140]})
     if not dry and victims:
@@ -7761,73 +8121,186 @@ def reap_orphans(busy, live, dry=False, min_age_s=120):
     return out
 
 
-def fstrim_due(now, last_attempt, internal_free_bytes):
-    elapsed = now - last_attempt if last_attempt is not None else float("inf")
-    if internal_free_bytes < 35 * 1024 ** 3 and elapsed >= 900:
-        return "low-disk"
-    if elapsed >= 7200:
-        return "interval"
-    return None
-
-
 def fstrim_event():
     return dict(kind="fstrim", status="error", trigger=None, trimmed_bytes=None,
                 datadisk_allocated_bytes_before=None, datadisk_allocated_bytes_after=None,
                 internal_free_gib=None, duration_s=0.0, error=None)
 
 
-def maybe_fstrim(docker_role, dry=False):
+def trim_timestamp(path):
+    try:
+        with open(path) as stream:
+            when = float(stream.read())
+    except FileNotFoundError:
+        return 0
+    if not math.isfinite(when) or when < 0:
+        raise ValueError("invalid fstrim timestamp")
+    return when
+
+
+def save_trim_timestamp(path, now):
+    with open(path + ".tmp", "w") as stream:
+        stream.write(repr(now) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(path + ".tmp", path)
+
+
+SLACK_FSTRIM_TIMEOUT_S = 30
+FSTRIM_MIN_BUDGET_S = 5
+
+
+def _slack_fstrim_script(alloc, logical, slack_limit, dry):
+    max_total = logical + 1024 * 1024
+    # Validate /mnt/lima-colima mount and numeric bounds inside the guest before calling sudo fstrim.
+    guard = (
+        "set -eu; "
+        "line=$(df -Pk /mnt/lima-colima | awk 'NR==2 && $6==\"/mnt/lima-colima\"{print $2, $3, $4}'); "
+        "set -- $line; t=${1:-}; u=${2:-}; a=${3:-}; "
+        "echo \"GUEST_DF=$t $u $a\"; "
+        "case \"$t$u$a\" in ''|*[!0-9]*) exit 0 ;; esac; "
+        "[ -n \"$t\" ] && [ -n \"$u\" ] && [ -n \"$a\" ] && "
+        "[ \"$t\" -gt 0 ] && [ \"$u\" -gt 0 ] && [ \"$u\" -le \"$t\" ] && [ $((u + a)) -le \"$t\" ] || exit 0; "
+        "tb=$((t * 1024)); ub=$((u * 1024)); "
+        "[ \"$tb\" -le %d ] && [ \"$ub\" -le %d ] || exit 0; "
+    ) % (max_total, max_total)
+    if dry:
+        return guard + "echo SLACK_DRY"
+    return guard + "if [ $((%d - ub)) -ge %d ]; then sudo -n fstrim -v /mnt/lima-colima; fi" % (alloc, slack_limit)
+
+
+def maybe_fstrim(docker_role, dry=False, bases=(), trim_below_gb=None, busy=False, trim_slack_gb=None, deadline=None):
     if docker_role is not True or sys.platform != "darwin":
         return None
     started = time.monotonic()
     event = fstrim_event()
     try:
-        with open(os.path.join(BASE, "fstrim-last.lock"), "a") as lease:
-            try:
-                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return None
+        with nullcontext() if dry else open(os.path.join(BASE, "fstrim-last.lock"), "a") as lease:
+            if lease:
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return None
             now = time.time()
             space = os.statvfs("/System/Volumes/Data")
             available = space.f_bavail * space.f_frsize
             event["internal_free_gib"] = round(available / 1024 ** 3, 3)
             stamp = os.path.join(BASE, "fstrim-last")
-            try:
-                with open(stamp) as stream:
-                    last_attempt = float(stream.read())
-                if not math.isfinite(last_attempt) or last_attempt < 0:
-                    raise ValueError("invalid fstrim timestamp")
-            except FileNotFoundError:
-                last_attempt = None
-            if last_attempt is not None and last_attempt > now:
+            last_success = trim_timestamp(stamp)
+            attempt = os.path.join(BASE, "fstrim-low-attempt")
+            last_attempt = max(last_success, trim_timestamp(attempt))
+            if last_attempt > now:
                 event.update(status="skipped", error="fstrim timestamp is in the future")
                 return event
-            event["trigger"] = fstrim_due(now, last_attempt, available)
-            if event["trigger"] is None:
-                return None
+            datadisk = os.path.expanduser("~/.colima/_lima/_disks/colima/datadisk")
+            env = dict(os.environ, PATH=SYS_PATH, LC_ALL="C")
+            # Measure after folder cleanup. A partial recovery can still leave the Mac below target.
+            low = available < (30 if trim_below_gb is None else trim_below_gb) * 10**9
+            slack_limit = int(float(trim_slack_gb) * 10**9) if trim_slack_gb and float(trim_slack_gb) > 0 else 0
+            if not low and slack_limit > 0 and now - last_attempt >= 6 * 3600 and os.path.exists(datadisk):
+                st = os.stat(datadisk)
+                alloc, logical = st.st_blocks * 512, st.st_size
+                if alloc >= slack_limit:
+                    event["trigger"] = "untrimmed"
+                    event["datadisk_allocated_bytes_before"] = alloc
+                    event["datadisk_logical_bytes"] = logical
+                    if logical <= 0 or alloc > logical + 1024 * 1024:
+                        event.update(status="skipped",
+                                     error="implausible host datadisk size: alloc=%d logical=%d" % (alloc, logical))
+                        return event
+                    if deadline is not None and deadline - time.monotonic() < FSTRIM_MIN_BUDGET_S:
+                        event.update(status="skipped", error="insufficient remaining time budget")
+                        return event
+                    ssh_timeout = (SLACK_FSTRIM_TIMEOUT_S if deadline is None
+                                   else max(1, min(SLACK_FSTRIM_TIMEOUT_S, int(deadline - time.monotonic()))))
+                    try:
+                        try:
+                            result = subprocess.run(
+                                ["colima", "ssh", "--", "sh", "-c", _slack_fstrim_script(alloc, logical, slack_limit, dry)],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=ssh_timeout)
+                        except subprocess.TimeoutExpired:
+                            if not dry:
+                                save_trim_timestamp(attempt, now)
+                            event.update(status="error", error="fstrim timed out after %ds" % ssh_timeout)
+                            return event
+                        if result.returncode:
+                            detail = "\n".join(part.strip() for part in (result.stderr, result.stdout) if part and part.strip())
+                            if re.search(r"\bcolima (?:is )?not running\b", detail, re.I):
+                                event.update(status="skipped", error=("colima is not running: " + detail)[:500])
+                                return event
+                            if not dry:
+                                save_trim_timestamp(attempt, now)
+                            raise RuntimeError("fstrim exited %d: %s" % (result.returncode, detail))
+                        match = re.search(r"\bGUEST_DF=([0-9]+) ([0-9]+) ([0-9]+)\b", result.stdout)
+                        if not match:
+                            event.update(status="skipped",
+                                         error="implausible guest disk numbers: missing or non-numeric /mnt/lima-colima df output")
+                            return event
+                        guest_total, guest_used, guest_avail = (int(match.group(i)) * 1024 for i in (1, 2, 3))
+                        max_total = logical + 1024 * 1024
+                        event.update(guest_total_bytes=guest_total, guest_used_bytes=guest_used,
+                                     guest_avail_bytes=guest_avail)
+                        if (guest_total <= 0 or guest_used <= 0 or guest_used > guest_total
+                                or guest_used + guest_avail > guest_total
+                                or guest_total > max_total or guest_used > max_total):
+                            event.update(status="skipped",
+                                         error="implausible guest disk numbers: total=%d used=%d avail=%d logical=%d"
+                                         % (guest_total, guest_used, guest_avail, logical))
+                            return event
+                        slack_bytes = max(0, alloc - guest_used)
+                        event["slack_bytes"] = slack_bytes
+                        if slack_bytes >= slack_limit:
+                            if dry:
+                                event["status"] = "dry-run"
+                                return event
+                            save_trim_timestamp(attempt, now)
+                            counts = re.findall(r"\(([0-9]+) bytes\) trimmed\b", result.stdout)
+                            if len(counts) != 1:
+                                raise ValueError("fstrim output has no unique byte count")
+                            save_trim_timestamp(stamp, now)
+                            event.update(status="ok", trimmed_bytes=int(counts[0]))
+                            return event
+                    finally:
+                        event["datadisk_allocated_bytes_after"] = os.stat(datadisk).st_blocks * 512
+                    if now - last_success < 7 * 86400:
+                        return None
+            if low:
+                if now - last_attempt < 6 * 3600:
+                    return None
+                event["trigger"] = "low-disk"
+            else:
+                if now - last_success < 7 * 86400:
+                    return None
+                event["trigger"] = "interval"
+                if busy or mac_jobs_active(bases):
+                    event.update(status="skipped", error="jobs active")
+                    return event
             if dry:
                 event["status"] = "dry-run"
                 return event
-            with open(stamp + ".tmp", "w") as stream:
-                stream.write(repr(now) + "\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(stamp + ".tmp", stamp)
-            datadisk = os.path.expanduser("~/.colima/_lima/_disks/colima/datadisk")
+            if deadline is not None and deadline - time.monotonic() < FSTRIM_MIN_BUDGET_S:
+                event.update(status="skipped", error="insufficient remaining time budget")
+                return event
+            if low:
+                # A failed attempt also consumes the six-hour retry window.
+                save_trim_timestamp(attempt, now)
+            ssh_timeout = 120 if deadline is None else max(1, min(120, int(deadline - time.monotonic())))
             try:
                 event["datadisk_allocated_bytes_before"] = os.stat(datadisk).st_blocks * 512
-                env = dict(os.environ, PATH=SYS_PATH, LC_ALL="C")
-                status = subprocess.run(["colima", "status"], capture_output=True, text=True, env=env, timeout=10)
-                if status.returncode:
-                    event.update(status="skipped", error=("colima is not running: " + (status.stderr or status.stdout).strip())[:500])
-                    return event
+                # `colima ssh` checks whether the VM is running without starting it; skipping `colima status`
+                # avoids a second startup probe that can exceed 10 s when macOS `system_profiler` stalls.
                 result = subprocess.run(["colima", "ssh", "--", "sudo", "-n", "fstrim", "-v", "/mnt/lima-colima"],
-                                        capture_output=True, text=True, env=env, timeout=120)
+                                        capture_output=True, text=True, env=env, timeout=ssh_timeout)
                 if result.returncode:
-                    raise RuntimeError("fstrim exited %d: %s" % (result.returncode, (result.stderr or result.stdout).strip()))
+                    detail = "\n".join(part.strip() for part in (result.stderr, result.stdout) if part and part.strip())
+                    if re.search(r"\bcolima (?:is )?not running\b", detail, re.I):
+                        event.update(status="skipped", error=("colima is not running: " + detail)[:500])
+                        return event
+                    raise RuntimeError("fstrim exited %d: %s" % (result.returncode, detail))
                 counts = re.findall(r"\(([0-9]+) bytes\) trimmed\b", result.stdout)
                 if len(counts) != 1:
                     raise ValueError("fstrim output has no unique byte count")
+                save_trim_timestamp(stamp, now)
                 event.update(status="ok", trimmed_bytes=int(counts[0]))
             finally:
                 event["datadisk_allocated_bytes_after"] = os.stat(datadisk).st_blocks * 512
@@ -7848,7 +8321,8 @@ def cmd_fstrim():
         elif type(req.get("dry", False)) is not bool:
             raise ValueError("dry must be a Boolean")
         else:
-            event = maybe_fstrim(req["docker_role"], req.get("dry", False))
+            event = maybe_fstrim(req["docker_role"], req.get("dry", False), req.get("storage_bases") or (),
+                                 req.get("trim_below_gb"), trim_slack_gb=req.get("trim_slack_gb"))
     except Exception as error:
         event = fstrim_event()
         event["error"] = str(error)[:500]
@@ -8240,6 +8714,9 @@ def cmd_sysv_shm():
     print(json.dumps(event))
 
 
+CLEANUP_TOOLS = CleanupTools(contains_mount, size_bytes, du_gb, rm_tree)
+
+
 def cmd_cleanup(req=None):
     """stdin JSON: gone, sources, busy (wt names), idle_h, min_free_gb, nm_idle_days, dry.
     Prints one JSON object: deletions (reason, GB) and df free before/after."""
@@ -8282,30 +8759,21 @@ def cmd_cleanup(req=None):
     out = {"host": HOSTLABEL, "df_free_gb_before": round(df0, 1), "deleted": [], "kept_busy": [], "errors": []}
     out["deleted"].extend(expired_runners)
     out["errors"].extend(runner_gc["errors"])
+    sweep = CleanupPass(out["deleted"], out["errors"], req, dry, claims, now, CLEANUP_TOOLS)
+    budget_s = float(req.get("sweep_timeout_s") or 1800)
+    sweep.deadline = time.monotonic() + (budget_s - 30 if budget_s > 60 else budget_s)
+    delete = sweep.delete
 
-    def delete(p, reason, kind, extra=None):
-        if contains_mount(p):
-            out["errors"].append("tree contains a mount: %s" % p)
-            return
-        measured = size_bytes([p], timeout_s=300) if kind == "copy" else None
-        if kind == "copy" and measured is None:
-            out["errors"].append("copy size unavailable: %s" % p)
-            return
-        gb = measured / 1e9 if measured is not None else du_gb(p)
-        rec = {"kind": kind, "name": os.path.basename(p), "reason": reason, "gb": round(gb, 2)}
-        if measured is not None:
-            rec["bytes"] = measured
-        rec.update(extra or {})
-        if not dry:
-            try:
-                rm_tree(p, min_idle_s=float(req.get("wt_min_idle_s", 0)) if kind == "copy" else 0,
-                        claims_snapshot=claims if kind == "copy" else None,
-                        prerequisite=(req.get("wt_prerequisites") or {}).get(os.path.basename(p)) if kind == "copy" else None,
-                        cache_scan_started=now if kind == "nmcache" else None)
-            except Exception as e:
-                out["errors"].append("%s: %s" % (p, e))
-                return
-        out["deleted"].append(rec)
+    def absorb(result):
+        out["deleted"].extend(result["deleted"])
+        out["errors"].extend(result["errors"])
+        return result
+
+    def guarded(key, label, run):
+        try:
+            out[key] = run()
+        except Exception as e:
+            out["errors"].append("%s: %s" % (label, e))
 
     if LINUX and req.get("reap_docker_stale", True):  # existing per-job resource cleanup
         for stale in docker_stale_jobs(live):
@@ -8358,7 +8826,7 @@ def cmd_cleanup(req=None):
             continue
         # Only the owner host can see whether the source worktree is gone. A caller that names its own
         # host (req "owner") gets "gone" only for copies it owns; an older caller (no "owner") keeps the old rule.
-        if name in gone and (not req.get("owner") or owner == req["owner"]):
+        if not budget and name in gone and (not req.get("owner") or owner == req["owner"]):
             delete(wt, "source worktree gone on the Pro", "copy", info)
         elif not budget and now - lu >= idle_s:
             delete(wt, "idle >= %dh" % (idle_s / 3600), "copy", info)
@@ -8394,53 +8862,51 @@ def cmd_cleanup(req=None):
         if budget or not dependency_cache_entry(h):
             continue
         try:
-            lu = os.path.getmtime(c)
-            if os.path.exists(os.path.join(c, ".last_used")):
-                lu = max(lu, os.path.getmtime(os.path.join(c, ".last_used")))
+            lu = cache_last_used(c)
         except OSError:
             continue
         if now - lu >= nm_idle:
             delete(c, "nmcache orphan (no copy uses this lock hash), idle >= %dd" % (nm_idle / 86400), "nmcache",
                    {"idle_d": round((now - lu) / 86400, 1)})
     if req.get("reap_orphans", True):
-        try:
-            out["reaped_orphans"] = reap_orphans(busy, live, dry)
-        except Exception as e:
-            out["errors"].append("reap_orphans: %s" % e)
+        guarded("reaped_orphans", "reap_orphans", lambda: reap_orphans(busy, live, dry))
     if job_containment_rule(req)["enabled"] and req.get("reap_job_scopes", True):
-        try:
-            out["reaped_job_pids"] = reap_job_pids(live, dry)
-        except Exception as e:
-            out["errors"].append("reap_job_pids: %s" % e)
+        guarded("reaped_job_pids", "reap_job_pids", lambda: reap_job_pids(live, dry))
     if budget and req.get("failed_output_disposals"):
-        result = dispose_failed_outputs(req["failed_output_disposals"], dry, now)
-        out["deleted"].extend(result["deleted"])
-        out["errors"].extend(result["errors"])
+        absorb(dispose_failed_outputs(req["failed_output_disposals"], dry, now))
     if os.path.isdir(OVERLAY_DIR) or os.path.isdir(TREES_DIR) or glob.glob(os.path.join(BASE, "wt", OVERLAY_PREFIX + "*")):
-        try:                        # also after the switch went off, so the last overlay copies drain
-            out["overlays"] = reap_overlays(live, dry, overlay_rule(dict(req, overlay=dict(req.get("overlay") or {}, enabled=True))), now,
-                                            trim_trees=not budget and not req.get("trees_trimmed", False), expire_reservation=bool(budget))
-        except Exception as e:
-            out["errors"].append("reap_overlays: %s" % e)
+        has_caller_busy = isinstance(req.get("busy"), list)
+        guarded("overlays", "reap_overlays", lambda: reap_overlays(   # also after the switch went off: the last overlays drain
+            live, dry, overlay_rule(dict(req, overlay=dict(req.get("overlay") or {}, enabled=True))), now,
+            trim_trees=not budget and not req.get("trees_trimmed", False),
+            expire_reservation=bool(budget) or bool(has_caller_busy and req.get("owner")),
+            caller_owner=req.get("owner") if has_caller_busy else None,
+            caller_busy=caller_busy if has_caller_busy else None))
+    if req.get("reap_job_temp", True):
+        wt_scratch = absorb(reap_wt_job_scratch(
+            dry=dry, now=now, min_idle_s=float(req.get("wt_min_idle_s", 1800)),
+            projects=req.get("wt_scratch_projects") or (),
+            unit_batch_prefix=req.get("unit_batch_prefix")))
+        if wt_scratch["kept_busy"]:
+            out["kept_busy"].extend(wt_scratch["kept_busy"])
+        if "kept_unknown" in out and wt_scratch["deleted"]:
+            reaped_scratch = {r["name"] for r in wt_scratch["deleted"]}
+            out["kept_unknown"] = [name for name in out["kept_unknown"] if name not in reaped_scratch]
     if budget:
-        out["storage_budget"] = trim_mac_storage(budget, req, jobs, dry)
-        out["deleted"].extend(out["storage_budget"]["deleted"])
-        out["errors"].extend(out["storage_budget"]["errors"])
+        out["storage_budget"] = absorb(trim_mac_storage(budget, req, jobs, dry))
+        retired = {os.path.basename(r["name"]) for r in out["storage_budget"]["deleted"] if r["kind"] == "copy"}
+        out["kept_busy"] = [name for name in out["kept_busy"] if name not in retired]
+        if "kept_unknown" in out:
+            removed = {os.path.basename(r["name"]) for r in out["storage_budget"]["deleted"] if r["kind"] == "failed-input"}
+            out["kept_unknown"] = [name for name in out["kept_unknown"] if name not in removed]
     if req.get("reap_job_roots", True):
-        try:
-            out["reaped_job_roots"] = reap_job_roots(live, dry, float(req.get("root_idle_s", 1800)), now, owner_bases=req.get("storage_bases") or ())
-        except Exception as e:
-            out["errors"].append("reap_job_roots: %s" % e)
+        guarded("reaped_job_roots", "reap_job_roots", lambda: reap_job_roots(
+            live, dry, float(req.get("root_idle_s", 1800)), now, owner_bases=req.get("storage_bases") or ()))
     if req.get("reap_job_temp", True):
         bases = {SHORT_TMP_BASE, tempfile.gettempdir(), os.path.join(BASE, "tmp")} if LINUX else None
-        job_temp = reap_job_temp(live, dry, now, bases, native_host=req.get("native_temp_host"))
-        out["deleted"].extend(job_temp["deleted"])
-        out["errors"].extend(job_temp["errors"])
-        out["kept_busy"].extend(job_temp["kept_busy"])
+        out["kept_busy"].extend(absorb(reap_job_temp(live, dry, now, bases, native_host=req.get("native_temp_host")))["kept_busy"])
     if req.get("results_max_h") is not None:
-        old_jobs = reap_old_job_folders(float(req["results_max_h"]) * 3600, dry, now)
-        out["deleted"].extend(old_jobs["deleted"])
-        out["errors"].extend(old_jobs["errors"])
+        absorb(reap_old_job_folders(float(req["results_max_h"]) * 3600, dry, now))
     if not LINUX and req.get("job_artifact_retention"):
         out["job_artifacts"] = reap_mac_job_artifacts(req["job_artifact_retention"], live, dry=dry, now=now)
     if not LINUX and req.get("tool_stage_h") is not None:
@@ -8448,9 +8914,9 @@ def cmd_cleanup(req=None):
     if not LINUX and req.get("mac_audit_log_mb") is not None:
         out["audit_logs"] = rotate_mac_audit_logs(int(req["mac_audit_log_mb"]) * 1024**2, dry=dry)
     if req.get("incoming_max_h") is not None:
-        old_incoming = reap_incoming(float(req["incoming_max_h"]) * 3600, dry, now)
-        out["deleted"].extend(old_incoming["deleted"])
-        out["errors"].extend(old_incoming["errors"])
+        absorb(reap_incoming(float(req["incoming_max_h"]) * 3600, dry, now))
+    if not LINUX and req.get("mac_maintenance"):
+        guarded("mac_maintenance", "Mac maintenance", lambda: mac_maintenance(sweep))
     if req.get("docker_prune_h") is not None:
         try:
             out["docker_prune"] = prune_linux_docker(req["docker_prune_h"], dry)
@@ -8466,14 +8932,9 @@ def cmd_cleanup(req=None):
                 out["errors"].append("Trash purge deferred: %s: %s" % (p, error))
                 break  # One slow folder must not hold the host cleanup lock indefinitely.
     if req.get("router_trash_h") is not None:
-        trash = reap_router_trash(float(req["router_trash_h"]) * 3600, dry, now)
-        out["deleted"].extend(trash["deleted"])
-        out["errors"].extend(trash["errors"])
+        absorb(reap_router_trash(float(req["router_trash_h"]) * 3600, dry, now))
     if not dry and req.get("reap_e2e", True):
-        try:
-            out["reaped_e2e_containers"] = reap_e2e_services()
-        except Exception as e:
-            out["errors"].append("reap: %s" % e)
+        guarded("reaped_e2e_containers", "reap", reap_e2e_services)
     out["df_free_gb_after"] = round(free_gb(), 1)
     out["remaining_copies"] = len(glob.glob(os.path.join(BASE, "wt", "*")))
     print(json.dumps(out))
@@ -8482,28 +8943,23 @@ def cmd_cleanup(req=None):
 def reap_router_trash(min_age_s, dry=False, now=None):
     """Expire CI Trash and interrupted copy removals inside the router base."""
     now = time.time() if now is None else now
-    out = {"deleted": [], "errors": []}
+    entries = []
     for folder, pattern in (("trash", "*"), ("tmp", "trash-*")):
         root = os.path.join(BASE, folder)
-        if os.path.islink(root) or os.path.realpath(root) != os.path.join(os.path.realpath(BASE), folder):
-            continue
-        for path in sorted(glob.glob(os.path.join(root, pattern))):
-            try:
-                identity = os.lstat(path)
-                if not stat.S_ISDIR(identity.st_mode):
-                    continue
-                if now - identity.st_mtime < min_age_s or contains_mount(path) or lower_in_use(path) or copy_has_process(path):
-                    continue
-                if not dry:
-                    if not LINUX and identity.st_uid == os.getuid():
-                        remove_owned_tree(path, (identity.st_dev, identity.st_ino))
-                    else:
-                        remove_runner_directory(path)
-                out["deleted"].append({"kind": "router-trash", "name": os.path.relpath(path, BASE),
-                                       "reason": "router Trash age"})
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-                out["errors"].append("%s: %s" % (path, error))
-    return out
+        if not os.path.islink(root) and os.path.realpath(root) == os.path.join(os.path.realpath(BASE), folder):
+            entries.extend(one for path in sorted(glob.glob(os.path.join(root, pattern)))
+                           for one in scanned(path, os.path.relpath(path, BASE)))
+
+    def remove(one):
+        if not LINUX and one.found.info.st_uid == os.getuid():
+            remove_owned_tree(one.found.path, one.found.identity)
+        else:
+            remove_runner_directory(one.found.path)
+
+    swept = reap(entries, Rules(ROUTER_TRASH, min_age_s, remove,
+                                busy=lambda entry: lower_in_use(entry.path) or copy_has_process(entry.path)),
+                 reap_probes(), dry=dry, now=now)
+    return {"deleted": swept.rows("router Trash age"), "errors": swept.errors}
 
 
 def remove_runner_directory(path):
@@ -8537,7 +8993,7 @@ SVC_DIR = os.path.join(BASE, "svc")
 
 def _docker(*a, **kw):
     env = dict(os.environ, PATH=SYS_PATH)
-    kw.setdefault("timeout", 120)      # a docker CLI on a wedged volume blocked cleanup for 50 min
+    kw.setdefault("timeout", 120)
     return subprocess.run(["docker"] + list(a), env=env, capture_output=True, text=True, **kw)
 
 
@@ -8650,12 +9106,12 @@ def _svc_up_locked(req):
 
 
 # ====================== warm Git mirrors ======================
-# <BASE>/mirrors/<owner>__<repo>.git is a bare, shallow-grafted mirror that heavy on the Pro fills on demand:
+# <BASE>/mirrors/<owner>__<repo>.git is a bare, shallow-grafted mirror that heavy on the caller fills on demand:
 #   ensure   -> has the commit? else (first time) hash an existing copy of the same repo into the object store
 #               (no Wi-Fi bytes), then report which of the commit's objects are missing
 #   ingest   -> index the pack of missing objects heavy rsynced to mirrors/incoming/, keep a ref, graft shallow
 #   checkout -> materialise the commit into wt/<name> with a persistent index in <copy>/.heavy/git-index, so a
-#               reused copy only rewrites the paths that changed; the Pro then rsyncs only the uncommitted delta
+#               reused copy only rewrites the paths that changed; the caller then rsyncs only the uncommitted delta
 GIT_SEED_REF_KEEP = 60
 GIT_SEED_STATE = "git-seed"
 GIT_SEED_INDEX = "git-index"
@@ -8695,7 +9151,7 @@ def git_seed_missing(mirror, shas):
 
 
 def git_seed_copy_candidates(sources):
-    """Copies in wt/ whose .heavy/source is one of the Pro worktrees of the same repo, newest first."""
+    """Copies in wt/ whose .heavy/source is one of the caller worktrees of the same repo, newest first."""
     found = []
     for path in glob.glob(os.path.join(BASE, "wt", "*")):
         try:
@@ -9021,7 +9477,7 @@ def rr_write_inputs(wt, items):
     return out
 
 
-# ---- per-job copies (rules R018/R019/R022) ----
+# ---- per-job copies ----
 # A job copy wt/ovl-<job> is an APFS clone of the clean tree of the commit (trees/<key>/<sha>, checked out once from
 # the host mirror and never written again). The copy is removed when heavy acknowledges the job's outputs, or by the
 # cleanup reaper. Off unless the caller sends overlay.enabled true for this host and repository.
@@ -9349,27 +9805,24 @@ def overlay_release_for_record(record, why):
 
 def overlay_runner_gone(job, record):
     runner = record.get("runner_pid")
-    if not isinstance(runner, int) or runner <= 0 or pid_alive(runner):
+    if not isinstance(runner, int) or runner <= 0 or pid_alive(runner) or group_alive(record.get("pgid")):
         return False
-    pgid = record.get("pgid")
-    if pgid:
-        try:
-            os.killpg(int(pgid), 0)
-        except ProcessLookupError:
-            pass
-        except (ValueError, TypeError, OSError):
-            return False
-        else:
-            return False
     return not detached_lease_live(record, time.time(), detached_dir)
 
 
-def release_idle_overlay(name, why, dry=False, due=None, expire_reservation=False, ended_only=False):
+def release_idle_overlay(name, why, dry=False, due=None, expire_reservation=False, ended_only=False,
+                         caller_owner=None, caller_busy=None):
     """Serialize removal with reservation and output acknowledgment. Keep active mounts and files."""
     job = name[len(OVERLAY_PREFIX):]
     dest = os.path.join(BASE, "wt", name)
     layers = os.path.join(OVERLAY_DIR, name)
-    with copy_reservation_lock(name), storage_lock(job, wait_s=1 if due is None else 0):
+    with ExitStack() as locks:
+        if dry:
+            if lease_held(copy_lock_path(name)) or lease_held(storage_path(job) + ".lock"):
+                return None
+        else:
+            locks.enter_context(copy_reservation_lock(name))
+            locks.enter_context(storage_lock(job, wait_s=1 if due is None else 0))
         try:
             with open(storage_path(job)) as stream:
                 record = json.load(stream)
@@ -9382,7 +9835,8 @@ def release_idle_overlay(name, why, dry=False, due=None, expire_reservation=Fals
         if any(row.get("wt_name") == name or row.get("job") == job for row in running_jobs(prune=False)):
             return None
         if record and record.get("state") == "reserved":
-            expired = expire_reservation and expired_copy_reservation(job, dest)
+            expired = expire_reservation and expired_copy_reservation(
+                job, dest, record=record, caller_owner=caller_owner, caller_busy=caller_busy)
             if not expired:
                 return None
             if not dry:
@@ -9474,13 +9928,42 @@ def dispose_failed_outputs(evidence, dry, now):
     return result
 
 
-def expired_copy_reservation(job, dest):
-    """Under both copy locks, retire abandoned copy-ins after the lease interval."""
+COPY_IN_IDLE_S = 3600
+CANCELLED_RESERVATION_IDLE_S = 120
+
+
+def reservation_owner(dest, record=None):
+    """Explicit caller host for a reserved copy (record owner_host or regular .heavy/owner_host); never guesses."""
+    owner = (record or {}).get("owner_host")
+    if isinstance(owner, str) and owner.strip():
+        return owner.strip()
+    meta = os.path.join(dest, ".heavy")
+    tag = os.path.join(meta, "owner_host")
+    if os.path.islink(meta) or os.path.islink(tag):
+        return None
+    try:
+        st = os.lstat(tag)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with open(tag) as stream:
+            value = stream.read().strip()
+        return value or None
+    except OSError:
+        return None
+
+
+def expired_copy_reservation(job, dest, record=None, caller_owner=None, caller_busy=None):
+    """Under both copy locks, retire abandoned copy-ins after the lease interval (or sooner once the owning caller confirms the job is gone)."""
     now = time.time()
-    if now - os.lstat(storage_path(job)).st_mtime < 3600 or os.path.islink(dest):
+    name = os.path.basename(dest)
+    owner_confirmed_gone = (isinstance(caller_owner, str) and bool(caller_owner)
+                            and caller_busy is not None and name not in caller_busy
+                            and reservation_owner(dest, record) == caller_owner)
+    idle_s = CANCELLED_RESERVATION_IDLE_S if owner_confirmed_gone else COPY_IN_IDLE_S
+    if now - os.lstat(storage_path(job)).st_mtime < idle_s or os.path.islink(dest):
         return False
     if os.path.isdir(dest):
-        if (now - cleanup_last_used(dest) < 3600 or copy_in_use(dest) or copy_has_process(dest)
+        if (now - cleanup_last_used(dest) < idle_s or copy_in_use(dest) or copy_has_process(dest)
                 or contains_mount(dest)):
             return False
     else:
@@ -9488,7 +9971,8 @@ def expired_copy_reservation(job, dest):
     return not any(os.path.lexists(path) for path in (*job_roots(job), detached_dir(job)))
 
 
-def reap_overlays(live, dry=False, rule=None, now=None, trim_trees=True, expire_reservation=False):
+def reap_overlays(live, dry=False, rule=None, now=None, trim_trees=True, expire_reservation=False,
+                  caller_owner=None, caller_busy=None):
     """cleanup: overlay copies of jobs that are not running, once their outputs are saved or they ended more than
     release_after_s ago (or have no record), are released; layer folders without a copy are removed; trees that no
     mount uses and that were not used for tree_idle_h (or above the cap, oldest first) are removed."""
@@ -9539,7 +10023,8 @@ def reap_overlays(live, dry=False, rule=None, now=None, trim_trees=True, expire_
                 return ended and now - ended >= FAILED_OUTPUT_GRACE_S and not detached_lease_live(record, now, detached_dir)
             return record.get("outputs_saved") or (ended and now - ended >= rule["release_after_s"])
         try:
-            result = release_idle_overlay(name, "reaper", dry, due, expire_reservation=expire_reservation)
+            result = release_idle_overlay(name, "reaper", dry, due, expire_reservation=expire_reservation,
+                                          caller_owner=caller_owner, caller_busy=caller_busy)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             out.setdefault("errors", []).append("%s: %s" % (name, error))
             continue
@@ -9633,15 +10118,27 @@ def cmd_mac_mirror_candidates():
     print(json.dumps(candidates))
 
 
-def retire_mac_mirror(path, used, expected, dry, over_cap):
-    disposable = disposable_mirror_name(os.path.basename(path))
-    if disposable and not over_cap:
-        return False
-    fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+@contextmanager
+def mac_cleanup_lock(path, dry):
+    if dry:
+        yield not lease_held(path)
+        return
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "a") as lease:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def retire_mac_mirror(path, used, expected, dry, over_cap):
+    disposable = disposable_mirror_name(os.path.basename(path))
+    if disposable and not over_cap:
+        return False
+    with mac_cleanup_lock(path + ".lock", dry) as acquired:
+        if not acquired:
             return False
         if mac_mirror_used_ns(path) != used:
             return False
@@ -9661,6 +10158,7 @@ def retire_mac_mirror(path, used, expected, dry, over_cap):
 
 
 MAC_STORAGE_REUSE_S = 300
+MAC_COPY_IDLE_S = 25 * 3600  # Keep daily jobs warm across small start-time shifts.
 
 
 def mac_copy_receipts():
@@ -9724,10 +10222,185 @@ class MacStorageCandidate:
     size: Optional[int] = None
 
 
+def mac_copy_owners(names):
+    """An unassigned live job prevents safe attribution of an otherwise ownerless copy."""
+    owners = {}
+    assigned = {}
+    for row in copy_owner_receipts(base=BASE):
+        name = row.get("wt_name")
+        if name:
+            assigned[row["job"]] = row.get("lease_s", 1260)
+        if name in names:
+            owners.setdefault(name, []).append(row)
+        elif not name and row.get("state") not in ENDED_STATES:
+            raise ValueError("owner without a copy name")
+    if mac_detached_active(BASE, time.time(), assigned, unmatched_only=True):
+        raise ValueError("detached job without a copy owner")
+    for path in glob.glob(os.path.join(BASE, "running", "*.json")):
+        try:
+            with open(path) as stream:
+                record = json.load(stream)
+        except FileNotFoundError:
+            continue
+        if not isinstance(record, dict) or not record.get("wt_name"):
+            raise ValueError("running job without a copy name")
+        if record["wt_name"] in names:
+            owners.setdefault(record["wt_name"], []).append(dict(record, state="reserved"))
+    return owners
+
+
+def mac_copy_activity(records, now):
+    """Last completed use, zero for an unclaimed copy, or None for a protected copy."""
+    last = 0
+    for record in records:
+        if record.get("state") == "reserved":
+            return None
+        job = record["job"]
+        directory = detached_dir(job)
+        if (detached_lease_live(record, now, detached_dir) or lease_held(storage_path(job) + ".lock")
+                or lease_held(os.path.join(directory, "alive")) or lease_held(os.path.join(directory, "lock"))
+                or os.path.lexists(os.path.join(BASE, "running", job + ".json"))):
+            return None
+        if record.get("state") == "running" and mac_owner_ended(record, now, BASE):
+            continue
+        if record.get("state") == "cancelled":
+            last = max(last, os.lstat(storage_path(job)).st_mtime)
+            continue
+        finished = mac_copy_finished_at(record, now)
+        if finished is None:
+            if not copy_collection_pending(record):
+                return None
+            finished = record.get("finished_at")
+            if type(finished) not in (int, float) or not 0 < finished <= now - UNACKNOWLEDGED_OUTPUT_RETENTION_S:
+                return None
+        last = max(last, finished)
+    return last
+
+
+def close_abandoned_claim(record):
+    """The caller holds the copy reservation lock. Close expired claims before allowing reuse of this name."""
+    job = record["job"]
+    with storage_lock(job), open(storage_path(job)) as stream:
+        if json.load(stream) != record or detached_lease_live(record, time.time(), detached_dir):
+            raise RuntimeError("copy owner changed")
+        if record["state"] == "running":
+            if not mac_owner_ended(record, time.time(), BASE):
+                raise RuntimeError("runner still active")
+            record.update(state="finished", finish_reason="dead-runner", finished_at=time.time())
+        record["copy_outputs_pending"] = False
+        save_storage(record)
+
+
+def copy_lock_path(name):
+    key = hashlib.sha256(name.encode("utf-8", "surrogateescape")).hexdigest()
+    return os.path.join(BASE, "owners", ".copy-locks", key + ".lock")
+
+
+def mac_birth(info):
+    return getattr(info, "st_birthtime", 0)
+
+
+def interrupted_copy(path, start, locks, now, records):
+    """A pre-execution failure cannot produce outputs. Prove the directory came from that reservation."""
+    root = os.lstat(path)
+    born = mac_birth(root)
+    if not (stat.S_ISDIR(root.st_mode) and root.st_uid == os.getuid() and root.st_dev == os.stat(BASE).st_dev
+            and start <= born <= start + 600 and now - born >= COPY_IN_IDLE_S):
+        return False
+    if any(not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != root.st_uid
+           or info.st_dev != root.st_dev for info in locks):
+        return False
+    name_lock, job_lock = map(mac_birth, locks)
+    if not (0 < name_lock <= job_lock and max(start, born - 5) <= job_lock <= born):
+        return False
+    # Reservation keeps a stable lock across generations. For an older lock require receipts
+    # from the previous generation, all finished and collected before this transfer began.
+    if records:
+        if mac_copy_activity(records, now) is None:
+            return False
+        for record in records:
+            finished = mac_copy_finished_at(record, now)
+            if (not finished or record.get("outputs_saved") is not True or not name_lock <= finished < start
+                    or now - os.lstat(storage_path(record["job"])).st_mtime < COPY_IN_IDLE_S):
+                return False
+    elif job_lock - name_lock > 1:
+        return False
+    cutoff = min(born + 600, now - COPY_IN_IDLE_S)
+    if max(root.st_ctime, root.st_mtime) > cutoff:
+        return False
+    pending = [path]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                if (info.st_dev != root.st_dev or info.st_uid != root.st_uid or entry.name.casefold() == ".git"
+                        or max(info.st_ctime, info.st_mtime) > cutoff):
+                    return False
+                if entry.name.casefold() == ".heavy":
+                    # A source can itself include copied metadata. Only inert nested markers from
+                    # this transfer qualify. Never accept root metadata, a lease, or a lock.
+                    if (os.path.dirname(entry.path) == path or not stat.S_ISDIR(info.st_mode)
+                            or set(os.listdir(entry.path)) != {"last_used", "source"}):
+                        return False
+                    for marker in ("source", "last_used"):
+                        meta = os.lstat(os.path.join(entry.path, marker))
+                        if not stat.S_ISREG(meta.st_mode) or not born <= meta.st_ctime <= cutoff:
+                            return False
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(entry.path)
+                elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return False
+    return os.path.samestat(root, os.lstat(path))
+
+
+def failed_input_matches(path, failure, now, records):
+    job, start = failure
+    owner = storage_path(job)
+    if os.path.lexists(owner) or os.path.lexists(detached_dir(job)):
+        return False
+    try:
+        locks = [os.lstat(copy_lock_path(os.path.basename(path))), os.lstat(owner + ".lock")]
+        return interrupted_copy(path, start, locks, now, records)
+    except OSError:
+        return False
+
+
+def retire_failed_input(path, failure, dry):
+    """Hold the same two locks as reserve_copy_storage without ever creating missing evidence."""
+    job, start = failure
+    name = os.path.basename(path)
+    owner = storage_path(job)
+    if (os.path.dirname(path) != os.path.join(BASE, "wt") or os.path.islink(os.path.dirname(path))
+            or os.path.islink(os.path.dirname(owner)) or os.path.islink(os.path.dirname(copy_lock_path(name)))):
+        return False
+    with ExitStack() as stack:
+        locks = []
+        for key in (copy_lock_path(name), owner + ".lock"):
+            try:
+                fd = os.open(key, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                lock = stack.enter_context(os.fdopen(fd, "rb"))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (FileNotFoundError, BlockingIOError):
+                return False
+            locks.append(os.fstat(lock.fileno()))
+        before = os.lstat(path)
+        if (os.path.lexists(owner) or os.path.lexists(detached_dir(job)) or contains_mount(path)
+                or not interrupted_copy(path, start, locks, time.time(), mac_copy_owners({name}).get(name, ()))
+                or copy_has_process(path) or not os.path.samestat(before, os.lstat(path))):
+            return False
+        if dry:
+            return True
+        trash = os.path.join(BASE, "tmp", "trash-%s-%d" % (name, os.getpid()))
+        if os.path.lexists(trash):
+            raise RuntimeError("retired copy path occupied")
+        os.rename(path, trash)
+    subprocess.run(RM_TREE + [trash], check=True)
+    return True
+
+
 def mac_storage_candidates(now, req, jobs, out):
     """Measure generated warm storage. CIQ separately reserves space for live jobs."""
-    receipts, busy = mac_copy_receipts()
-    busy.update(req.get("busy", ()))
+    busy = set(req.get("busy", ()))
     busy.update(job.get("wt_name") for job in jobs)
     protected = req.get("wt_prerequisites") or {}
     roots = [os.path.join(BASE, name) for name in ("wt", "trees", "nmcache", "mirrors")]
@@ -9743,24 +10416,36 @@ def mac_storage_candidates(now, req, jobs, out):
             except FileNotFoundError:
                 continue
 
-    for entry in directories(roots[0]):
+    copies = list(directories(roots[0]))
+    owners = mac_copy_owners({entry.name for entry in copies})
+    for entry in copies:
         stage = re.fullmatch(r"(ovl-[0-9]{14}-[0-9a-f]{4})\.part-[1-9]\d*", entry.name)
         overlay = overlay_copy_name(entry.name)
         if not (stage or overlay or known_router_copy(entry.path)):
+            failure = (req.get("failed_copy_inputs") or {}).get(entry.name)
+            if (failure and entry.name not in busy and entry.name not in protected
+                    and now - entry.stat().st_ctime >= COPY_IN_IDLE_S
+                    and failed_input_matches(entry.path, failure, now, owners.get(entry.name, ()))):
+                yield MacStorageCandidate("failed-input", entry.path, entry.stat().st_ctime_ns, True)
+                continue
             out["held"]["protected_or_unknown"] += 1
             continue
-        receipt = receipts.get(entry.name, {})
+        records = owners.get(entry.name, ())
+        receipt = max(records, key=lambda row: row["job"], default={})
         size = (receipt.get("sizes") or {}).get("copy")
         if type(size) is not int or size < 0:
             size = None
-        finished = mac_copy_finished_at(receipt, now)
-        if entry.name in busy or entry.name in protected or stage or finished is None:
+        finished = mac_copy_activity(records, now)
+        if entry.name in busy or entry.name in protected or stage or finished is None or (overlay and not records):
             out["held"]["job_copies"] += 1
             yield MacStorageCandidate("held-copy", entry.path, 0, False, size)
             continue
         used = max(finished, cleanup_last_used(entry.path))
-        yield MacStorageCandidate("copy", entry.path, int(used * 1e9), not copy_in_use(entry.path)
-                                  and now - used >= max(1800, float(req.get("wt_min_idle_s", 0))), size)
+        minimum = max(1800, float(req.get("wt_min_idle_s", 0)))
+        if not records or (req.get("mac_maintenance") and not overlay):
+            minimum = max(minimum, MAC_COPY_IDLE_S)
+        yield MacStorageCandidate("copy", entry.path, int(used * 1e9),
+                                  now - used >= minimum and not copy_in_use(entry.path), size)
     for repo in directories(roots[1]):
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}__[A-Za-z0-9._-]{1,120}", repo.name) or ".." in repo.name:
             continue
@@ -9772,9 +10457,7 @@ def mac_storage_candidates(now, req, jobs, out):
                 yield MacStorageCandidate("tree-stage", entry.path, entry.stat(follow_symlinks=False).st_mtime_ns, True)
     for entry in directories(roots[2]):
         if dependency_cache_entry(entry.name):
-            marker = os.path.join(entry.path, ".last_used")
-            used = max(entry.stat(follow_symlinks=False).st_mtime,
-                       os.lstat(marker).st_mtime if os.path.lexists(marker) else 0)
+            used = cache_last_used(entry.path)
             yield MacStorageCandidate("nmcache", entry.path, int(used * 1e9), now - used >= MAC_STORAGE_REUSE_S)
     for entry in directories(roots[3]):
         if re.fullmatch(r"[A-Za-z0-9._-]{1,80}__[A-Za-z0-9._-]{1,120}\.git", entry.name):
@@ -9795,8 +10478,15 @@ def retire_mac_copy(path, reason, dry, ended_before, min_idle_s):
         if release and release.get("error"):
             raise RuntimeError(release["error"])
         return bool(release)
+    if copy_has_process(path):
+        return False
     if dry:
-        return not (contains_mount(path) or copy_has_process(path))
+        records = mac_copy_owners({name}).get(name, [])
+        finished = mac_copy_activity(records, time.time())
+        return (finished is not None and max(finished, cleanup_last_used(path)) <= ended_before
+                and known_router_copy(path) and not copy_in_use(path)
+                and not lease_held(copy_lock_path(name))
+                and not contains_mount(path))
     rm_tree(path, min_idle_s=min_idle_s, ended_before=ended_before)
     return True
 
@@ -9814,7 +10504,8 @@ def trim_mac_storage(budget, req, jobs, dry=False):
     out = {"cap_bytes": cap, "floor_bytes": floor, "free_bytes_before": initial_free,
            "held": {"protected_or_unknown": 0, "job_copies": 0}, "allocated_bytes": {}, "deleted": [], "errors": []}
     cached = verified_mac_storage() if not dry else None
-    if cached and initial_free >= floor and cached.get("cap_bytes") == cap and now - cached["at"] < MAC_STORAGE_REUSE_S:
+    if (cached and not req.get("mac_maintenance") and initial_free >= floor
+            and cached.get("cap_bytes") == cap and now - cached["at"] < MAC_STORAGE_REUSE_S):
         return dict(out, reading=cached, cached=True, free_bytes_after=initial_free)
     rows, ineligible_bytes, tree_bytes_by_repo = [], {}, {}
     try:
@@ -9825,9 +10516,11 @@ def trim_mac_storage(budget, req, jobs, dry=False):
                 by_kind.setdefault(candidate.kind, []).append(candidate.path)
         sizes = {}
         deadline = time.monotonic() + 90
-        for kind in ("tree", "tree-stage", "nmcache", "mirror"):
+        by_kind["copy"] = [c.path for c in candidates if c.kind == "copy" and c.eligible and c.size is None
+                           and now - c.used / 1e9 >= MAC_COPY_IDLE_S]
+        for kind in ("tree", "tree-stage", "nmcache", "mirror", "copy", "failed-input"):
             remaining = deadline - time.monotonic()
-            if kind in by_kind and remaining > 0:
+            if by_kind.get(kind) and remaining > 0:
                 sizes.update(mac_storage_sizes(by_kind[kind], timeout=min(45, remaining)))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         out["errors"].append("budget inventory: %s" % error)
@@ -9837,7 +10530,7 @@ def trim_mac_storage(budget, req, jobs, dry=False):
     for candidate in candidates:
         kind, path = candidate.kind, candidate.path
         copy = kind in ("copy", "held-copy")
-        size = candidate.size if copy else sizes.get(path)
+        size = candidate.size if copy and candidate.size is not None else sizes.get(path)
         if copy and size is None:
             unknown_copies += 1
         elif size is None:
@@ -9869,25 +10562,38 @@ def trim_mac_storage(budget, req, jobs, dry=False):
     open_trees = None
     scanned_trees = False
     deadline = time.monotonic() + 45
-    # Keep dependency entries ahead of source copies. A miss rebuilds dependencies across jobs.
+    idle_s = max(min_idle_s, MAC_COPY_IDLE_S)
+    cache_cap = float(req.get("nm_cap_gb", 8)) * 1e9
+    # Prefer rebuilding a source copy to reinstalling its dependencies.
     for kind, path, used, size in sorted(rows, key=lambda row: (row[0] == "nmcache", row[2], row[1])):
         free = initial_free if dry else available_storage_bytes()
         over_cap = total + unknown_copies * copy_estimate > cap
-        if req.get("measure_only") or (not over_cap and free >= floor) or time.monotonic() >= deadline:
+        if req.get("measure_only") or time.monotonic() >= deadline:
             break
-        if kind == "copy" and size is None and not over_cap and free >= dependency_floor:
+        idle = kind == "copy" and not overlay_copy_name(os.path.basename(path)) and now - used / 1e9 >= idle_s
+        cache_over = kind == "nmcache" and remaining_bytes[kind] > cache_cap
+        if not (kind == "failed-input" or idle or cache_over or over_cap or free < floor):
+            continue
+        if kind == "copy" and size is None and not idle and not over_cap and free >= dependency_floor:
             continue
         reason = "Mac storage budget" if over_cap and (kind != "nmcache" or size is not None) else "CIQ disk headroom"
+        if idle:
+            reason = "idle copy >= %g h" % (idle_s / 3600)
+        elif cache_over:
+            reason = "dependency cache over budget"
         try:
             if kind == "nmcache":
-                if free >= dependency_floor and not over_cap:
+                if free >= dependency_floor and not over_cap and not cache_over:
                     break
                 if used_hashes is None:
                     used_hashes = nm_hashes_in_use(req.get("wt_prerequisites") or {}, owned_only=True)
                 if (size is None and free >= dependency_floor) or os.path.basename(path) in used_hashes:
                     continue
+                lock = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".lock")
+                if lease_held(lock):
+                    continue
                 if dry:
-                    if contains_mount(path) or copy_has_process(path):
+                    if contains_mount(path) or copy_has_process(path) or lower_in_use(path):
                         continue
                 else:
                     rm_tree(path, cache_scan_started=now - MAC_STORAGE_REUSE_S)
@@ -9907,7 +10613,12 @@ def trim_mac_storage(budget, req, jobs, dry=False):
                                            used, builder, open_trees, dry,
                                            used_before=now if builder is not None else now - MAC_STORAGE_REUSE_S):
                     continue
-            elif not retire_mac_copy(path, reason, dry, now - min_idle_s, min_idle_s):
+            elif kind == "failed-input":
+                reason = "interrupted copy-in idle >= %g h" % (COPY_IN_IDLE_S / 3600)
+                if not retire_failed_input(path, req["failed_copy_inputs"][os.path.basename(path)], dry):
+                    continue
+            elif not retire_mac_copy(path, reason, dry, now - (idle_s if idle else min_idle_s),
+                                     idle_s if idle else min_idle_s):
                 continue
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             out["errors"].append("%s: %s" % (path, error))
@@ -9989,11 +10700,8 @@ def overlay_tree_used(path, builder=None):
 def retire_overlay_tree(entry, key, used, builder, open_trees, dry, used_before=None):
     # Checkout and clone already hold the mirror lock. Keep the lock file stable.
     lock_path = os.path.join(BASE, "mirrors", key + ".git.lock")
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "a") as lease:
-        try:
-            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with mac_cleanup_lock(lock_path, dry) as acquired:
+        if not acquired:
             return False
         current = overlay_tree_used(entry, builder)
         if (current != used or used_before is not None and current / 1e9 >= used_before
@@ -10111,7 +10819,7 @@ def mirror_lock_turn(mirror):
 
 def mirror_lock_take(lock, turn_path, mode, deadline, poll_s=0.2):
     """flock the mirror lock in mode (LOCK_SH / LOCK_EX) with a turnstile so a writer is not starved by readers.
-    Without it, an ingest of a 0.1 MB pack waited 472 s for LOCK_EX while overlapping checkouts held LOCK_SH without a gap; another job's ensure timed out at 120 s. Every taker
+    Every taker
     first holds the turnstile (LOCK_EX); a reader drops it as soon as it has its shared lock, a writer keeps it while
     it waits for the readers in flight to finish, so new readers queue behind it. -> None; RuntimeError("mirror busy")
     after the deadline (time.monotonic())."""
@@ -10297,7 +11005,6 @@ def cmd_git_seed():
             paths = req.get("paths")                       # snapshot: only these paths are materialised
             if paths is not None:
                 paths = [p for p in paths if git_seed_rel_ok(p)]
-                listing = b"\0".join(p.encode("utf-8", "surrogateescape") for p in paths)
             if previous and os.path.exists(index) and paths is None:
                 mode = "update" if previous != sha else "same"
                 git_seed_run(mirror, ["read-tree", "--reset", "-u", sha], work_tree=dest, env=env, timeout=900)
@@ -10471,7 +11178,7 @@ def cmd_svc_down():
 
 
 def reap_e2e_services(max_age_s=6 * 3600):
-    """cleanup: per-job e2e containers whose job is long gone (Pro died before svc-down)."""
+    """cleanup: per-job e2e containers whose job is long gone (caller died before svc-down)."""
     out = []
     r = _docker("ps", "-a", "--filter", "label=cr.e2e=1", "--format", '{{.Names}} {{.Label "cr.created"}}')
     for line in r.stdout.splitlines():
@@ -10537,18 +11244,23 @@ def ensure_pgshim():
     d = os.path.join(BASE, "pgshim")
     os.makedirs(d, exist_ok=True)
     main = os.path.join(d, "pgshim.py")
-    if not os.path.exists(main) or open(main).read() != PGSHIM:
-        open(main + ".tmp", "w").write(PGSHIM)
-        os.chmod(main + ".tmp", 0o755)
-        os.rename(main + ".tmp", main)
-    for n in ("initdb", "postgres", "pg_isready", "createdb", "redis-server"):
-        p = os.path.join(d, n)
-        if not os.path.islink(p):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
-            os.symlink(main, p)
+    current = None
+    with suppress(FileNotFoundError):
+        with open(main) as stream:
+            current = stream.read()
+    with tempfile.TemporaryDirectory(dir=d) as stage:
+        if current != PGSHIM:
+            script = os.path.join(stage, "pgshim.py")
+            with open(script, "w") as stream:
+                stream.write(PGSHIM)
+            os.chmod(script, 0o755)
+            os.rename(script, main)
+        for n in ("initdb", "postgres", "pg_isready", "createdb", "redis-server"):
+            p = os.path.join(d, n)
+            if not os.path.islink(p):
+                link = os.path.join(stage, n)
+                os.symlink(main, link)
+                os.rename(link, p)
     return d
 
 
@@ -10638,10 +11350,11 @@ def cmd_nested_heavy():
 
 if __name__ == "__main__":
     if "--disk-guard" in sys.argv:
+        # This mode requires a disk guard installed alongside the runner.
         program = os.path.join(os.path.dirname(os.path.realpath(__file__)), "disk_guard.py")
         os.execv(sys.executable, [sys.executable, "-B", program] +
                  [arg for arg in sys.argv[1:] if arg != "--disk-guard"])
-    {"probe": cmd_probe, "detached": cmd_detached, "detached-stream": cmd_detached_stream, "supervise": cmd_supervise, "run": cmd_run, "storage": cmd_storage, "cleanup": cmd_cleanup_serialized, "trim-trees": cmd_trim_trees, "mac-mirror-candidates": cmd_mac_mirror_candidates, "pressure-cleanup": cmd_pressure_cleanup, "pressure-watch": cmd_pressure_watch, "fstrim": cmd_fstrim, "sysv-shm": cmd_sysv_shm, "svc-up": cmd_svc_up, "svc-down": cmd_svc_down, "preland-guard": cmd_preland_guard,
+    {"probe": cmd_probe, "detached": cmd_detached, "detached-stream": cmd_detached_stream, "proof-stream": cmd_proof_stream, "supervise": cmd_supervise, "run": cmd_run, "storage": cmd_storage, "cleanup": cmd_cleanup_serialized, "trim-trees": cmd_trim_trees, "mac-mirror-candidates": cmd_mac_mirror_candidates, "pressure-cleanup": cmd_pressure_cleanup, "pressure-watch": cmd_pressure_watch, "fstrim": cmd_fstrim, "sysv-shm": cmd_sysv_shm, "svc-up": cmd_svc_up, "svc-down": cmd_svc_down, "preland-guard": cmd_preland_guard,
      "relay": cmd_relay, "git-seed": cmd_git_seed, "remote-ref-inputs": cmd_remote_ref_inputs, "cap-refresh": cmd_cap_refresh,
      "base-usage-refresh": cmd_base_usage_refresh, "probe-details": cmd_probe_details, "sample": cmd_sample,
      "nested-heavy": cmd_nested_heavy, "pull-rsync": cmd_pull_rsync}[sys.argv[1]]()

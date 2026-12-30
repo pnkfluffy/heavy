@@ -2,7 +2,10 @@
 
 Outputs never land through a link, a failed copy-back publishes nothing, a replaced caller entry is kept, and
 copy-backs into one folder run one at a time."""
+from contextlib import nullcontext
+import errno
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -13,6 +16,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "router"))
 import heavy
+import system_config
 
 
 def write(path, text):
@@ -168,6 +172,78 @@ class CopyBack(unittest.TestCase):
         self.assertEqual(read(os.path.join(self.root, "b")), "job version of b")
         self.assertFalse(os.path.lexists(os.path.join(self.root, ".heavy-replaced-" + started_after_the_file)))
 
+    def test_failed_file_publish_leaves_the_caller_edit_in_place(self):
+        self.job_file("report.txt", "new report")
+        path = os.path.join(self.root, "report.txt")
+        write(path, "caller edit")
+        job = job_id(-60)
+        rename = os.rename
+
+        def fail_publish(source, target, **kwargs):
+            if source == "report.txt" and os.path.samestat(os.fstat(kwargs["dst_dir_fd"]), os.stat(self.root)):
+                raise OSError("publish interrupted")
+            return rename(source, target, **kwargs)
+
+        with mock.patch.object(os, "rename", side_effect=fail_publish):
+            result = self.collect(self.pro(), ["report.txt"], job=job)
+        self.assertFalse(result["ok"])
+        self.assertIn("publish interrupted", result["reason"])
+        self.assertEqual(read(path), "caller edit")
+        write(path, "next save")
+        self.assertEqual(read(os.path.join(self.root, ".heavy-replaced-" + job, "report.txt")), "caller edit")
+
+    def test_edited_files_publish_on_a_volume_without_hard_links(self):
+        job = job_id(-60)
+        self.job_file("a.txt", "new a")
+        self.job_file("z.txt", "new z")
+        path = os.path.join(self.root, "z.txt")
+        write(path, "caller edit")
+        with open(path, "a") as editor:
+            with mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "no hard links")):
+                result = self.collect(self.pro(), ["a.txt", "z.txt"], job=job)
+            editor.write(" after publish")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(read(os.path.join(self.root, "a.txt")), "new a")
+        self.assertEqual(read(path), "new z")
+        self.assertEqual(read(os.path.join(self.root, ".heavy-replaced-" + job, "z.txt")), "caller edit after publish")
+
+    def test_restore_never_overwrites_a_new_save_or_installs_partial_output(self):
+        rename = os.rename
+
+        def fail_publish(source, target, **kwargs):
+            if os.path.samestat(os.fstat(kwargs["dst_dir_fd"]), os.stat(self.root)):
+                if case == "save":
+                    write(path, "new edit")
+                raise OSError("publish interrupted")
+            return rename(source, target, **kwargs)
+
+        def fail_restore(source, restored):
+            restored.write(b"partial")
+            raise OSError(errno.ENOSPC, "volume full")
+
+        for index, (case, fault) in enumerate((
+            ("save", nullcontext()),
+            ("volume full", mock.patch.object(shutil, "copyfileobj", fail_restore)),
+            ("no hard links", mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "no hard links"))),
+        )):
+            with self.subTest(case=case):
+                job = job_id(-60) + str(index)
+                copy = heavy.copy_back.CopyBack(job, self.root, [])
+                write(os.path.join(copy.place(self.root + "/")[0], "report"), "replacement")
+                path = os.path.join(self.root, "report")
+                write(path, "caller edit")
+                reason = "publish interrupted" + ("" if case == "save" else ".*restore failed.*" + case)
+                with mock.patch.object(os, "rename", side_effect=fail_publish), fault:
+                    with self.assertRaisesRegex(OSError, reason):
+                        copy.publish()
+                if case == "save":
+                    self.assertEqual(read(path), "new edit")
+                else:
+                    self.assertFalse(os.path.lexists(path))
+                folder = os.path.join(self.root, ".heavy-replaced-" + job)
+                self.assertEqual(os.listdir(folder), ["report"])
+                self.assertEqual(read(os.path.join(folder, "report")), "caller edit")
+
     def test_a_failed_copy_back_publishes_nothing(self):
         self.job_file("report/summary.txt", "NEW summary")
         write(os.path.join(self.root, "report", "summary.txt"), "OLD summary")
@@ -208,6 +284,50 @@ class CopyBack(unittest.TestCase):
         self.assertEqual(set(names), {"A", "B"})
         self.assertTrue(first.copy_result["ok"] and second.copy_result["ok"])
         self.assertEqual({read(os.path.join(self.root, p, "out.txt")) for p in ("p1", "p2")}, {"from job B"})
+
+    def test_empty_filtered_pull_changed_acknowledges_with_spaces_in_base_dir_and_nonempty_still_rejects(self):
+        spaced = self.path("remote base")
+        self.assertEqual(system_config.check({"version": 1, "hosts": {"mini": {"base_dir": spaced}}}), [])
+        for label, payload in (("empty", b""), ("nul-only", b"\0\0")):
+            with self.subTest(case=label):
+                job = job_id(60)
+                changed_path = os.path.join(spaced, "results", job + ".changed")
+                os.makedirs(os.path.dirname(changed_path), exist_ok=True)
+                with open(changed_path, "wb") as stream:
+                    stream.write(payload)
+                backend = self.ssh(base=spaced)
+                backend.storage = mock.Mock(return_value={"action": "freed"})
+                with mock.patch.object(heavy, "copyback_rsync", side_effect=AssertionError("unexpected rsync")) as rsync:
+                    ack = heavy.collect_outputs(backend, job, "copy1", self.root, [], [], True, True,
+                                                save_ack=True, reconcile=True)
+                self.assertEqual(ack, {"action": "freed"})
+                backend.storage.assert_called_once_with(job, copied_bytes=0, pulls=[])
+                rsync.assert_not_called()
+                self.assertEqual(backend.copy_result, {"ok": True, "reason": None, "done": 0, "total": 0})
+
+        phase_job = job_id(60)
+        phase_path = os.path.join(spaced, "results", phase_job + ".changed")
+        with open(phase_path, "wb") as stream:
+            stream.write(b"out.zip\0")
+        phase_backend = self.ssh(base=spaced)
+        phase_backend._copyback = {"phase": 0, "plain": False}
+        with mock.patch.object(heavy, "copyback_rsync", side_effect=AssertionError("unexpected rsync")) as rsync:
+            self.assertEqual(phase_backend.pull_changed(phase_job, "copy1", self.root), 0)
+        rsync.assert_not_called()
+
+        nonempty_job = job_id(60)
+        nonempty_path = os.path.join(spaced, "results", nonempty_job + ".changed")
+        with open(nonempty_path, "wb") as stream:
+            stream.write(b"out.txt\0")
+        nonempty_backend = self.ssh(base=spaced)
+        nonempty_backend.storage = mock.Mock(return_value={"action": "freed"})
+        with mock.patch.object(heavy, "copyback_rsync", side_effect=AssertionError("unexpected rsync")) as rsync:
+            with self.assertRaisesRegex(ValueError, "remote path"):
+                heavy.collect_outputs(nonempty_backend, nonempty_job, "copy1", self.root, [], [], True, True,
+                                      save_ack=True, reconcile=True)
+        rsync.assert_not_called()
+        nonempty_backend.storage.assert_not_called()
+        self.assertIsNone(getattr(nonempty_backend, "copy_result", None))
 
 
 if __name__ == "__main__":

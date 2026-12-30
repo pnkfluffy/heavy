@@ -17,6 +17,31 @@ sys.path.insert(0, os.path.join(ROOT, "router"))
 import onboard
 
 NO_RSYNC = onboard.local_rsync_fix()
+HEAVY = """import os, pwd, runpy, sys
+home = os.environ["HEAVY_HOME"]
+row = pwd.getpwuid(os.getuid())
+pwd.getpwuid = lambda uid: pwd.struct_passwd((*row[:5], home, row[6]))
+sys.argv.pop(0)
+sys.path[0] = os.path.dirname(sys.argv[0])
+if sys.argv[1] in ("help", "status"):
+    # Startup handles help and invalid configuration only when run as __main__.
+    runpy.run_path(sys.argv[0], run_name="__main__")
+
+import heavy
+
+def probe(self):
+    # The real probe also installs the runner needed for job copies.
+    if not os.path.isfile(self.runner_path) and not self.push_runner():
+        return None
+    return dict(ncpu=8, load=[0, 0, 0], cpu_busy=0, mem_free_pct=90, mem_used_pct=10,
+                mem_available_gb=24, disk_free_gb=250, running=[], jobs_writable=True, tools=[])
+
+heavy.LocalBackend.probe = probe
+heavy.mini_disk_state = lambda *a, **kw: dict(
+    ok=True, known=True, home_free_gb=250, pressure_level=1, swapout_rate=0, swap_rate=0)
+heavy.pro_busy = lambda cfg: heavy.busy_of(0, 8, 90, cpu_pct=0)
+sys.exit(heavy.cli())
+"""
 
 
 class LocalHostJob(unittest.TestCase):
@@ -44,8 +69,14 @@ class LocalHostJob(unittest.TestCase):
             json.dump({"version": 1, "hosts": hosts}, stream)
 
     def heavy(self, *args):
-        return subprocess.run([sys.executable, os.path.join(self.tree, "router", "heavy.py"), *args], cwd=self.repo,
-                              env=self.env, capture_output=True, text=True, timeout=300)
+        return subprocess.run([sys.executable, "-c", HEAVY, os.path.join(self.tree, "router", "heavy.py"), *args],
+                              cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=300)
+
+    def test_a_local_row_cannot_also_name_an_ssh_host(self):
+        self.hosts({"local": {"local": True, "ssh": "unreachable.invalid"}})
+        result = self.heavy("status")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("takes no ssh address", result.stderr)
 
     def test_where_picks_this_machine(self):
         result = self.heavy("where", "make", "test")

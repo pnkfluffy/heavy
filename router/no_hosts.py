@@ -22,7 +22,7 @@ import sys
 NOTHING, LOCAL_ONLY, FLEET = "nothing added", "local-only", "fleet"
 RECORD = "local-only.json"
 OWN_WORDS = ("status", "where", "help", "log", "mirrors", "gate-capacity", "long-report", "config-check", "config",
-             "seed-marker")
+             "seed-marker", "runner-inventory")
 HEAVY_WORDS = ("host", "project", "demo", "gate")
 ISOLATION = "runs here directly as your user, with no SSH"
 TEXT = {
@@ -37,23 +37,23 @@ TEXT = {
 }
 
 
-def record(folder):
+def record(folder: str) -> str:
     return os.path.join(folder, RECORD)
 
 
-def state(folder, configured):
+def state(folder: str, configured: bool) -> str:
     if configured:
         return FLEET
     return LOCAL_ONLY if os.path.isfile(record(folder)) else NOTHING
 
 
-def remember(folder):
+def remember(folder: str) -> None:
     os.makedirs(folder, mode=0o700, exist_ok=True)
     with open(record(folder), "w", encoding="utf-8") as stream:
         stream.write(json.dumps({"version": 1, "host": "local", "mode": LOCAL_ONLY}) + "\n")
 
 
-def forget(folder):
+def forget(folder: str) -> bool:
     try:
         os.unlink(record(folder))
     except FileNotFoundError:

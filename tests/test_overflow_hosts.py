@@ -54,7 +54,7 @@ if __name__ == "__main__":
 
 
 class Headroom(unittest.TestCase):
-    """rule R009: the laptop Pro is full 5 points before a mini (machines.<x>.headroom_pct)."""
+    """the laptop caller is full 5 points before a mini (machines.<x>.headroom_pct)."""
 
     def config(self, headroom=None):
         mac = {"cores": 14, "target_load1_factor": 1.5}

@@ -159,13 +159,14 @@ class Loader(unittest.TestCase):
     def test_template_fallback(self):
         """A tree with no site.json reads the template."""
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / 'router' / 'remote').mkdir(parents=True)
+            (Path(tmp) / 'router').mkdir()
             (Path(tmp) / 'config').mkdir()
+            (Path(tmp) / 'router/remote').mkdir()
+            helper = 'router/remote/heavy_home.py'
+            (Path(tmp) / helper).write_text((ROOT / helper).read_text())
             module = Path(tmp) / 'router' / 'site_config.py'
             module.write_text((ROOT / 'router' / 'site_config.py').read_text())
             (Path(tmp) / 'router' / 'system_config.py').write_text((ROOT / 'router' / 'system_config.py').read_text())
-            helper = 'router/remote/heavy_home.py'
-            (Path(tmp) / helper).write_text((ROOT / helper).read_text())
             (Path(tmp) / 'config' / 'site.example.json').write_text(json.dumps(EXAMPLE))
             import importlib.util
             spec = importlib.util.spec_from_file_location('site_config_copy', module)
@@ -221,7 +222,7 @@ class NoSiteLiterals(unittest.TestCase):
                     values.add(item)
         for rel in self.FILES:
             if not (ROOT / rel).exists():
-                continue        # the public export leaves the CloudVM modules out
+                continue        # provider modules are optional
             text = (ROOT / rel).read_text()
             for token in tokenize.generate_tokens(io.StringIO(text).readline):
                 if token.type != tokenize.STRING:
@@ -256,8 +257,7 @@ class Enrollment(unittest.TestCase):
         rows = site_config.table('enrolled', data=SITE)
         self.assertEqual({name for name, row in rows.items() if 'type' not in row}, set())
         types = {name: row['type'] for name, row in site_config.enrolled(SITE).items()}
-        self.assertEqual(types[T('{agent}')], 'direct')
-        self.assertEqual({types[T('{app}')], types[T('{web}')]}, {'batch'})
+        self.assertEqual({types[T('{agent}')], types[T('{app}')], types[T('{web}')]}, {'batch'})
 
     def test_gate_branches_are_the_only_other_branches_the_gate_serves(self):
         self.assertEqual(site_config.enrolled(self.data())['app']['gate_branches'], [])

@@ -1,5 +1,5 @@
 {
-  "_doc": "Site values of this installation: host roles, paths, project names and repository URLs. Code reads them through router/site_config.py. config/site.example.json is the template with the same keys and neutral values; tests/test_site_config.py fails when the key sets differ. Paths without a leading / are relative to the passwd home.",
+  "_doc": "Replace these example host roles, paths, project names and URLs with local values. Browser commands belong to the project. State guards refer to files in external deployments. Code reads them through router/site_config.py. config/site.example.json is the template with the same keys and neutral values; tests/test_site_config.py fails when the key sets differ. Paths without a leading / are relative to the passwd home.",
   "hosts": {
     "_doc": "Host names as in routing.json machines and callers.",
     "agent_home": "linux1",

@@ -16,9 +16,12 @@ branch and the stores.
 --dry-run writes a local Git repository into an empty or history-sync-managed DIR. It does not fetch source
 checkouts or contact the destination. All runs scan the export and print match counts, records and bytes per day.
 """
+from __future__ import annotations
+
 import argparse
 from collections import Counter
-from contextlib import contextmanager
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from functools import partial
 import fcntl
@@ -33,14 +36,15 @@ import stat
 import subprocess
 import sys
 import time
+from typing import NoReturn, Optional, TypedDict, cast
 
-from engine import history, history_state
+from engine import history, history_state, object_map
+from engine.projects import Site, site_config as site
 
 ROOT = Path(__file__).resolve().parents[1]
+# Optional settings from the deployment's watcher.
 WATCHER_CONFIG = ROOT / 'config' / 'ops' / 'watcher.json'
 KINDS = ('landings', 'batches', 'deploys', 'state')
-MERGE_PR = re.compile(r'^Merge pull request #(\d+)')
-SQUASH_PR = re.compile(r'\s*\(#(\d+)\)$')
 MERGED_PULLS = '''
 query($owner: String!, $repo: String!, $branch: String!, $after: String) {
   repository(owner: $owner, name: $repo) {
@@ -55,8 +59,8 @@ query($owner: String!, $repo: String!, $branch: String!, $after: String) {
 NETWORK = ['-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential']
 IDENTITY = {'GIT_AUTHOR_NAME': 'History Sync', 'GIT_AUTHOR_EMAIL': 'history-sync@example.invalid',
             'GIT_COMMITTER_NAME': 'History Sync', 'GIT_COMMITTER_EMAIL': 'history-sync@example.invalid'}
-GITHUB_URL = [re.compile(r'^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$'),
-              re.compile(r'^(?:ssh://)?git@github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$')]
+GITHUB_URL = re.compile(r'^(?:https://github\.com/|(?:ssh://)?git@github\.com[:/])'
+                        + r'([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$')
 REFUSED = 3
 WORK_MARKER = 'history-sync.json'
 
@@ -65,134 +69,117 @@ class Refused(Exception):
     pass
 
 
-def site():
-    router = str(ROOT / 'router')
-    if router not in sys.path:
-        sys.path.insert(0, router)
-    import site_config
-    return site_config
+OptionalSettings = TypedDict('OptionalSettings', {'enabled': object, 'repository_id': object,
+                                                  'repository': str, 'work_marker': object}, total=False)
 
 
-def settings():
-    """The site setting history_sync with its paths made absolute (relative ones are under the Heavy home)."""
-    config = site()
+RequiredSettings = TypedDict('RequiredSettings', {
+    'branch': str, 'include': list[str], 'days': int, 'work_dir': str, 'gate_store': str, 'deploy_log': str,
+    'state_files': list[str],
+})
+
+
+class Settings(RequiredSettings, OptionalSettings):
+    pass
+
+
+Project = TypedDict('Project', {'project': str, 'checkout': str, 'github': str, 'branch': str, 'state': str})
+
+
+GateStore = TypedDict('GateStore', {'posted': dict[str, history.Record], 'suites': dict[str, history.Record]},
+                      total=False)
+
+
+Pull = TypedDict('Pull', {'number': int, 'title': object, 'mergedAt': object, 'updatedAt': str,
+                         'mergeCommit': Optional[dict[str, str]]})
+PageInfo = TypedDict('PageInfo', {'hasNextPage': bool, 'endCursor': Optional[str]})
+PullPage = TypedDict('PullPage', {'nodes': list[Pull], 'pageInfo': PageInfo})
+
+
+def settings(config: Site) -> Settings:
+    """The site setting history_sync with its paths made absolute (relative ones are under the passwd home)."""
     cfg = config.table('history_sync')
-    for key in ('work_dir', 'gate_store', 'deploy_log'):
-        cfg[key] = config.home_path('history_sync.' + key)
-    cfg['state_files'] = [path if os.path.isabs(path) else os.path.join(config.REAL_HOME, path)
-                          for path in cfg['state_files']]
-    unknown = sorted(set(cfg['include']) - set(KINDS))
-    if unknown or not isinstance(cfg['days'], int) or cfg['days'] < 1:
+    cfg.update({key: config.home_path('history_sync.' + key) for key in ('work_dir', 'gate_store', 'deploy_log')})
+    cfg['state_files'] = [os.path.join(config.REAL_HOME, path) for path in cast(list[str], cfg['state_files'])]
+    unknown = sorted(set(cast(list[str], cfg['include'])) - set(KINDS))
+    days = cfg['days']
+    if unknown or not isinstance(days, int) or days < 1:
         raise ValueError('history_sync: include takes %s; days is a whole number above 0' % ', '.join(KINDS))
-    return cfg
+    return cast(Settings, cast(object, cfg))
 
 
-def gate_home():
-    """paths.gate_home: the HOME whose gh login and Git credentials the pipeline uses."""
-    return os.path.normpath(site().home_path('paths.gate_home'))
-
-
-def git(repo, *args, env=None):
-    return subprocess.run(['git', *(['-C', str(repo)] if repo else []), *args], check=True, capture_output=True,
+def git(repo: str | Path, *args: str, env: Mapping[str, str] | None = None) -> str:
+    return subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True,
                           text=True, env=env, timeout=600).stdout
 
 
-def log_reference(root, path):
-    if not isinstance(path, str):
+def log_reference(root: str | Path | None, path: object) -> dict[str, str] | None:
+    if root is None or not isinstance(path, str):
         return None
-    try:
-        path = Path(path).resolve()
-        if Path(root).resolve() not in path.parents or not path.is_file():
+    with suppress(OSError, ValueError, RuntimeError):
+        log = Path(path).resolve()
+        if Path(root).resolve() not in log.parents or not log.is_file():
             return None
         digest = hashlib.sha256()
-        with path.open('rb') as stream:
+        with log.open('rb') as stream:
             for block in iter(lambda: stream.read(65536), b''):
                 digest.update(block)
-        return {'file': history.text(path.name), 'sha256': digest.hexdigest()}
-    except (OSError, ValueError, RuntimeError):
-        return None
+        return {'file': history.text(log.name), 'sha256': digest.hexdigest()}
+    return None
 
 
-def read_json(path):
-    try:
-        return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
-        return None
+def read_json(path: str | Path) -> object:
+    with suppress(OSError, ValueError):
+        return cast(object, json.loads(Path(path).read_text()))
+    return None
 
 
-def projects():
-    """The enrolled projects that have a checkout on this host, each row with its name as `project`."""
-    return [dict(row, project=name) for name, row in sorted(site().enrolled().items())
-            if Path(row['checkout']).is_dir()]
-
-
-def gate_stores(cfg, gate_config):
-    """{GitHub slug: gate results.json} of the repositories the pre-merge gate serves: `gate_config` lists them, None
-    reads the site enrollment (site_config.gate_repos). The first one keeps its store at gate_store; each other one
-    under repos/OWNER/NAME beside it."""
+def gate_stores(cfg: Settings, gate_config: Iterable[str] | None) -> dict[str, Path]:
+    """The first gate repository uses the configured store. Other stores sit beside it under repos/OWNER/NAME."""
     repos = list(site().gate_repos() if gate_config is None else gate_config)
-    root = Path(cfg['gate_store']).parent
-    return {slug: Path(cfg['gate_store']) if slug == repos[0] else root / 'repos' / slug / 'results.json'
-            for slug in repos}
+    first = Path(cfg['gate_store'])
+    return {slug: first if slug == repos[0] else first.parent / 'repos' / slug / 'results.json' for slug in repos}
 
 
-def stored_batches(proj):
-    state = Path(proj['state'])
-    found = []
-    for path in sorted((state / 'batches').glob('*.json')):
-        stored = read_json(path)
-        if isinstance(stored, dict) and all(key in stored for key in ('id', 'tip', 'base', 'verdict', 'completedAt')):
-            found.append(stored)
-    return sorted(found, key=lambda stored: stored['completedAt'])
+def stored_batches(proj: Project) -> list[history.Record]:
+    records = Path(proj['state']) / 'batches'
+    found = (object_map(read_json(path)) for path in sorted([*records.glob('*.json'), *records.glob('*.pair')]))
+    fields = {'id', 'tip', 'base', 'verdict', 'completedAt'}
+    return sorted((stored for stored in found if fields <= stored.keys()), key=lambda row: cast(str, row['completedAt']))
 
 
-def landing_log(checkout, branch, since):
-    out = git(checkout, 'log', '-z', '--first-parent', '--since=' + since, '--format=%H%x00%P%x00%cI%x00%s%x00%b',
-              'refs/remotes/origin/' + branch)
-    fields = iter(out.split('\x00'))
-    yield from zip(fields, fields, fields, fields, fields)
-
-
-def pr_and_title(subject, body):
-    merge = MERGE_PR.match(subject)
-    if merge:
-        first = next((line.strip() for line in body.splitlines() if line.strip()), subject)
-        return int(merge.group(1)), first
-    squash = SQUASH_PR.search(subject)
-    if squash:
-        return int(squash.group(1)), subject[:squash.start()]
-    return None, subject
-
-
-def merged_pulls(slug, branch, since, needed):
+def merged_pulls(slug: str, branch: str, since: str,
+                 needed: set[tuple[str, int]]) -> dict[tuple[str, int | None], tuple[str, str]]:
     owner, repo = slug.split('/', 1)
     command = ['gh', 'api', 'graphql', '-f', 'query=' + MERGED_PULLS, '-f', 'owner=' + owner,
                '-f', 'repo=' + repo, '-f', 'branch=' + branch]
-    pulls, cursor = {}, None
+    pulls: dict[tuple[str, int | None], tuple[str, str]] = {}
+    cursor = None
     while needed - pulls.keys():
         args = command + (['-f', 'after=' + cursor] if cursor else [])
         answer = subprocess.run(args, check=True, capture_output=True, text=True, timeout=60)
         try:
-            page = json.loads(answer.stdout)['data']['repository']['pullRequests']
+            data = cast(dict[str, dict[str, dict[str, PullPage]]], json.loads(answer.stdout))
+            page = data['data']['repository']['pullRequests']
             for row in page['nodes']:
                 commit = row.get('mergeCommit') or {}
-                key = (commit.get('oid'), row['number'])
+                key = (cast(str, commit.get('oid')), row['number'])
                 if key in needed:
                     merged = history_state.timestamp(row['mergedAt'])
                     if merged and isinstance(row['title'], str) and row['title'].strip():
                         pulls[key] = merged, row['title']
-            info = page['pageInfo']
-            if not info['hasNextPage'] or (page['nodes'] and page['nodes'][-1]['updatedAt'] < since):
+            info, nodes = page['pageInfo'], page['nodes']
+            if not info['hasNextPage'] or (nodes and nodes[-1]['updatedAt'] < since):
                 break
-            if not info['endCursor'] or info['endCursor'] == cursor:
+            if not (next_cursor := info['endCursor']) or next_cursor == cursor:
                 raise ValueError('missing next page')
-            cursor = info['endCursor']
+            cursor = next_cursor
         except (AttributeError, KeyError, TypeError, ValueError):
             raise Refused('invalid GitHub merged pull request response') from None
     return pulls
 
 
-def gate_row(store, parents, pr):
+def gate_row(store: GateStore, parents: Sequence[str], pr: int | None) -> history.Record | None:
     """The posted gate status of a landing: its merge commit's second parent, else the newest `PR n:` status."""
     posted = store.get('posted') or {}
     if len(parents) == 2 and parents[1] in posted:
@@ -200,98 +187,88 @@ def gate_row(store, parents, pr):
     if pr is None:
         return None
     prefix = 'PR %d:' % pr
-    rows = [row for row in posted.values() if (row.get('detail') or row.get('description') or '').startswith(prefix)]
-    return max(rows, key=lambda row: row.get('at') or '') if rows else None
+    rows = (row for row in posted.values()
+            if cast(str, row.get('detail') or row.get('description') or '').startswith(prefix))
+    return max(rows, key=lambda row: cast(str, row.get('at') or ''), default=None)
 
 
-def covering(checkout, batches):
-    """[(set of first-parent commits, stored batch)]: each batch's window, base exclusive, tip inclusive."""
-    out = []
+def covering(checkout: Path, batches: Iterable[history.Record]) -> dict[str, history.Record]:
+    """Index the earliest batch covering each first-parent commit."""
+    covered: dict[str, history.Record] = {}
     for stored in batches:
-        try:
-            commits = set(git(checkout, 'rev-list', '--first-parent', '%s..%s' % (stored['base'], stored['tip'])).split())
-        except subprocess.CalledProcessError:
-            continue
-        out.append((commits, stored))
-    return out
+        with suppress(subprocess.CalledProcessError):
+            commits = git(checkout, 'rev-list', '--first-parent', '%s..%s' % (stored['base'], stored['tip']))
+            for sha in commits.split():
+                covered.setdefault(sha, stored)
+    return covered
 
 
-def landings(inputs):
-    kit_project = (read_json(WATCHER_CONFIG) or {}).get('ciKitProject')
-    for proj in inputs['projects']:
-        checkout, roots = Path(proj['checkout']), inputs['roots']
-        slug = proj['github']
-        branch = proj['branch']
-        if inputs['refresh']:
+def landings(projs: Sequence[Project], roots: Sequence[str], counts: history.Counts, since: str, days: set[str],
+             refresh: bool, stores: Mapping[str, Path]) -> Iterator[history.Record]:
+    kit_project = cast(history.Record, read_json(WATCHER_CONFIG) or {}).get('ciKitProject')
+    for proj in projs:
+        checkout, slug, branch = Path(proj['checkout']), proj['github'], proj['branch']
+        if refresh:
             refspec = '+refs/heads/%s:refs/remotes/origin/%s' % (branch, branch)
             git(checkout, *NETWORK, 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', 'origin', refspec,
                 env=dict(os.environ, GIT_TERMINAL_PROMPT='0'))
-        store_path = inputs['gate_stores'].get(slug)
+        store_path = stores.get(slug)
         store = read_json(store_path) if store_path else None
-        windows = covering(checkout, stored_batches(proj))
-        log_ref = partial(log_reference, store_path.parent / 'logs') if store_path else None
+        gate_store = cast(GateStore, {} if store is None else store)
+        covered = covering(checkout, stored_batches(proj))
+        log_ref = partial(log_reference, store_path.parent / 'logs' if store_path else None)
         try:
-            log = [(commit, parents, at, *pr_and_title(subject, body))
-                   for commit, parents, at, subject, body in landing_log(checkout, branch, inputs['since'])
-                   if history.iso(at)[:10] in inputs['days']]
+            output = git(checkout, 'log', '-z', '--first-parent', '--since=' + since,
+                         '--format=%H%x00%P%x00%cI%x00%s%x00%b', 'refs/remotes/origin/' + branch)
+            fields = iter(output.split('\x00'))
+            log = [(commit, parents, at, *history.pr_and_title(subject, body))
+                   for commit, parents, at, subject, body in zip(fields, fields, fields, fields, fields)
+                   if history.iso(at)[:10] in days]
         except subprocess.CalledProcessError as error:
-            print('history sync: skip landings of %s: %s' % (proj['project'], error.stderr.strip()), file=sys.stderr)
+            print('history sync: skip landings of %s: %s' % (proj['project'], cast(str, error.stderr).strip()),
+                  file=sys.stderr)
             continue
-        pulls = {}
+        pulls: dict[tuple[str, int | None], tuple[str, str]] = {}
         if proj['project'] == kit_project:
             needed = {(commit, pr) for commit, _, _, pr, _ in log if pr is not None}
-            pulls = merged_pulls(slug, branch, inputs['since'], needed)
+            pulls = merged_pulls(slug, branch, since, needed)
         for commit, parents, at, pr, title in log:
             merged_at, title = pulls.get((commit, pr), (at, title))
-            gate = None
-            if store is not None:
-                row = gate_row(store, parents.split(), pr)
-                if row is not None:
-                    gate = history.gate(row, store.get('suites') or {},
-                                        log_ref, roots, inputs['counts'])
-            covered = next((stored for commits, stored in windows if commit in commits), None)
-            batch = history.batch_summary(covered, merged_at, roots, inputs['counts']) if covered else None
+            gate = (history.gate(row, gate_store.get('suites') or {}, log_ref, roots, counts)
+                    if (row := gate_row(gate_store, parents.split(), pr)) is not None else None)
+            batch = history.batch_summary(stored, merged_at, roots, counts) if (stored := covered.get(commit)) else None
             yield history.landing(proj['project'], commit, at, pr, title, gate, batch, roots, merged_at=merged_at)
 
 
-def batches(inputs):
-    for proj in inputs['projects']:
+def batches(projs: Iterable[Project], roots: Sequence[str], counts: history.Counts) -> Iterator[history.Record]:
+    for proj in projs:
         log_ref = partial(log_reference, Path(proj['state']) / 'logs')
-        for stored in stored_batches(proj):
-            yield history.batch(proj['project'], stored, log_ref, inputs['roots'], inputs['counts'])
+        yield from (history.batch(proj['project'], stored, log_ref, roots, counts) for stored in stored_batches(proj))
 
 
-def deploys(inputs):
+def deploys(cfg: Settings, roots: Sequence[str]) -> Iterator[history.Record]:
     try:
-        lines = Path(inputs['cfg']['deploy_log']).read_text(errors='replace').splitlines()
+        lines = Path(cfg['deploy_log']).read_text(errors='replace').splitlines()
     except OSError:
         return
-    for line in lines:
-        at = history.deploy_time(line.strip(), time.tzname) if line.strip() else None
-        if at is not None:
-            yield history.deploy(line.strip(), at, inputs['roots'])
+    for line in filter(None, map(str.strip, lines)):
+        if (at := history.deploy_time(line, time.tzname)) is not None:
+            yield history.deploy(line, at, roots)
 
 
-SOURCES = {'landings': landings, 'batches': batches, 'deploys': deploys}
-
-
-def invalid_constant(_value):
+def invalid_constant(_value: str) -> NoReturn:
     raise ValueError('invalid JSON')
 
 
-def state_text(path, roots, gate_days, counts=None):
-    spec = history_state.schema_for(path, gate_days)
-    if spec is None:
-        raise ValueError('no schema')
-    if counts is None:
-        counts = Counter()
+def state_text(path: Path, spec: history_state.Schema, roots: Sequence[str], gate_days: Collection[str] | None,
+               counts: history.Counts) -> str:
     cap = history.STATE_FILE_BYTES
     with path.open('rb') as stream:
         data = stream.read() if gate_days is not None else stream.read(cap + 1)
     if gate_days is None and len(data) > cap:
         raise ValueError('over %d bytes' % cap)
     try:
-        value = json.loads(data.decode('utf-8'), parse_constant=invalid_constant)
+        value = cast(object, json.loads(data.decode('utf-8'), parse_constant=invalid_constant))
         if gate_days is not None:
             value = history_state.gate_posted_index(value, gate_days, counts)
         clean = history_state.project(value, spec, roots, counts)
@@ -307,19 +284,38 @@ def state_text(path, roots, gate_days, counts=None):
     return output
 
 
-def state_copies(cfg, roots, home, now, gate_config=None):
-    """Return projected state and copy errors for files with a schema."""
-    copies, sources, skipped = {}, {}, []
-    seen = set()
-    counts = Counter()
-    home = Path(os.path.abspath(home))
-    gate_paths = {Path(cfg['gate_store']).resolve(), *(path.resolve() for path in gate_stores(cfg, gate_config).values())}
+def state_copy(path: Path, label: str, home: Path, roots: Sequence[str], days: set[str] | None,
+               counts: history.Counts, copies: dict[str, str]) -> None:
+    schema = history_state.schema_for(path, days)
+    if schema is None:
+        print('state file omitted: ' + label + ': no schema')
+        return
+    mode = path.lstat().st_mode
+    if not stat.S_ISREG(mode):
+        if not stat.S_ISLNK(mode):
+            raise ValueError('not a regular file')
+        return
+    relative = ('state/' + str(path.relative_to(home)) if home in path.parents
+                else 'state/external/' + hashlib.sha256(os.fsencode(path)).hexdigest())
+    if relative in copies:
+        raise ValueError('output path collision')
+    copies[relative] = state_text(path, schema, roots, days, counts)
+
+
+def state_copies(cfg: Settings, roots: Sequence[str], home: str | Path, now: datetime,
+                 stores: Mapping[str, Path]) -> dict[str, str]:
+    copies: dict[str, str] = {}
+    skipped: list[str] = []
+    seen: set[Path] = set()
+    counts: Counter[str] = Counter()
+    home_path = Path(os.path.abspath(home))
+    gate_paths = {Path(cfg['gate_store']).resolve(), *(path.resolve() for path in stores.values())}
     gate_days = set(window(now, 7))
     for i, pattern in enumerate(cfg['state_files'], 1):
         matches = sorted(glob.glob(pattern)) if glob.has_magic(pattern) else [pattern]
         if not matches:
             skipped.append('state_files item %d: no matches for %s' %
-                           (i, history.text(pattern, (str(home),))))
+                           (i, history.text(pattern, (str(home_path),))))
         for j, name in enumerate(matches, 1):
             path = Path(os.path.abspath(name))
             if path in seen:
@@ -328,56 +324,28 @@ def state_copies(cfg, roots, home, now, gate_config=None):
             label = 'state_files item %d, match %d' % (i, j)
             try:
                 days = gate_days if path.resolve() in gate_paths else None
-                schema = history_state.schema_for(path, days)
-                if schema is None:
-                    print('state file omitted: ' + label + ': no schema')
-                    continue
-                mode = path.lstat().st_mode
-                if stat.S_ISLNK(mode):
-                    continue
-                if not stat.S_ISREG(mode):
-                    raise ValueError('not a regular file')
-                if home in path.parents:
-                    relative = 'state/' + str(path.relative_to(home))
-                else:
-                    relative = 'state/external/' + hashlib.sha256(os.fsencode(path)).hexdigest()
-                if relative in sources:
-                    raise ValueError('output path collision')
-                copies[relative] = state_text(path, roots, days, counts)
-                sources[relative] = path
-            except FileNotFoundError:
-                skipped.append(label + ': file missing')
-            except (OSError, RuntimeError):
-                skipped.append(label + ': cannot read file')
-            except ValueError as error:
-                skipped.append(label + ': ' + str(error))
+                state_copy(path, label, home_path, roots, days, counts, copies)
+            except (OSError, RuntimeError, ValueError) as error:
+                detail = ('file missing' if isinstance(error, FileNotFoundError)
+                          else 'cannot read file' if isinstance(error, (OSError, RuntimeError)) else str(error))
+                skipped.append(f'{label}: {detail}')
     print('state projection: files=%d wrong type=%d test names hashed=%d' %
           (len(copies), counts['wrong type'], counts['test names hashed']))
-    return copies, skipped
+    if skipped:
+        print('\n'.join('state file skipped: ' + reason for reason in skipped), file=sys.stderr)
+        raise Refused('one or more configured state files could not be copied')
+    return copies
 
 
-def window(now, days):
+def window(now: datetime, days: int) -> list[str]:
     today = now.astimezone(timezone.utc).date()
     return [(today - timedelta(days=back)).isoformat() for back in range(days, 0, -1)]
 
 
-def collect(cfg, days, gate_config, refresh):
-    projs = projects()
-    roots = [proj['checkout'] for proj in projs]
-    counts = Counter()
-    wanted = set(days)
-    inputs = {'cfg': cfg, 'projects': projs, 'counts': counts, 'roots': roots, 'since': days[0] + 'T00:00:00Z',
-              'days': wanted, 'refresh': refresh,
-              'gate_stores': gate_stores(cfg, gate_config)}
-    records = [item for kind in cfg['include'] if kind in SOURCES for item in SOURCES[kind](inputs)
-               if item['at'][:10] in wanted]
-    print('history test names hashed: %d, wrong type: %d' % (counts['test names hashed'], counts['wrong type']))
-    return records, roots
-
-
-def write_tree(tree, records, copies):
-    """Merge the records into their day files and replace the state copies. {day: [records, bytes]}, skipped."""
-    groups, per_day, skipped = {}, {}, 0
+def write_tree(tree: Path, records: Iterable[history.Record], copies: Mapping[str, str]) -> None:
+    groups: dict[str, list[history.Record]] = {}
+    per_day: dict[str, list[int]] = {}
+    skipped = 0
     for item in records:
         groups.setdefault(history.day_path(item), []).append(item)
     for relative, group in sorted(groups.items()):
@@ -387,17 +355,20 @@ def write_tree(tree, records, copies):
         skipped += dropped
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-        day = per_day.setdefault(group[0]['at'][:10], [0, 0])
+        day = per_day.setdefault(cast(str, group[0]['at'])[:10], [0, 0])
         day[0] += len(group)
         day[1] += len(text.encode('utf-8'))
     shutil.rmtree(tree / 'state', ignore_errors=True)
     for relative, text in copies.items():
         (tree / relative).parent.mkdir(parents=True, exist_ok=True)
         (tree / relative).write_text(text)
-    return per_day, skipped
+    for day, (count, size) in sorted(per_day.items()):
+        print('%s records=%d bytes=%d' % (day, count, size))
+    if skipped:
+        print('records skipped (day file full): %d' % skipped)
 
 
-def reset(repo, branch, base):
+def reset(repo: Path, branch: str, base: str) -> None:
     """Check out `base` as `branch` with nothing else in the tree, or an empty branch when `base` is missing."""
     exists = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--verify', '--quiet', base + '^{commit}'],
                             capture_output=True).returncode == 0
@@ -411,7 +382,7 @@ def reset(repo, branch, base):
     git(repo, 'clean', '-q', '-ffdx')
 
 
-def commit(repo, days):
+def commit(repo: Path, days: Sequence[str]) -> bool:
     """Commit the tree: True when it changed. Same tree, parent and days give the same commit id."""
     git(repo, 'add', '-A')
     if subprocess.run(['git', '-C', str(repo), 'diff', '--cached', '--quiet'], capture_output=True).returncode == 0:
@@ -423,20 +394,18 @@ def commit(repo, days):
     return True
 
 
-def github_visibility(url):
+def github_visibility(url: str | None) -> int | str:
     """Numeric GitHub repository ID on success, else a safe refusal reason."""
-    found = next((match for pattern in GITHUB_URL for match in [pattern.match(url or '')] if match), None)
+    found = GITHUB_URL.match(url or '')
     if not found:
         return 'repository is not a supported github.com URL'
     slug = '%s/%s' % found.groups()
     try:
-        answer = subprocess.run(['gh', 'api', 'repos/' + slug], capture_output=True, text=True, timeout=60)
+        answer = subprocess.check_output(['gh', 'api', 'repos/' + slug], stderr=subprocess.PIPE, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
         return 'GitHub repository lookup failed'
-    if answer.returncode != 0:
-        return 'GitHub repository lookup failed'
     try:
-        data = json.loads(answer.stdout)
+        data = cast(history.Record, json.loads(answer))
         private, visibility, repo_id = data.get('private'), data.get('visibility'), data.get('id')
     except (ValueError, AttributeError):
         return 'GitHub repository lookup gave no JSON object'
@@ -447,17 +416,15 @@ def github_visibility(url):
     return repo_id
 
 
-def check_private(url, visibility):
+def check_private(url: str | None, visibility: Callable[[str | None], int | str]) -> int:
     result = visibility(url)
     if isinstance(result, str):
         raise Refused(result)
-    if type(result) is not int or result < 1:
-        raise Refused('GitHub repository lookup gave no numeric ID')
     return result
 
 
 @contextmanager
-def managed_repo(repo, repo_id, marker_name):
+def managed_repo(repo: Path, repo_id: int | None, marker_name: object) -> Generator[None, None, None]:
     if (not isinstance(marker_name, str) or marker_name in ('', '.', '..') or '\0' in marker_name
             or Path(marker_name).name != marker_name):
         raise Refused('history_sync.work_marker must be a file name')
@@ -480,7 +447,7 @@ def managed_repo(repo, repo_id, marker_name):
         except BlockingIOError:
             raise Refused('another history sync is using the work directory') from None
         try:
-            stored = json.load(stream)
+            stored = cast(object, json.load(stream))
         except ValueError:
             raise Refused('invalid history sync marker') from None
         if stored != expected:
@@ -491,72 +458,85 @@ def managed_repo(repo, repo_id, marker_name):
         yield
 
 
-def export_files(tree):
-    paths = []
+def export_files(tree: Path) -> list[Path]:
+    paths: list[Path] = []
     for folder in ('history', 'state'):
         root = tree / folder
         if root.is_symlink() or (root.exists() and not root.is_dir()):
             raise Refused('invalid history or state directory')
-        for path in sorted(root.rglob('*')):
-            if path.is_symlink():
-                raise Refused('history or state contains a symlink')
-            if path.is_file():
-                paths.append(path)
+        children = sorted(root.rglob('*'))
+        if any(path.is_symlink() for path in children):
+            raise Refused('history or state contains a symlink')
+        paths.extend(filter(Path.is_file, children))
     return paths
 
 
-def safe_state_text(value):
+def safe_state_text(value: object) -> bool:
     if isinstance(value, dict):
         return all(not key.startswith('_note') and history.valid_text(key) and safe_state_text(item)
-                   for key, item in value.items())
+                   for key, item in cast(history.Record, value).items())
     if isinstance(value, list):
-        return all(map(safe_state_text, value))
+        return all(map(safe_state_text, cast(list[object], value)))
     return not isinstance(value, str) or history.valid_text(value)
 
 
-def scan_tree(tree):
-    counts = Counter()
-    invalid_history = False
-    invalid_state = False
+def scan_tree(tree: Path) -> None:
+    counts: Counter[str] = Counter()
+    invalid: set[str] = set()
     for path in export_files(tree):
         relative = path.relative_to(tree)
         contents = path.read_text(encoding='utf-8', errors='replace')
         counts.update(name for name, _ in history.scan(str(relative)))
         counts.update(name for name, _ in history.scan_file(contents))
-        if relative.parts[0] == 'history':
-            try:
-                for item in history.day_records(contents):
-                    if not history.safe_record_fields(item):
-                        invalid_history = True
-            except ValueError:
-                invalid_history = True
-        else:
-            try:
-                if not safe_state_text(json.loads(contents, parse_constant=invalid_constant)):
-                    invalid_state = True
-            except ValueError:
-                invalid_state = True
+        kind = relative.parts[0]
+        try:
+            valid = (all(map(history.safe_record_fields, history.day_records(contents))) if kind == 'history'
+                     else safe_state_text(cast(object, json.loads(contents, parse_constant=invalid_constant))))
+        except ValueError:
+            valid = False
+        if not valid:
+            invalid.add(kind)
     print('redaction scan: %d matches' % sum(counts.values()))
     for name, count in sorted(counts.items()):
         print('redaction scan class %s: %d' % (name, count))
     if counts:
         raise Refused('export privacy scan failed')
-    if invalid_state:
+    if 'state' in invalid:
         raise Refused('invalid text or JSON in exported state')
-    if invalid_history:
+    if 'history' in invalid:
         raise Refused('unsupported history record schema; use a fresh export target')
 
 
-def summary(per_day, skipped):
-    for day, (count, size) in sorted(per_day.items()):
-        print('%s records=%d bytes=%d' % (day, count, size))
-    if skipped:
-        print('records skipped (day file full): %d' % skipped)
+def update_export(repo: Path, cfg: Settings, now: datetime, days: Sequence[str], refresh: bool,
+                  gate_config: Iterable[str] | None, home: str | Path | None) -> bool:
+    export_files(repo)
+    config = site()
+    projs = [cast(Project, cast(object, dict(row, project=name))) for name, row in sorted(config.enrolled().items())
+             if Path(row['checkout']).is_dir()]
+    roots = [proj['checkout'] for proj in projs]
+    counts: Counter[str] = Counter()
+    wanted, since = set(days), days[0] + 'T00:00:00Z'
+    stores = gate_stores(cfg, gate_config)
+    sources = {'landings': partial(landings, projs, roots, counts, since, wanted, refresh, stores),
+               'batches': partial(batches, projs, roots, counts), 'deploys': partial(deploys, cfg, roots)}
+    records = [item for kind in cfg['include'] if kind in sources for item in sources[kind]()
+               if cast(str, item['at'])[:10] in wanted]
+    print('history test names hashed: %d, wrong type: %d' % (counts['test names hashed'], counts['wrong type']))
+    copies = (state_copies(cfg, roots, home or config.REAL_HOME, now, gate_stores(cfg, gate_config))
+              if 'state' in cfg['include'] else {})
+    try:
+        write_tree(repo, records, copies)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise Refused('invalid or unsupported history record schema') from None
+    scan_tree(repo)
+    return commit(repo, days)
 
 
-def sync(cfg, now, out=None, visibility=github_visibility, gate_config=None, home=None):
-    """One run; the exit code. `out`: a dry run into that local repository."""
-    if cfg.get('enabled') is not True and out is None:
+def sync(cfg: Settings, now: datetime, out: Path | str | None = None,
+         visibility: Callable[[str | None], int | str] = github_visibility,
+         gate_config: Iterable[str] | None = None, home: Path | str | None = None) -> int:
+    enabled = cfg.get('enabled') is True
+    if not enabled and out is None:
         print('history sync is off')
         return 0
     days = window(now, cfg['days'])
@@ -564,45 +544,31 @@ def sync(cfg, now, out=None, visibility=github_visibility, gate_config=None, hom
     env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
     try:
         expected_id = cfg.get('repository_id')
-        if cfg.get('enabled') is True and (type(expected_id) is not int or expected_id < 1):
+        if enabled and (type(expected_id) is not int or expected_id < 1):
             raise Refused('history_sync.repository_id must be a positive integer when enabled')
         repo = Path(out) if out is not None else Path(cfg['work_dir']) / 'repo'
-        url = cfg.get('repository') if out is None else None
-        if out is None and check_private(url, visibility) != expected_id:
+        url = cfg.get('repository')
+        repo_id = cast(int, expected_id) if out is None else None
+        if repo_id is not None and check_private(url, visibility) != repo_id:
             raise Refused('GitHub repository ID does not match history_sync.repository_id')
-        with managed_repo(repo, expected_id if out is None else None, cfg.get('work_marker', WORK_MARKER)):
-            if out is None:
-                if 'origin' in git(repo, 'remote').splitlines():
-                    git(repo, 'remote', 'set-url', 'origin', url)
-                else:
-                    git(repo, 'remote', 'add', 'origin', url)
+        with managed_repo(repo, repo_id, cfg.get('work_marker', WORK_MARKER)):
+            base = 'refs/heads/' + branch
+            remote = cast(str, url)
+            if repo_id is not None:
+                remote_action = 'set-url' if 'origin' in git(repo, 'remote').splitlines() else 'add'
+                git(repo, 'remote', remote_action, 'origin', remote)
                 git(repo, *NETWORK, 'fetch', '--quiet', '--prune', 'origin', env=env)
-                reset(repo, branch, 'refs/remotes/origin/' + branch)
-            else:
-                reset(repo, branch, 'refs/heads/' + branch)
-            export_files(repo)
-            records, roots = collect(cfg, days, gate_config, refresh=out is None)
-            copies, state_skipped = (state_copies(cfg, roots, home or site().REAL_HOME, now, gate_config)
-                                     if 'state' in cfg['include'] else ({}, []))
-            if state_skipped:
-                for reason in state_skipped:
-                    print('state file skipped: ' + reason, file=sys.stderr)
-                raise Refused('one or more configured state files could not be copied')
-            try:
-                per_day, skipped = write_tree(repo, records, copies)
-            except (AttributeError, KeyError, TypeError, ValueError):
-                raise Refused('invalid or unsupported history record schema') from None
-            summary(per_day, skipped)
-            scan_tree(repo)
-            changed = commit(repo, days)
-            if out is not None:
+                base = 'refs/remotes/origin/' + branch
+            reset(repo, branch, base)
+            changed = update_export(repo, cfg, now, days, repo_id is not None, gate_config, home)
+            if repo_id is None:
                 return 0
             if not changed:
                 print('history sync: no change')
                 return 0
-            if check_private(url, visibility) != expected_id:
+            if check_private(url, visibility) != repo_id:
                 raise Refused('GitHub repository ID changed before push')
-            git(repo, *NETWORK, 'push', '--quiet', '--', url, 'HEAD:refs/heads/' + branch, env=env)
+            git(repo, *NETWORK, 'push', '--quiet', '--', remote, 'HEAD:refs/heads/' + branch, env=env)
             print('history sync: pushed %s..%s' % (days[0], days[-1]))
             return 0
     except Refused as error:
@@ -614,25 +580,28 @@ def sync(cfg, now, out=None, visibility=github_visibility, gate_config=None, hom
         return 1
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=['run'])
     parser.add_argument('--now', help='the time of the run (ISO); default: now')
     parser.add_argument('--dry-run', action='store_true', help='write into --out only: no destination remote or source fetch')
     parser.add_argument('--out', help='the local Git repository of a dry run')
     args = parser.parse_args(argv)
-    if args.dry_run != bool(args.out):
+    out = cast(Optional[str], args.out)
+    stamp = cast(Optional[str], args.now)
+    if cast(bool, args.dry_run) != bool(out):
         parser.error('--dry-run and --out go together')
     try:
-        cfg = settings()
+        config = site()
+        cfg = settings(config)
     except (KeyError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 2
-    os.environ['HOME'] = gate_home()      # git and gh inherit it
-    now = datetime.fromisoformat(args.now.replace('Z', '+00:00')) if args.now else datetime.now(timezone.utc)
+    os.environ['HOME'] = config.gate_home()
+    now = datetime.fromisoformat(stamp.replace('Z', '+00:00')) if stamp else datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    return sync(cfg, now, args.out)
+    return sync(cfg, now, out)
 
 
 if __name__ == '__main__':

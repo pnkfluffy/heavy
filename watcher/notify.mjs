@@ -1,6 +1,6 @@
 // Alerts through one interface, the watcher's form of router/notify.py: send(channel, text, target) -> receipt
 // {delivered, adapter, channel, detail, error}. channel "event" is a logged event, "direct" a direct message to the
-// owner. A failure is a receipt with delivered false (error holds the cause), never a throw; a wrong channel throws.
+// configured recipient. A failure is a receipt with delivered false (error holds the cause), never a throw; a wrong channel throws.
 //
 // Adapters:
 //   stdout   one JSON line {channel, target, text} on standard output

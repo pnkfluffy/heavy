@@ -1,9 +1,9 @@
 # The repository and branch that hold the queue source (read by deploy.sh). Copy to deploy.conf.
 ORIGIN=https://github.com/example/ciq.git
 SOURCE_REF=refs/heads/main
-# Rule budget gate of deploy.sh: enforce since step 5 (waivers: policy rules.<id>.waiver with an end time).
-# Replay the latest 30 minutes and the saved peaks. The gate rejects unfit starts and start counts below the floors
-# in ciq_compare.compare_starts.
+# Set an expiry time for each policy waiver in rules.<id>.waiver.
+# Replay requires a separate comparison tool. It checks the latest 30 minutes and saved peaks.
+# The gate rejects starts that do not fit and counts below the configured minimum.
 # enforce | warn | off; CIQ_REPLAY_GATE overrides it for one deploy.
 REPLAY_GATE=enforce
 # Hosts whose heavy imports a CIQ client: ssh aliases, separated by spaces (deploy.sh ships each release there).

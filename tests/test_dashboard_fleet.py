@@ -25,10 +25,12 @@ os.environ["HEAVY_HOME"] = home
 def note(event, args):
     if event == "open" and isinstance(args[0], (str, bytes)):
         os.write(trail, b"open " + os.fsencode(args[0]) + b"\\n")
+    elif event == "socket.gethostbyaddr" and args[0] == "127.0.0.1":
+        raise AssertionError("Loopback startup must not wait for reverse DNS")
     elif event == "socket.connect":
         os.write(trail, ("connect %r\\n" % (args[1],)).encode())
     elif event in ("subprocess.Popen", "os.exec", "os.posix_spawn", "os.spawn", "os.system"):
-        os.write(trail, ("run %r\\n" % (args,)).encode())
+        os.write(trail, ("run %s\\n" % event).encode())
 sys.addaudithook(note)
 sys.argv = sys.argv[3:]
 runpy.run_path(sys.argv[0], run_name="__main__")
@@ -51,7 +53,12 @@ class Dashboard:
 
     def __init__(self, test, home, *args):
         self.port, self.trail = free_port(), home.parent / "trail.txt"
-        env = {k: v for k, v in os.environ.items() if not k.startswith("CIF_") and k != "PORT"}
+        env = {"PYTHONPYCACHEPREFIX": str(home.parent / "bytecode"), "PATH": os.defpath, "HOME": str(home), "CIF_MACHINES": "http://127.0.0.1:1",
+               "CIF_GH": str(home / "no-gh"), "CIF_AGENT_HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1",
+               "COMPUTE_SITE_CONFIG": str(ROOT / "config/site.example.json")}
+        if "--sample" in args:
+            env["COMPUTE_SITE_CONFIG"] = str(home / ".config/compute/site.json")
+            env["CIF_ROUTING"] = str(home / ".config/compute/routing.json")
         self.proc = subprocess.Popen(
             [sys.executable, "-c", LAUNCH, str(home), str(self.trail), str(SERVER), "--port", str(self.port), *args],
             cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -187,7 +194,7 @@ class SampleIsolation(Home):
         self.assertIn("open " + str(ROOT / "examples/demo/dashboard-replay.json"), trail)
         own = re.compile(r"/config/(site|routing|system)\.json$")
         self.assertEqual([line for line in trail if line.startswith(("connect ", "run ")) or str(self.home) in line
-                          or own.search(line) or os.environ.get("COMPUTE_SITE_CONFIG", "\0") in line], [])
+                          or own.search(line)], [])
 
 
 class Rotation(Home):

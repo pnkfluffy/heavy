@@ -4,28 +4,32 @@
 then gzipped. Nothing is truncated or rewritten in place: every line stays in the inode it was appended to, and the
 readers that pin (dev, ino) finish `path.1` before they start the new `path`, as they do for any rename rotation.
 """
-import fcntl
 import gzip
 import os
 import re
 import shutil
 import time
+from collections.abc import Iterable
+from typing import Optional, TypedDict
+
+import locks
 
 _DATED = re.compile(r"\.\d{8}T\d{6}Z(\.gz)?")
+Event = TypedDict("Event", {"log": str, "rotated_to": str, "archived": Optional[str], "error": str}, total=False)
 
 
-def _siblings(path):
+def _siblings(path: str) -> list[tuple[str, str]]:
     folder, name = os.path.split(os.path.abspath(path))
     return [(entry.path, entry.name[len(name):]) for entry in os.scandir(folder)
             if entry.name.startswith(name + ".") and entry.is_file(follow_symlinks=False)]
 
 
-def archives(path):
+def archives(path: str) -> list[str]:
     """The dated archives of path, oldest first."""
     return sorted(sibling for sibling, suffix in _siblings(path) if _DATED.fullmatch(suffix))
 
 
-def rotate(path, cap_bytes):
+def rotate(path: str, cap_bytes: int) -> Optional[str]:
     """Rename path to path.1 once it is larger than cap_bytes.
 
     Returns None when path stayed, else the dated archive the old path.1 moved to ("" when there was none)."""
@@ -44,7 +48,7 @@ def rotate(path, cap_bytes):
     return dated
 
 
-def compact(path, keep_archives):
+def compact(path: str, keep_archives: int) -> None:
     """Gzip the dated archives of path, keep the newest keep_archives, and drop the temporaries of a crashed run."""
     for sibling, suffix in _siblings(path):
         if suffix.endswith(".gz.tmp") and _DATED.fullmatch(suffix[:-4]):
@@ -60,9 +64,9 @@ def compact(path, keep_archives):
         os.unlink(old)
 
 
-def newest(path, limit):
+def newest(path: str, limit: int) -> bytes:
     """The newest `limit` bytes of path.1 followed by path, from a line start, ending after the last newline."""
-    chunks = []
+    chunks: list[bytes] = []
     for name in (path, path + ".1"):
         if limit <= 0:
             break
@@ -80,21 +84,19 @@ def newest(path, limit):
     return b"".join(reversed(chunks))
 
 
-def rotate_logs(paths, cap_mb, keep_archives, lock_path):
+def rotate_logs(paths: Iterable[str], cap_mb: float, keep_archives: int, lock_path: str) -> list[Event]:
     """Rotate and compact each path under one lock. Returns one event per rotation or error ([] when another run
     holds the lock or the cap is off)."""
-    events = []
-    with open(lock_path, "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    events: list[Event] = []
+    with locks.attempt(lock_path) as lock:
+        if lock is None:
             return events
         for path in paths if cap_mb > 0 else ():
             try:
                 archived = rotate(path, int(cap_mb * 1048576))
                 compact(path, keep_archives)
                 if archived is not None:
-                    events.append(dict(log=path, rotated_to=path + ".1", archived=archived + ".gz" if archived else None))
+                    events.append(Event(log=path, rotated_to=path + ".1", archived=archived + ".gz" if archived else None))
             except OSError as error:
-                events.append(dict(log=path, error=str(error)))
+                events.append(Event(log=path, error=str(error)))
     return events

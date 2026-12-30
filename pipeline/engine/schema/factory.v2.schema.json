@@ -3,14 +3,14 @@
   "$id": "factory.v2.schema.json",
   "title": "Project CI config (.ci/factory.json), version 2",
   "description": "Project facts only: commands, checks, suites, generated files, release facts and needs. Behaviour (hosts, lanes, retries, revert mode), trust, alert topics and secrets are the factory's and the site's. A section a project leaves out takes the code default (engine/config.py with_defaults). Every object is closed. Each key's description explains it.",
-  "x-owner": "rule R075/R076",
+  "x-owner": "the CI admin",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "gate"],
   "properties": {
     "version": {"const": 2, "description": "Schema version of the file; the factory reads version 2 only (E-VERSION)."},
     "project": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,40}(?![\\s\\S])", "description": "Project name; it must equal the name the project is enrolled under, which it is when absent (E-PROJECT)."},
-    "type": {"enum": ["batch", "direct"], "description": "batch: a merge batch tests landings after the merge. direct: the merge goes to release with no merge batch.", "x-owner": "R156"},
+    "type": {"enum": ["batch", "direct"], "description": "batch: a merge batch tests landings after the merge. direct: the merge goes to release with no merge batch.", "x-owner": "the CI admin"},
     "owner": {
       "description": "Facts about who owns the project.",
       "type": "object",
@@ -28,7 +28,8 @@
         "branch": {"type": "string", "minLength": 1, "description": "The landing branch, the enrolled branch when absent; the PR gate refuses a file whose branch differs from the branch it serves."},
         "intake": {"enum": ["pull-request", "branch"], "description": "How agents hand in work: pull-request or branch."},
         "merge": {"enum": ["merge-commit", "rebase", "squash"], "description": "How a landing joins the branch. When absent, the revert planner uses the culprit's parent count and Heavy merges revert pull requests with a merge commit. Rebase landings require a manual revert."},
-        "docsOnly": {"$ref": "#/$defs/globs", "description": "Globs; a change whose every file matches one skips the gate tests step, but not the gate checks."}
+        "docsOnly": {"$ref": "#/$defs/globs", "description": "Globs; a change whose every file matches one skips the gate tests step, but not the gate checks."},
+        "autoMerge": {"type": "boolean", "description": "When enabled, the gate checks an approved PR against the current landing branch tip. A passing gate and a fresh approval receipt for this repository, PR, target branch and head commit let it report readiness. The gate does not merge the PR."}
       }
     },
     "toolchain": {
@@ -36,7 +37,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "python": {"type": "string", "pattern": "^/[^\\x00\\r\\n]+(?![\\s\\S])", "description": "Absolute path to the Python interpreter", "x-owner": "R084"},
+        "python": {"type": "string", "pattern": "^/[^\\x00\\r\\n]+(?![\\s\\S])", "description": "Absolute path to the Python interpreter", "x-owner": "the CI admin"},
         "install": {"$ref": "#/$defs/argv", "description": "Argv that installs dependencies; a step that uses installed packages or node_modules/ needs it."},
         "installKey": {"$ref": "#/$defs/paths", "description": "Repo files whose hash keys the install cache; each must exist, and installKey needs install."}
       }
@@ -66,14 +67,14 @@
           "description": "Land-kit limits for related tests from the runner query; both keys are required.",
           "type": "object",
           "additionalProperties": false,
-          "x-owner": "98064",
+          "x-owner": "the CI admin",
           "required": ["maxDistance", "budgetSeconds"],
           "properties": {
-            "maxDistance": {"type": "integer", "minimum": 0, "x-owner": "98064", "description": "Most import steps between a changed file and a related test that the land kit selects."},
-            "budgetSeconds": {"type": "number", "exclusiveMinimum": 0, "x-owner": "98064", "description": "Predicted seconds that the land kit may spend on related tests."}
+            "maxDistance": {"type": "integer", "minimum": 0, "x-owner": "the CI admin", "description": "Most import steps between a changed file and a related test that the land kit selects."},
+            "budgetSeconds": {"type": "number", "exclusiveMinimum": 0, "x-owner": "the CI admin", "description": "Predicted seconds that the land kit may spend on related tests."}
           }
         },
-        "pathTests": {"$ref": "#/$defs/pathTestRules", "x-owner": "98064", "description": "Land-kit rules; a changed path that matches an input adds the listed tests to the required set."},
+        "pathTests": {"$ref": "#/$defs/pathTestRules", "x-owner": "the CI admin", "description": "Land-kit rules; a changed path that matches an input adds the listed tests to the required set."},
         "checks": {"type": "array", "items": {"$ref": "#/$defs/gateCheck"}, "description": "Checks that the gate runs when their when matches the change."},
         "tests": {
           "description": "The gate tests step: tests selected from the changed files; a docs-only change skips it.",
@@ -83,7 +84,7 @@
           "properties": {
             "use": {"$ref": "#/$defs/id", "description": "Name of the test adapter in tests that runs the selected tests (E-USE)."},
             "select": {"$ref": "#/$defs/selector", "description": "The selector that picks the gate tests from the changed files."},
-            "fileSeconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 300, "x-owner": "R146", "description": "Seconds the gate charges for a test file that it has no timing for; the PR gate uses 5 when absent."},
+            "fileSeconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 300, "x-owner": "the CI admin", "description": "Seconds the gate charges for a test file that it has no timing for; the PR gate uses 5 when absent."},
             "maxFiles": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Most test files that the gate tests step runs; absent means no limit."},
             "seconds": {"type": "integer", "minimum": 1, "maximum": 300, "description": "Seconds reserved for the gate tests step; the gate plan adds them to the check seconds."},
             "needs": {"$ref": "#/$defs/needs", "description": "Runner capabilities that the gate tests step needs."}
@@ -111,7 +112,20 @@
       "additionalProperties": false,
       "required": ["suites"],
       "properties": {
-        "suites": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/suite"}, "description": "Test suites that the batch runs after the merge."}
+        "suites": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/suite"}, "description": "Test suites that the batch runs after the merge."},
+        "skipExceptions": {
+          "type": "array",
+          "description": "Short list of test files allowed to skip all their tests in every batch part without failing 'green without running', each with a reason.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["file", "reason"],
+            "properties": {
+              "file": {"$ref": "#/$defs/path", "description": "Repo path of the test file allowed to skip across all batch parts."},
+              "reason": {"type": "string", "minLength": 1, "description": "Why this test file is accepted when it skips all its tests in every batch part."}
+            }
+          }
+        }
       }
     },
     "lifecycle": {
@@ -160,13 +174,13 @@
     "capabilities": {
       "type": "object",
       "description": "Host capabilities that only this project needs, each with the command that probes a host for it.",
-      "x-owner": "R156",
+      "x-owner": "the CI admin",
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
         "required": ["probe"],
         "properties": {
-          "probe": {"$ref": "#/$defs/argv", "x-owner": "R156", "description": "Argv that probes a host for the capability."}
+          "probe": {"$ref": "#/$defs/argv", "x-owner": "the CI admin", "description": "Argv that probes a host for the capability."}
         }
       },
       "propertyNames": {"pattern": "^[a-z][a-z0-9-]{0,62}(?![\\s\\S])"}
@@ -205,15 +219,15 @@
         "additionalProperties": false,
         "required": ["tests", "inputs"],
         "properties": {
-          "tests": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/path"}, "x-owner": "98064", "description": "Test files that a change to any input requires; in a related-name extra, a test can be a glob."},
-          "inputs": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/glob"}, "x-owner": "98064", "description": "Globs; a changed path that matches one requires the tests."}
+          "tests": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/path"}, "x-owner": "the CI admin", "description": "Test files that a change to any input requires; in a related-name extra, a test can be a glob."},
+          "inputs": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/glob"}, "x-owner": "the CI admin", "description": "Globs; a changed path that matches one requires the tests."}
         }
       }
     },
     "argv": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
     "args": {"type": "array", "items": {"type": "string", "minLength": 1}},
     "env": {"type": "object", "additionalProperties": {"type": "string"}, "propertyNames": {"pattern": "^[A-Z_][A-Z0-9_]*(?![\\s\\S])"}},
-    "memGib": {"type": "number", "exclusiveMinimum": 0, "description": "The memory ask in GiB when the job has no history.", "x-owner": "R156"},
+    "memGib": {"type": "number", "exclusiveMinimum": 0, "description": "The memory ask in GiB when the job has no history.", "x-owner": "the CI admin"},
     "needs": {"type": "array", "uniqueItems": true, "items": {"enum": ["darwin", "linux", "browser", "git", "docker"]}},
     "when": {
       "oneOf": [
@@ -286,6 +300,13 @@
             "reads": {"$ref": "#/$defs/path", "description": "Repo file that lists the data files that each test reads."},
             "hubImporters": {"type": "integer", "minimum": 1, "description": "A file with more importers than this is a hub and selects no test by itself."}
           }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "roots"], "x-owner": "the CI admin",
+          "properties": {
+            "kind": {"const": "inputs", "description": "inputs: run every test file of the roots except one whose signed proof from a verified main run still matches the inputs it read (router/input_proofs.py)."},
+            "roots": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/path"}, "description": "Files or folders where the test files are; each must exist."}
+          }
         }
       ]
     },
@@ -298,14 +319,26 @@
         "use": {"$ref": "#/$defs/id", "description": "Name of a test adapter in tests that runs the suite."},
         "run": {"$ref": "#/$defs/args", "description": "Argv of the suite, or with use only the extra adapter arguments."},
         "timeoutSeconds": {"type": "integer", "minimum": 60, "maximum": 21600, "description": "Time limit of the suite run in seconds, 60 to 21600."},
+        "parts": {
+          "type": "object", "additionalProperties": false, "required": ["count", "run"],
+          "description": "Split the first tip attempt only. Each command prints one BATCH-PART receipt. Retry and recovery use the original run.",
+          "properties": {
+            "count": {"type": "integer", "minimum": 2, "maximum": 32, "description": "Number of jobs for this suite."},
+            "run": {"$ref": "#/$defs/argv", "description": "Part command with {n} (one-based) and {total}."}
+          }
+        },
         "needs": {"$ref": "#/$defs/needs", "description": "Runner capabilities that the suite needs."},
         "env": {"$ref": "#/$defs/env", "description": "Environment variables of the suite; factory, trust and loader variables are refused (E-FORBIDDEN)."},
-        "perHost": {"type": "integer", "minimum": 1, "description": "The most parts of this suite on one host.", "x-owner": "R156"},
+        "perHost": {"type": "integer", "minimum": 1, "description": "The most parts of this suite on one host.", "x-owner": "the CI admin"},
         "memGib": {"$ref": "#/$defs/memGib", "description": "The memory ask of the suite in GiB when it has no history."},
         "trees": {"type": "object", "additionalProperties": {"type": "string", "minLength": 1},
                   "propertyNames": {"pattern": "^\\.?[A-Za-z0-9_][A-Za-z0-9_.-]*(?![\\s\\S])"},
                   "description": "folder of the run copy -> branch of the same origin whose tip goes there; the batch tip is always at \".\": a suite of another branch belongs to that branch's own gate and batch",
-                  "x-owner": "97526"}
+                  "x-owner": "the CI admin"},
+        "when": {"$ref": "#/$defs/when", "description": "When a conditional batch suite runs: always (the default) or when a changed file matches a glob."},
+        "alwaysBeforeRelease": {"type": "boolean", "description": "true: run this conditional suite before a release head counts as green, even when no changed file matches when."},
+        "prepare": {"$ref": "#/$defs/argv", "description": "Argv run before the suite tests to build required inputs (for example a pinned archive); a non-zero exit turns the suite red, not a skip."},
+        "files": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/glob"}, "description": "Test file paths or globs belonging to this batch suite."}
       }
     },
     "generated": {

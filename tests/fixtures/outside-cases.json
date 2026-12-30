@@ -1,5 +1,5 @@
 {
- "_doc": "The contract cases of docs/OUTSIDE-RUNNERS.md. Two test suites run every case: Heavy's client against the example plug plugs/example/plug.py (block `heavy`), and each plug's own suite against the real plug code (block `plug`). Both suites pin the sha256 of this file; each suite fails when a case has no handler.",
+ "_doc": "Outside runner contract cases. Two test suites run every case: Heavy's client against the example plug plugs/example/plug.py (block `heavy`), and each plug's own suite against the real plug code (block `plug`). Both suites pin the sha256 of this file; each suite fails when a case has no handler.",
  "v": 1,
  "cases": [
   {"id": "absent",
@@ -70,6 +70,9 @@
    "plug": "A quote that names root, output_root or files gets the same answer as one without them, and the plug opens none of those paths."},
   {"id": "quote_unknown_op",
    "heavy": "A plug that answers quote with {v, error: 'unknown op ...'} gives quote() None (no answer): no strike, the plug does not rest, and no offer is sent in its place.",
-   "plug": "An op the plug does not know gets one reply {v: 1, error} whose text starts with 'unknown op', and it changes no state."}
+   "plug": "An op the plug does not know gets one reply {v: 1, error} whose text starts with 'unknown op', and it changes no state."},
+  {"id": "beat_live",
+   "heavy": "A beat may carry live, the box's newest numbers (cpu_pct, mem_pct, mem_used_gb, mem_limit_gb, cpus; each a finite number >= 0). Heavy keeps the newest live, with the time it got it, in the job's running-state file. A live value that is not valid is dropped and the run goes on; a beat without live changes nothing.",
+   "plug": "During the command a beat carries the box's newest sample as live. When the read fails the beat carries live without numbers ({}) and the run goes on."}
  ]
 }

@@ -19,11 +19,11 @@ class GateHome(unittest.TestCase):
                 site.write_text(json.dumps({'paths': {'gate_home': value}}))
                 with mock.patch.dict(os.environ, {'COMPUTE_SITE_CONFIG': str(site)}):
                     sys.modules.pop('site_config', None)
-                    self.assertEqual(pr_gate.gate_home(), expected)
+                    self.assertEqual(pr_gate.site_config.gate_home(), expected)
             sys.modules.pop('site_config', None)
 
     def test_main_sets_home_before_any_command(self):
-        with mock.patch.object(pr_gate, 'gate_home', return_value='/gate/home'), \
+        with mock.patch.object(pr_gate.site_config, 'gate_home', return_value='/gate/home'), \
                 mock.patch.dict(os.environ, {'HOME': '/elsewhere'}), \
                 mock.patch.object(pr_gate, 'find', side_effect=lambda store, ref: (os.environ['HOME'], None)), \
                 mock.patch.object(pr_gate, 'Store') as store, \

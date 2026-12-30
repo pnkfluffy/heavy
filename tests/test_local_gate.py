@@ -33,8 +33,10 @@ def killpg(pid, number):
 
 os.killpg = killpg
 """ + GATE
-HEAVY = """import os, sys
+HEAVY = """import os, pwd, sys
 home = sys.argv[1]
+row = pwd.getpwuid(os.getuid())
+pwd.getpwuid = lambda uid: pwd.struct_passwd((*row[:5], home, row[6]))
 os.environ["HEAVY_HOME"] = home
 sys.path.insert(0, sys.argv[2])
 import heavy
@@ -184,6 +186,36 @@ class Gate(Tree):
                                       "os.killpg = lambda pid, number: (term(pid, number), number == signal.SIGTERM "
                                       "and signal.raise_signal(signal.SIGINT));"), 0)
 
+    def test_interrupt_during_stop_reaps_the_child_before_propagating_the_exit(self):
+        script = """
+import os, signal, subprocess, sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import local_gate
+
+killpg = os.killpg
+def interrupt(pid, sig):
+    if sig == signal.SIGTERM:
+        raise SystemExit(130)
+    killpg(pid, sig)
+
+with subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"], start_new_session=True) as child:
+    with patch.object(os, "killpg", interrupt):
+        try:
+            local_gate.stop(child)
+        except SystemExit as error:
+            assert error.code == 130
+        else:
+            raise AssertionError("lost the interrupt")
+    try:
+        os.waitpid(child.pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    else:
+        raise AssertionError("gate did not reap its check")
+"""
+        self.ran([sys.executable, "-c", script, ROUTER], 0, None)
+
     def test_an_interrupt_ends_with_130_where_an_ended_group_answers_eperm_as_on_macos(self):
         self.project(check("plain", "echo $$ > pid; exec sleep 30"))
         gate = subprocess.Popen([sys.executable, "-c", ENDED_GROUP_EPERM, ROUTER], cwd=self.work, env=self.env,
@@ -206,12 +238,20 @@ class Gate(Tree):
                 self.assertEqual(os.listdir(self.work), [".ci"])
 
     def test_a_check_that_passes_over_its_planned_seconds_is_not_stopped_and_says_so(self):
-        self.project(check("slow", "sleep 1.2; echo finished", seconds=1))
-        lines = self.gate(code=0)
+        self.project(check("slow", "sleep 1.2; touch done; echo finished", seconds=1))
+        script = """import os, sys, types
+sys.path.insert(0, sys.argv[1])
+import local_gate
+local_gate.time = types.SimpleNamespace(monotonic=lambda: 11.2 if os.path.exists("done") else 10.0)
+sys.exit(local_gate.main([]))
+"""
+        run = self.ran([sys.executable, "-c", script, ROUTER], 0, None)
+        self.assertEqual(run.stderr, "")
+        lines = run.stdout.splitlines()
         self.assertIn("finished", lines)
-        self.assertRegex(lines[3], r"^\[1/1\] slow: passed in 1\.\d s, over its planned 1 s \(gate\.checks\.seconds ")
-        self.assertIn(".ci/factory.json", lines[3])
-        self.assertRegex(lines[4], r"^gate green: 1 check passed ")
+        self.assertEqual(lines[3], "[1/1] slow: passed in 1.2 s, over its planned 1 s "
+                                   "(gate.checks.seconds of this check in .ci/factory.json)")
+        self.assertEqual(lines[4], "gate green: 1 check passed in 1.2 s")
 
     def test_a_command_that_is_not_installed_fails_its_check_with_exit_127(self):
         self.project({"id": "tool", "run": ["no-such-tool-of-the-gate-test"]})

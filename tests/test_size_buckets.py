@@ -1,6 +1,4 @@
-"""the CPU charge of a job that declares HEAVY_RESERVE_CPUS uses the learned peaks of its
-own declared size once that bucket is measured. One inline wrapper (Web's thin gate) runs 1 file or 1,100 files;
-its family p90 charged every gate about 9.65 CPUs, and small gates timed out at the 20 s admission deadline."""
+"""Use peak history for the declared CPU size so large jobs do not inflate small reservations."""
 import json
 import os
 from pathlib import Path

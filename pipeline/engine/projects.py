@@ -1,17 +1,43 @@
-"""The enrolled projects: a project's row in the site file plus its own .ci/factory.json.
+"""Load an enrolled project's factory config at origin/<branch> of its checkout."""
+from __future__ import annotations
 
-The row (router/site_config.py `enrolled`) holds what the site knows: the GitHub slug, the branch, the controller
-checkout and the state folder. The file holds everything the project decides. `load` reads the file at
-origin/<branch> of the checkout.
-"""
 from dataclasses import dataclass, field
 import importlib.util
+from collections.abc import Mapping
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 import subprocess
-import sys
+from typing import Optional, Protocol, TypedDict, Union, cast
 
-from . import config
-from .tree import GitTree, TreeError
+from . import config, plans
+from .tree import GitTree, Tree, TreeError
+
+Resources = dict[str, dict[str, Union[int, float]]]
+_Enrollment = TypedDict('_Enrollment', {'github': str, 'repo_id': int, 'branch': str, 'gate_branches': list[str],
+                                        'gate': str, 'type': str, 'resources': Resources,
+                                        'handback': Optional[dict[str, object]], 'verified': Optional[str],
+                                        'checkout': str, 'state': str})
+
+
+class SiteSystem(Protocol):
+    def sibling(self, path: str) -> str | None: ...
+    def refuse_release(self, path: Path) -> None: ...
+    def write(self, path: str, edits: list[tuple[tuple[str, str], dict[str, object]]], system: bool) -> None: ...
+
+
+class Site(Protocol):
+    REAL_HOME: str
+    def gate_repos(self) -> Mapping[str, object]: ...
+    def gate_home(self) -> str: ...
+    def gate_publisher(self) -> str: ...
+    def home_path(self, key: str) -> str: ...
+    def source(self) -> str: ...
+    def system(self) -> SiteSystem: ...
+    def load(self, path: str) -> dict[str, object]: ...
+    def table(self, key: str, data: object = None) -> dict[str, object]: ...
+    def enrolled(self, data: object = None) -> dict[str, _Enrollment]: ...
+    def get(self, key: str, *, data: object = None) -> object: ...
+
 
 SITE_CONFIG = Path(__file__).resolve().parents[2] / 'router' / 'site_config.py'
 
@@ -19,10 +45,10 @@ SITE_CONFIG = Path(__file__).resolve().parents[2] / 'router' / 'site_config.py'
 class ProjectError(ValueError):
     """A project that is not enrolled, or whose file is refused. `problems` is the list config.validate gives."""
 
-    def __init__(self, name, problems):
-        self.name, self.problems = name, problems
-        super().__init__('project %s: %s' % (name, '; '.join(
-            '%s %s: %s' % (p['code'], p['at'], p['message']) for p in problems)))
+    def __init__(self, name: str, problems: list[config.Problem]) -> None:
+        self.name: str = name
+        self.problems: list[config.Problem] = problems
+        super().__init__('project %s: %s' % (name, '; '.join(config.lines(problems))))
 
 
 @dataclass(frozen=True)
@@ -34,43 +60,45 @@ class Project:
     checkout: str
     state: str
     gate: str
-    resources: dict
-    cfg: dict
+    resources: Resources
+    cfg: plans.Config
     type: str = 'batch'
-    gate_branches: list = field(default_factory=list)   # the other branches the PR gate serves
-    handback: dict = None
-    verified: str = None
+    gate_branches: list[str] = field(default_factory=list)
+    handback: dict[str, object] | None = None
+    verified: str | None = None
 
 
-def site_config():
-    spec = importlib.util.spec_from_file_location('ci_pipeline_site_config', SITE_CONFIG)
+def site_config() -> Site:
+    loader = SourceFileLoader('ci_pipeline_site_config', str(SITE_CONFIG))
+    spec = importlib.util.spec_from_file_location(loader.name, SITE_CONFIG, loader=loader)
+    if spec is None:
+        raise ImportError(f'cannot load {SITE_CONFIG}')
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    loader.exec_module(module)
+    return cast(Site, cast(object, module))
 
 
-def names(site=None):
+def names(site: object = None) -> list[str]:
     return sorted(site_config().enrolled(data=site))
 
 
-def read(name, branch, tree):
-    """The project file of `tree`, valid for the enrollment (name, branch). name None: the file names the project."""
+def read(name: str | None, branch: str, tree: Tree) -> plans.Config:
     cfg, problems = config.validate(tree, name, branch=branch)
-    if not problems and cfg['repo']['branch'] != branch:
-        problems = [config.problem('E-PROJECT', '/repo/branch',
-                                   'is "%s", the enrollment branch is "%s"' % (cfg['repo']['branch'], branch))]
-    if problems:
+    if cfg is None:
         raise ProjectError(name or tree.label, problems)
+    declared = cast(Mapping[str, object], cfg['repo'])['branch']
+    if declared != branch:
+        raise ProjectError(name or tree.label, [config.problem(
+            'E-PROJECT', '/repo/branch', f'is "{declared}", the enrollment branch is "{branch}"')])
     return cfg
 
 
-def load(name, site=None, fetch=False):
-    """fetch: update the checkout's origin branches first, so the file is the one GitHub has now."""
+def load(name: str, site: object = None, fetch: bool = False) -> Project:
     rows = site_config().enrolled(data=site)
-    if name not in rows:
+    row = rows.get(name)
+    if row is None:
         raise ProjectError(name, [config.problem('E-PROJECT', '/project', 'is not enrolled in the site file (enrolled: %s)'
                                                  % (', '.join(sorted(rows)) or 'none'))])
-    row = rows[name]
     if fetch:
         subprocess.check_output(['git', '-C', row['checkout'], 'fetch', '--quiet', '--prune', 'origin',
                                  '+refs/heads/*:refs/remotes/origin/*'], text=True, timeout=120)
@@ -79,6 +107,5 @@ def load(name, site=None, fetch=False):
     except TreeError as error:
         raise ProjectError(name, [config.problem('E-TREE', '/', str(error))])
     cfg = read(name, row['branch'], tree)
-    if 'type' not in cfg:
-        print('type-source=site project=%s type=%s' % (name, row['type']), file=sys.stderr)
-    return Project(name=name, cfg=cfg, **dict(row, type=cfg.get('type', row['type'])))
+    row['type'] = cfg['type']
+    return Project(name=name, cfg=cfg, **row)

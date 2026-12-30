@@ -1,5 +1,6 @@
 """Required Git state is separate behaviour, OFF until product canary checks."""
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -12,10 +13,14 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'router'))
+import fast_tools
 import project_git
 import heavy
 from remote import cr_remote as r
 import sys as _s, pathlib as _p; _s.path.append(str(next(d / "router" for d in _p.Path(__file__).resolve().parents if (d / "router" / "site_names.py").is_file()))); from site_names import T  # noqa: E402,E702  (real names: the site file's names)
+
+fast_tools.install()
+NO_LIVE_PROCESSES = dict(process_copy_paths=[], copy_has_process=False)    # tests/test_copy_busy.py runs the scan
 
 
 def git(path, *args):
@@ -39,28 +44,64 @@ def files_under(path):
     return result
 
 
+SEEDS = {}
+
+
+def setUpModule():
+    temp = tempfile.TemporaryDirectory()
+    SEEDS['temp'] = temp
+    base = Path(temp.name) / 'required'
+    source = base / 'source'
+    source.mkdir(parents=True)
+    git(source, 'init', '-q')
+    git(source, 'remote', 'add', 'origin', 'https://github.com/fixture/repo.git')
+    (source / 'tests').mkdir()
+    (source / 'tests/check.py').write_text('source\n')
+    (source / '.gitignore').write_text('node_modules/\ndist/\n')
+    (source / 'not-in-snapshot.txt').write_text('omitted\n')
+    git(source, 'add', '-A')
+    git(source, 'commit', '-qm', 'parent')
+    parent = git(source, 'rev-parse', 'HEAD')
+    (source / 'tests/check.py').write_text('job commit\n')
+    git(source, 'commit', '-qam', 'job')
+    (base / 'mirrors').mkdir()
+    subprocess.run(['git', 'clone', '--bare', '-q', str(source), str(base / 'mirrors/fixture__repo.git')], check=True)
+    SEEDS['required'] = base, parent, git(source, 'rev-parse', 'HEAD')
+    caller = Path(temp.name) / 'cli/caller'
+    caller.mkdir(parents=True)
+    git(caller, 'init', '-q')
+    git(caller, 'commit', '--allow-empty', '-qm', 'pinned checkout')
+    origin = caller.parent / 'fixture/repo.git'
+    origin.mkdir(parents=True)
+    git(origin, 'init', '-q', '--bare')
+    git(caller, 'remote', 'add', 'origin', str(origin))
+    git(caller, 'push', 'origin', 'HEAD:refs/heads/' + ComparisonBaseCLI.branch,
+        'HEAD:refs/heads/unrelated', 'HEAD:refs/tags/unrelated')
+    git(caller, 'update-ref', '-d', ComparisonBaseCLI.tracking_ref)
+    git(caller, 'update-ref', '-d', 'refs/remotes/origin/unrelated')
+    SEEDS['cli'] = caller.parent, git(caller, 'rev-parse', 'HEAD')
+
+
+def tearDownModule():
+    SEEDS.pop('temp').cleanup()
+
+
+def copy_seed(seed, base, config, old, new):
+    """A private copy of a module seed, its Git config naming the copy's own paths."""
+    shutil.copytree(seed, base, symlinks=True, dirs_exist_ok=True)
+    path = base / config
+    path.write_text(path.read_text().replace(str(old), str(new)))
+
+
 class RequiredGit(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.source = self.base / 'source'
-        self.source.mkdir()
-        git(self.source, 'init', '-q')
-        git(self.source, 'remote', 'add', 'origin', 'https://github.com/fixture/repo.git')
-        (self.source / 'tests').mkdir()
-        (self.source / 'tests/check.py').write_text('source\n')
-        (self.source / '.gitignore').write_text('node_modules/\ndist/\n')
-        (self.source / 'not-in-snapshot.txt').write_text('omitted\n')
-        git(self.source, 'add', '-A')
-        git(self.source, 'commit', '-qm', 'parent')
-        self.parent = git(self.source, 'rev-parse', 'HEAD')
-        (self.source / 'tests/check.py').write_text('job commit\n')
-        git(self.source, 'commit', '-qam', 'job')
-        self.sha = git(self.source, 'rev-parse', 'HEAD')
+        seed, self.parent, self.sha = SEEDS['required']
         self.mirror = self.base / 'mirrors/fixture__repo.git'
-        self.mirror.parent.mkdir()
-        subprocess.run(['git', 'clone', '--bare', '-q', str(self.source), str(self.mirror)], check=True)
+        copy_seed(seed, self.base, 'mirrors/fixture__repo.git/config', seed / 'source', self.source)
         self.wt = self.base / 'wt/copy'
         shutil.copytree(self.source, self.wt, ignore=shutil.ignore_patterns('.git'))
         (self.wt / '.heavy').mkdir()
@@ -70,9 +111,10 @@ class RequiredGit(unittest.TestCase):
         self.header = dict(job_id='fixture-one', wt_name='copy', rel_cwd='.', targets=['.'],
                            copy_hygiene=dict(mode='off', ignored='shadow', git_state='required'),
                            commit_git=dict(commit=self.sha, mirror=self.mirror.name, snapshot=False))
-        patch = mock.patch.object(r, 'BASE', str(self.base))
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (mock.patch.object(r, 'BASE', str(self.base)), *(
+                mock.patch.object(r, name, return_value=value) for name, value in NO_LIVE_PROCESSES.items())):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def manifest(self):
         (self.wt / '.heavy/manifest').write_text(json.dumps(dict(files=self.files)))
@@ -508,9 +550,13 @@ class RunnerCommitGit(unittest.TestCase):
         payload = json.dumps(dict(files=self.files)).encode() if manifest else b''
         header['manifest_len'] = len(payload)
         wrapper = "from remote import cr_remote as r; import sys; r.BASE=sys.argv[1]; r.read_node_spec=lambda *a:None; r.engines_node=lambda *a:'22'; r.resolve_node=lambda *a:'22'; r.ensure_node=lambda *a,cached_only=False:'/usr/bin'; r.cmd_run()"
+        scans = ''.join('r.%s=lambda *a,**k:%r; ' % scan for scan in NO_LIVE_PROCESSES.items())
+        wrapper = wrapper.replace("r.cmd_run()", scans + "r.cmd_run()")
         if reject_stale_node:
             wrapper = wrapper.replace("r.cmd_run()", "import os;r.read_node_spec=lambda root,cwd:(_ for _ in ()).throw(RuntimeError('stale Node spec read')) if os.path.exists(root+'/.nvmrc') else None;r.cmd_run()")
-        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / 'router'))
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / 'router'),
+                   PYTHONPYCACHEPREFIX=str(Path(SEEDS['temp'].name) / 'pycache'))
+        env.pop('PYTHONDONTWRITEBYTECODE', None)
         p = subprocess.Popen([sys.executable, '-c', wrapper, str(self.base)], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         p.stdin.write(json.dumps(header).encode() + b'\n' + payload)
@@ -732,7 +778,7 @@ class ComparisonCopyPlacement(unittest.TestCase):
         backend.git_state_requested = True
         head = 'a' * 40
         for seed in (None, {'hit': True, 'commit': 'b' * 12}):
-            with self.subTest(seed=seed), mock.patch.object(heavy, '_GATE_JOB', {}), \
+            with self.subTest(seed=seed), mock.patch.object(heavy, '_GATE_JOB', heavy.job_record.Job()), \
                     mock.patch.object(heavy, '_REF_JOB', {'facts': {'commit': head}}), \
                     mock.patch.object(backend, 'copy_in_rsync') as transfer:
                 backend.last_git_seed = seed
@@ -741,7 +787,7 @@ class ComparisonCopyPlacement(unittest.TestCase):
                 transfer.assert_not_called()
 
     def test_comparison_refusal_retries_on_another_host_before_execution(self):
-        state = dict(index=0, limit=0, failed_hosts=set(), root_job='first')
+        state = heavy.retry.Attempts(root_job='first')
         rec = dict(job='first', hard_pin=False, **{'class': 'compute'})
         refusal = heavy.RemoteRefRefused('git_base_unavailable', 'origin/dev: pack is missing')
         with mock.patch.object(heavy, '_INFRA_ATTEMPT', state), mock.patch.object(heavy, 'log_job'), \
@@ -749,7 +795,7 @@ class ComparisonCopyPlacement(unittest.TestCase):
             with self.assertRaises(heavy.InfraRetry):
                 heavy.retry_git_bases(rec, {}, 'fixture-a', refusal)
             self.assertEqual(heavy.retry_git_bases(rec, {}, 'fixture-b', refusal), 75)
-        self.assertEqual(state['failed_hosts'], {'fixture-a'})
+        self.assertEqual(state.failed_hosts, {'fixture-a'})
         self.assertFalse(rec['command_ended'])
         self.assertIn('origin/dev: pack is missing', stderr.getvalue())
 
@@ -798,14 +844,14 @@ class ComparisonCopyPlacement(unittest.TestCase):
         result = subprocess.CompletedProcess([], status, '', stderr)
         actions = mock.Mock()
         select = mock.Mock(side_effect=[('fixture', 'admitted', 1), (None, 'waiting', 0)])
-        with mock.patch.object(heavy, '_GATE_JOB', {'git_bases': True}), \
+        with mock.patch.object(heavy, '_GATE_JOB', heavy.job_record.Job({'git_bases': True})), \
                 mock.patch.object(heavy, 'gate_backend', return_value=backend), \
                 mock.patch.object(heavy, 'gate_storage_rule', return_value=storage_rule), \
                 mock.patch.object(backend, 'probe', return_value=probe), \
                 mock.patch.object(backend, '_ssh', return_value=result, side_effect=ssh_error), \
                 mock.patch.object(heavy.time, 'sleep'), \
                 mock.patch.object(heavy, 'claim_wt', return_value='copy'), \
-                mock.patch.object(heavy, 'write_json_atomic'), \
+                mock.patch.object(heavy.io_state, 'write_json'), \
                 mock.patch.object(heavy, 'release_copy_reservation'), \
                 mock.patch.object(heavy, 'mark_down') as down, \
                 mock.patch.object(heavy, 'ciq_client', actions.ciq), \
@@ -819,7 +865,7 @@ class ComparisonCopyPlacement(unittest.TestCase):
     def test_comparison_job_reserves_its_own_copy_on_an_ordinary_ssh_host(self):
         cfg = {'machines': {'fixture': {'backend': 'ssh'}}}
         backend = mock.Mock(spec=heavy.SSHBackend)
-        with mock.patch.object(heavy, '_GATE_JOB', {'git_bases': True}), \
+        with mock.patch.object(heavy, '_GATE_JOB', heavy.job_record.Job({'git_bases': True})), \
                 mock.patch.object(heavy, 'gate_backend', return_value=backend), \
                 mock.patch.object(heavy, 'claim_wt', side_effect=lambda *a, fixed, **kw: fixed or 'shared-copy'):
             result = heavy.storage_ready(lambda: ('fixture', 'admitted', 1), cfg, '/repo', 'job', None, {})
@@ -841,35 +887,26 @@ class ComparisonBaseCLI(unittest.TestCase):
         logs.start()
         self.addCleanup(logs.stop)
         self.source = base / 'caller'
-        self.source.mkdir()
-        git(self.source, 'init', '-q')
-        git(self.source, 'commit', '--allow-empty', '-qm', 'pinned checkout')
-        self.head = git(self.source, 'rev-parse', 'HEAD')
+        seed, self.head = SEEDS['cli']
         self.enrolled = {'fixture': {'github': 'fixture/repo', 'branch': self.branch}}
         self.origin = base / 'fixture/repo.git'
-        self.origin.mkdir(parents=True)
-        git(self.origin, 'init', '-q', '--bare')
-        git(self.source, 'remote', 'add', 'origin', str(self.origin))
-        git(self.source, 'push', 'origin', 'HEAD:refs/heads/' + self.branch,
-            'HEAD:refs/heads/unrelated', 'HEAD:refs/tags/unrelated')
-        git(self.source, 'update-ref', '-d', self.tracking_ref)
-        git(self.source, 'update-ref', '-d', 'refs/remotes/origin/unrelated')
+        copy_seed(seed, base, 'caller/.git/config', seed / 'fixture/repo.git', self.origin)
 
-    def where(self, *options):
+    def where(self, *options, command=('true',)):
         root = Path(__file__).resolve().parents[1]
         cfg = json.loads((root / 'config/routing.json').read_text())
         out, err = io.StringIO(), io.StringIO()
-        self.gate_job = {}
+        self.gate_job = heavy.job_record.Job()
         cwd = os.getcwd()
         os.chdir(self.source)
         try:
-            with mock.patch.object(sys, 'argv', ['heavy', 'where', *options, '--', 'true']), \
+            with mock.patch.object(sys, 'argv', ['heavy', 'where', *options, '--', *command]), \
                     mock.patch.dict(os.environ, COMPUTE_CALLER=heavy.LEGACY_OWNER), \
                     mock.patch.object(project_git.site_config, 'enrolled', return_value=self.enrolled), \
                     mock.patch.object(heavy, 'load_cfg', return_value=cfg), \
                     mock.patch.object(heavy, '_GATE_JOB', self.gate_job), \
                     mock.patch.object(heavy, '_REF_JOB', {}), \
-                    mock.patch.dict(heavy._INFRA_ATTEMPT, root_job=None), \
+                    mock.patch.object(heavy, '_INFRA_ATTEMPT', dataclasses.replace(heavy._INFRA_ATTEMPT, root_job=None)), \
                     mock.patch.object(heavy, 'storage_ready', return_value=('fixture', 'admitted', 2, None)), \
                     mock.patch.object(heavy, 'busy_snapshot', return_value=({}, None)), \
                     mock.patch.object(heavy, 'configured_requirement_failure', return_value=None), \
@@ -906,20 +943,20 @@ class ComparisonBaseCLI(unittest.TestCase):
 
     def test_comparison_probe_run_carries_no_derived_base(self):
         git(self.source, 'commit', '--allow-empty', '-qm', 'advance the base')
+        base = git(self.source, 'rev-parse', 'HEAD')
         git(self.source, 'push', 'origin', 'HEAD:refs/heads/' + self.branch)
         git(self.source, 'fetch', '-q', 'origin', '+refs/heads/' + self.branch + ':' + self.tracking_ref)
         git(self.source, 'checkout', '-q', '--detach', self.head)
-        code, out, err = self.where()
-        self.assertEqual(code, 0, err)
-        self.assertIn(self.tracking_ref, self.gate_job.get('git_bases', {}))
-        code, out, err = self.where('--probe-run')
+        command = ('git', 'status')
+        self.assertEqual(self.outside_git(command=command), ([self.tracking_ref], 'commit', self.head))
+        self.assertEqual(self.gate_job['git_bases'][self.tracking_ref], base)
+        code, out, err = self.where('--probe-run', command=command)
         self.assertEqual(code, 0, err)
         self.assertTrue(out.splitlines()[-1].startswith('fixture ('), out)
         self.assertNotIn('git_bases', self.gate_job)
 
-
-    def outside_git(self, *options):
-        code, out, err = self.where(*options)
+    def outside_git(self, *options, command=('true',)):
+        code, out, err = self.where(*options, command=command)
         self.assertEqual(code, 0, err)
         with mock.patch.object(heavy, '_GATE_JOB', self.gate_job):
             needs = heavy.outside_needs((2,))
@@ -939,10 +976,165 @@ class ComparisonBaseCLI(unittest.TestCase):
             with self.subTest(options=options):
                 self.assertEqual(self.outside_git(*options), ([self.tracking_ref], 'commit', self.head))
 
-    def test_comparison_darwin_and_default_jobs_keep_the_derived_base(self):
-        for options in ((), ('--os', 'darwin'), ('--ref', 'HEAD')):
+    def test_comparison_darwin_and_default_jobs_keep_the_derived_base_and_need_no_git_outside(self):
+        for options in ((), ('--os', 'darwin')):
+            with self.subTest(options=options):
+                self.assertEqual(self.outside_git(*options), ([self.tracking_ref], 'none', None))
+
+    def test_comparison_job_that_asks_for_git_state_needs_its_commit_outside(self):
+        self.assertEqual(self.outside_git('--ref', 'HEAD'), ([self.tracking_ref], 'commit', self.head))
+        git(self.source, 'fetch', '-q', 'origin', '+refs/heads/' + self.branch + ':' + self.tracking_ref)
+        for options in (('--ref', 'HEAD', '--git-state'), ('--ref', 'HEAD', '--git-base', 'origin/' + self.branch),
+                        ('-e', 'COMPUTE_GIT_SYNC=1')):
             with self.subTest(options=options):
                 self.assertEqual(self.outside_git(*options), ([self.tracking_ref], 'commit', self.head))
+        self.enrolled = {}
+        self.assertEqual(self.outside_git('--ref', 'HEAD', '--git-state'), ([], 'commit', self.head))
+
+    def test_comparison_command_that_names_git_needs_its_commit_outside(self):
+        for command in (('git', 'status'), ('/bin/sh', '-c', 'cd sub && git log -1'),
+                        ('git diff --name-only origin/main...HEAD | xargs -r echo',)):
+            with self.subTest(command=command):
+                self.assertEqual(self.outside_git(command=command), ([self.tracking_ref], 'commit', self.head))
+        for command in (('python3', 'tools/mutator/probe.py', 'probe-out'), ('python3', 'tests/test_commit_git.py')):
+            with self.subTest(command=command):
+                self.assertEqual(self.outside_git(command=command), ([self.tracking_ref], 'none', None))
+
+
+class PartialCloneAndPackLimit(unittest.TestCase):
+    def make_partial_clone(self, root):
+        origin = os.path.join(root, 'origin.git')
+        seed = os.path.join(root, 'seed')
+        partial = os.path.join(root, 'partial')
+        subprocess.run(['git', 'init', '--bare', '-q', origin], check=True)
+        subprocess.run(['git', '-C', origin, 'config', 'uploadpack.allowFilter', 'true'], check=True)
+        subprocess.run(['git', 'clone', '-q', origin, seed], check=True)
+        for name, text in (('a.txt', 'v1\n'), ('b.txt', 'b1\n')):
+            with open(os.path.join(seed, name), 'w') as stream:
+                stream.write(text)
+        git(seed, 'add', '.')
+        git(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'base')
+        with open(os.path.join(seed, 'a.txt'), 'w') as stream:
+            stream.write('v2\n')
+        git(seed, 'add', 'a.txt')
+        git(seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'tip')
+        git(seed, 'push', '-q', 'origin', 'HEAD:main')
+        subprocess.run(['git', 'clone', '-q', '--filter=blob:none', 'file://' + origin, partial], check=True)
+        git(partial, 'checkout', '-q', '-b', 'feat', 'origin/main')
+        with open(os.path.join(partial, 'a.txt'), 'w') as stream:
+            stream.write('v3\n')
+        git(partial, 'add', 'a.txt')
+        git(partial, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'feat')
+        return partial, git(partial, 'rev-parse', 'HEAD'), git(partial, 'rev-parse', 'origin/main~1')
+
+    def test_partial_clone_refuses_at_once_without_retry_and_repair_command_fixes_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            partial, head, base = self.make_partial_clone(td)
+            # Point origin/main back one commit so a missing blob is in base..HEAD
+            git(partial, 'update-ref', 'refs/remotes/origin/main', base)
+            # Point origin URL at an unreachable location to verify Heavy never fetches silently
+            orig_url = git(partial, 'remote', 'get-url', 'origin')
+            git(partial, 'remote', 'set-url', 'origin', 'https://invalid.local/repo.git')
+            backend = heavy.SSHBackend('fixture', {'ssh_host': 'fixture', 'base': '/remote'}, {})
+            backend.last_git_seed = {'hit': True, 'commit': head[:12], 'mirror': 'org__fixture'}
+            with self.assertRaises(heavy.NeverSyncRefused) as raised:
+                backend.stage_pinned_git(partial, 'ovl-1', head, {'refs/remotes/origin/main': base})
+            self.assertEqual(raised.exception.reason, 'git_partial_clone')
+            self.assertIn('fetch --refetch --no-filter origin', raised.exception.detail)
+            with mock.patch.object(heavy, 'retry_git_bases') as retry, mock.patch.object(heavy, 'log_job'), \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                code = heavy.reject_copy_in({}, {}, 'fixture', raised.exception, {'refs/remotes/origin/main': base})
+            self.assertEqual(code, 75)
+            retry.assert_not_called()
+            self.assertIn('fetch --refetch --no-filter origin', stderr.getvalue())
+
+            # Stripped promisor config with remaining promisor packs still refuses without retry
+            git(partial, 'config', '--unset', 'remote.origin.partialclonefilter')
+            git(partial, 'config', '--unset', 'remote.origin.promisor')
+            with self.assertRaises(heavy.NeverSyncRefused) as stripped:
+                backend.stage_pinned_git(partial, 'ovl-2', head, {'refs/remotes/origin/main': base})
+            self.assertEqual(stripped.exception.reason, 'git_partial_clone')
+            self.assertIn('fetch --refetch --no-filter origin', stripped.exception.detail)
+
+            # Running the exact repair command restores the missing objects so staging succeeds
+            git(partial, 'remote', 'set-url', 'origin', orig_url)
+            repair = heavy.git_seed_common.partial_clone_repair_command(partial)
+            subprocess.run(['/bin/sh', '-c', repair], check=True, capture_output=True)
+            git(partial, 'update-ref', 'refs/remotes/origin/main', base)
+            with mock.patch.object(backend, 'ship_git_history') as ship:
+                backend.stage_pinned_git(partial, 'ovl-3', head, {'refs/remotes/origin/main': base})
+            ship.assert_called_once()
+
+    def test_oversized_local_history_pack_refuses_at_once_without_retrying_other_hosts(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = os.path.join(td, 'repo')
+            subprocess.run(['git', 'init', '-q', repo], check=True)
+            with open(os.path.join(repo, 'big.txt'), 'w') as stream:
+                stream.write('x' * 4096)
+            git(repo, 'add', 'big.txt')
+            git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init')
+            head = git(repo, 'rev-parse', 'HEAD')
+            backend = heavy.SSHBackend('fixture', {'ssh_host': 'fixture', 'base': '/remote'}, {})
+            backend.last_git_seed = None
+            with mock.patch.object(heavy, 'GIT_BUNDLE_MAX_BYTES', 16), \
+                    self.assertRaises(heavy.NeverSyncRefused) as raised:
+                backend.stage_pinned_git(repo, 'wt-1', head, job_history=(None, 'job-1'))
+            self.assertEqual(raised.exception.reason, 'git_history_too_large')
+            self.assertIn('exceeds', raised.exception.detail)
+            with mock.patch.object(heavy, 'retry_git_bases') as retry, mock.patch.object(heavy, 'log_job'):
+                self.assertEqual(heavy.reject_copy_in({}, {}, 'fixture', raised.exception, {}), 75)
+            retry.assert_not_called()
+
+    def test_partial_clone_refuses_before_placement_without_picking_a_host(self):
+        with tempfile.TemporaryDirectory() as td:
+            partial, _, base = self.make_partial_clone(td)
+            git(partial, 'update-ref', 'refs/remotes/origin/main', base)
+            git(partial, 'remote', 'set-url', 'origin', 'https://invalid.local/repo.git')
+            log_path = os.path.join(td, 'jobs.log')
+            cfg = {
+                'machines': {'mac-a': {'ssh_host': 'mac-a', 'base': '/remote', 'os': 'darwin'}},
+                'classes': {'compute': {'prefer': ['mac-a']}},
+                'local_fallback': False,
+                'local_lane': {'enabled': False},
+            }
+            old_cwd = os.getcwd()
+            os.chdir(partial)
+            try:
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(heavy, 'DATA', td))
+                    stack.enter_context(mock.patch.object(heavy, 'LOG', log_path))
+                    stack.enter_context(mock.patch.object(heavy, 'TIMING_LOG', os.path.join(td, 'timing.log')))
+                    stack.enter_context(mock.patch.object(heavy, 'load_cfg', return_value=cfg))
+                    inplace = stack.enter_context(mock.patch.object(heavy, 'agent_inplace'))
+                    pick = stack.enter_context(mock.patch.object(heavy, 'pick_measured'))
+                    for attr in ('queue_start', 'queue_stop', 'publish_queue_identity',
+                                 'log_caller_placement', 'write_job_state', 'attempt_receipt'):
+                        stack.enter_context(mock.patch.object(heavy, attr))
+                    stack.enter_context(mock.patch.object(heavy, 'history_plan', return_value={
+                        'cost': (1, 1, 10, 0.5), 'cost_source': {}, 'reservation': 1.0,
+                        'reservation_source': 'default', 'reservation_samples': 0, 'peak_info': None,
+                        'mem_signature': None, 'mem_ask_gb': 1.0, 'mem_ask_source': 'default',
+                        'mem_ask_samples': 0, 'mem_fp_by_host': {}, 'notes': (),
+                    }))
+                    stack.enter_context(mock.patch.object(heavy.project_git, 'default_git_base', return_value='origin/main'))
+                    stack.enter_context(mock.patch.object(heavy, '_GATE_JOB', heavy.job_record.Job()))
+                    stack.enter_context(mock.patch.object(heavy, '_REF_JOB', {}))
+                    stack.enter_context(mock.patch.object(heavy, '_INFRA_ATTEMPT', heavy.retry.Attempts()))
+                    stack.enter_context(mock.patch.object(sys, 'argv', ['heavy', '--', 'true']))
+                    stderr = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                    inplace.enter.return_value = None
+                    code = heavy._main()
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(code, 75, stderr.getvalue())
+            pick.assert_not_called()
+            self.assertIn('reason=git_partial_clone', stderr.getvalue())
+            self.assertIn('fetch --refetch --no-filter origin', stderr.getvalue())
+            with open(log_path) as stream:
+                rows = [json.loads(line) for line in stream.read().splitlines() if line.strip()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['exit'], 75)
+            self.assertIn('fetch --refetch --no-filter origin', rows[0]['warning'])
 
 if __name__ == '__main__':
     unittest.main()

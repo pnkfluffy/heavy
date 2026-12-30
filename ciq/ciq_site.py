@@ -13,12 +13,23 @@ import io
 import json
 import math
 import os
+import pwd
 import re
 import shutil
 import time
 from operator import itemgetter
 
-from heavy_home import heavy_home
+def heavy_home():
+    override = (os.environ.get("HEAVY_HOME") or "").strip()
+    if override:
+        return os.path.abspath(override)
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        if not os.environ.get("HOME"):
+            raise
+        return os.path.expanduser("~")
+
 
 REAL_HOME = heavy_home()
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -58,7 +69,7 @@ def system(path):
 def agent_home():
     """The Linux host of agent work: the system file's primary host, else the site file's hosts.agent_home."""
     fleet = system(source())
-    return fleet["primary"]["host"] if fleet else get("hosts.agent_home")
+    return fleet["primary"]["host"] if fleet and "primary" in fleet else get("hosts.agent_home")
 
 
 class _Names(dict):
@@ -365,3 +376,69 @@ def maintain_journal(log, keep_bytes=JOURNAL_KEEP_BYTES, now=None):
             break
         os.unlink(path)
         total -= size
+
+
+class OutsideTest(BaseException):
+    """A test reached outside its own folder. Not an Exception: the queue ignores an OSError when it ends."""
+
+
+_TEST = {"root": None, "hits": []}        # the folder of this test process, and what it tried outside
+_TEST_EVENTS = {"os.remove": (0,), "os.rmdir": (0,), "os.mkdir": (0,), "os.chmod": (0,), "os.truncate": (0,), "os.utime": (0,),
+                "os.rename": (0, 1), "os.link": (1,), "os.symlink": (1,), "shutil.rmtree": (0,), "socket.bind": (1,)}
+
+
+def _within(path, folder):
+    path = os.path.abspath(os.fsdecode(path))
+    path = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))     # a link itself, not its target
+    return path == folder or path.startswith(folder + os.sep)
+
+
+def _test_event(event, args):
+    if event == "subprocess.Popen":
+        env = os.environ if args[3] is None else args[3]
+        paths = [env.get("CIQ_DIR") or "/no CIQ_DIR", env.get("CIQ_SOCK") or _TEST["root"]]
+    elif event == "open":
+        if not isinstance(args[2], int) or not args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+            return
+        paths = [args[0] if isinstance(args[0], int) else os.path.realpath(args[0])]
+    elif event in _TEST_EVENTS and (event == "socket.bind" or not any(isinstance(fd, int) and fd >= 0 for fd in args[1:])
+                                    or event in ("os.mkdir", "os.chmod", "os.truncate")):
+        paths = [args[i] for i in _TEST_EVENTS[event]]         # a name under a dir_fd: shutil.rmtree, checked at its root
+    else:
+        return
+    for path in paths:
+        if isinstance(path, (str, bytes, os.PathLike)) and os.fsdecode(path)[:1] != "\0" and not _within(path, _TEST["root"]) \
+                and os.fsdecode(path) not in ("/dev/null", "/dev/tty"):
+            _TEST["hits"].append("%s %s" % (event, os.fsdecode(path)))
+            raise OutsideTest("%s outside the folder of this test: %s" % (event, os.fsdecode(path)))
+
+
+def isolate_tests(parent=None):
+    """Call this in a test file before the import of a queue module, because ciq fixes BASE and SOCK at its import. The
+    process gets one folder of its own for CIQ_DIR and for tempfile. A write, delete, rename or bind outside it raises,
+    and so does a child whose CIQ_DIR or CIQ_SOCK is outside. The process then exits 1, also when the queue caught it."""
+    import atexit, sys, tempfile
+    if _TEST["root"] is None:
+        root = os.path.realpath(tempfile.mkdtemp(prefix="ciq-", dir=parent or os.environ.pop("CIQ_TEST_PARENT", "/tmp")))
+        tempfile.tempdir = _TEST["root"] = root
+        os.environ.update(CIQ_DIR=os.path.join(root, "base"), CIQ_HEAVY_STATE=os.path.join(root, "queue-state"), TMPDIR=root)
+        os.environ.pop("CIQ_SOCK", None)
+        os.mkdir(os.environ["CIQ_DIR"], 0o700)
+        sys.dont_write_bytecode = True
+
+        def end():
+            shutil.rmtree(root, True)
+            if _TEST["hits"]:
+                sys.stdout.flush()
+                sys.stderr.write("OUTSIDE THE TEST FOLDER:\n  %s\n" % "\n  ".join(sorted(set(_TEST["hits"]))))
+                sys.stderr.flush()
+                os._exit(1)
+        atexit.register(end)
+        sys.addaudithook(_test_event)
+    live = os.path.realpath(os.path.join(REAL_HOME, ".local", "share", "ciq"))
+    for name, module in list(sys.modules.items()):
+        if os.path.dirname(os.path.realpath(getattr(module, "__file__", None) or "/")) == HERE and not name.startswith("test"):
+            for key, value in list(vars(module).items()):
+                if isinstance(value, str) and os.path.isabs(value) and _within(os.path.realpath(value), live):
+                    raise OutsideTest("%s.%s is %s: import it after ciq_site.isolate_tests()" % (name, key, value))
+    return _TEST["root"]

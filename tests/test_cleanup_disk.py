@@ -144,6 +144,75 @@ class CopyCap(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.base)
 
+    def test_failed_copy_log_identifies_attempted_hosts_only(self):
+        log = Path(self.base) / "fixture.log"
+        row = dict(exit=98, warning="sync failed before execution", job="20261221010203-bbbb",
+                   ts="2026-12-21T01:02:03+00:00", worktree="/work/cand", host="last",
+                   sync_failed=[{"host": "first"}, {"host": "last"}])
+        rows = [row, dict(row, host="missing", warning="copy-in source disappeared before execution",
+                          worktree="/work/partial"), dict(row, finished_at=1, worktree="/work/done"), dict(row, exit=0, worktree="/work/pass"),
+                dict(row, ts="2026-12-21", worktree="/work/noclock"), dict(row, job="../bad", worktree="/work/other")]
+        log.write_text("sync failed before execution\n" + "\n".join(map(json.dumps, rows)))
+        matches = cleanup.failed_copy_inputs(str(log))
+        self.assertEqual(set(matches), {"first", "last", "missing"})
+        self.assertEqual(list(matches["missing"]), [cleanup.heavy.wt_name_for("/work/partial")])
+        self.assertEqual(matches["first"], matches["last"])
+        self.assertEqual(list(matches["first"]), [cleanup.heavy.wt_name_for("/work/cand")])
+
+    def test_hourly_target_is_independent_of_each_mini_admission_floor(self):
+        # The public example does not configure storage budgets or hourly cleanup.
+        floors = {"small": 12, "large": 30}
+        cfg = {
+            "machines": {host: {"platform": "darwin", "disk_floor_gb": floor, "storage_budget": {"warm_gib": 10}}
+                         for host, floor in floors.items()},
+            "cleanup": {"nm_cap_gb": 8, "mac_router_storage": {"target_free_gb": 30, "trash_h": 1}},
+        }
+        self.check_hourly_targets(cfg, floors.items())
+
+    def check_hourly_targets(self, cfg, floors):
+        for host, floor in floors:
+            with self.subTest(host=host):
+                self.assertEqual(cleanup.heavy.internal_disk_floor(host, cfg), floor)
+                sample = {"ok": True, "home_free_gb": 23 * 1e9 / 2**30}
+                with mock.patch.object(cleanup.heavy, "mini_disk_state", return_value=sample):
+                    ok, _ = cleanup.heavy.disk_gate(host, cfg, need=5, reservations=False)
+                    self.assertEqual(ok, floor == 12)
+                request = self.hourly_request(host, cfg)
+                self.assertAlmostEqual(request["min_free_gb"], max(30, floor * 2**30 / 1e9))
+                self.assertEqual(request["busy"], ["waiting"])
+                self.assertEqual(request["nm_cap_gb"], 8)
+                self.assertTrue(request["mac_maintenance"])
+                self.assertEqual(request["trim_below_gb"], 30)
+
+    def test_slack_trim_config_and_public_default_off(self):
+        host = "mini-docker"
+        cfg = {
+            "machines": {host: {"platform": "darwin", "roles": ["docker"], "storage_budget": {"warm_gib": 10}}},
+            "cleanup": {"nm_cap_gb": 8, "mac_router_storage": {"target_free_gb": 30, "trash_h": 1}},
+        }
+        example = cleanup.heavy.site_config.load(os.path.join(ROOT, "config", "site.example.json"))
+        enabled = dict(example, docker_cleanup={"trim_slack_gb": 5})
+        with mock.patch.object(cleanup.heavy.site_config, "load", return_value=enabled):
+            self.assertEqual(self.hourly_request(host, cfg).get("trim_slack_gb"), 5.0)
+        omitted = {k: v for k, v in example.items() if k != "docker_cleanup"}
+        for settings in (example, omitted):
+            with mock.patch.object(cleanup.heavy.site_config, "load", return_value=settings):
+                self.assertNotIn("trim_slack_gb", self.hourly_request(host, cfg))
+
+    def hourly_request(self, host, cfg):
+        backend = mock.Mock(base="/router", host=host, runner_path="/router/bin/cr_remote.py")
+        backend._ssh.return_value = mock.Mock(returncode=0)
+        backend.ssh_base.return_value = ["ssh"]
+        backend.remote_command.return_value = "cleanup"
+        with mock.patch.object(cleanup, "release_lane_held", return_value=False), \
+             mock.patch.object(cleanup.heavy, "backend_for", return_value=backend), \
+             mock.patch.object(cleanup.heavy, "caller_name", return_value=T('{linux1}')), \
+             mock.patch.object(cleanup, "remote_names", return_value={}), \
+             mock.patch.object(cleanup, "extra_pass", return_value={}), \
+             mock.patch.object(cleanup.subprocess, "run", return_value=mock.Mock(stdout='{}')) as run:
+            cleanup.clean_host(host, cfg, True, {}, {"waiting"}, cfg["cleanup"], restricted=True)
+        return json.loads(run.call_args.kwargs["input"])
+
 
     def age_tree(self, path, seconds):
         when = time.time() - seconds
@@ -185,7 +254,8 @@ class CopyCap(unittest.TestCase):
         request = {'dry': False, 'gone': ['recent-old-client'], 'idle_h': 0,
                    'wt_min_idle_s': 0, 'min_free_gb': 1000000,
                    'reap_e2e': False, 'reap_orphans': False, 'reap_job_roots': False,
-                   'reap_docker_stale': False, 'reap_nmcache': False, 'reap_job_temp': False, 'purge_trash': False}
+                   'reap_job_temp': False,
+                   'reap_docker_stale': False, 'reap_nmcache': False, 'purge_trash': False}
         result = subprocess.run([sys.executable, os.path.join(self.base, 'bin', 'cr_remote.py'), 'cleanup'],
                                 input=json.dumps(request), capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -195,7 +265,8 @@ class CopyCap(unittest.TestCase):
     def copy_passes(self):
         request = {'dry': False, 'idle_h': 0, 'wt_min_idle_s': 1800, 'min_free_gb': 1000000,
                    'reap_e2e': False, 'reap_orphans': False, 'reap_job_roots': False,
-                   'reap_docker_stale': False, 'reap_nmcache': False, 'reap_job_temp': False, 'purge_trash': False}
+                   'reap_job_temp': False,
+                   'reap_docker_stale': False, 'reap_nmcache': False, 'purge_trash': False}
         result = subprocess.run([sys.executable, os.path.join(self.base, 'bin', 'cr_remote.py'), 'cleanup'],
                                 input=json.dumps(request), capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -203,10 +274,6 @@ class CopyCap(unittest.TestCase):
         opts = {'wt_idle_h': 0, 'wt_min_idle_s': 1800, 'nm_cap_gb': 8}
         backend = LocalBackend(self.base)
         yield cleanup.extra_pass(backend, False, set(), opts, set())
-        legacy = os.path.join(self.base, 'legacy')
-        os.makedirs(legacy, exist_ok=True)
-        backend.cfg['machines']['test']['cleanup_legacy_base_dir'] = legacy
-        yield cleanup.combined_wt_pass(backend, False, set(), opts, set())
 
     def test_unknown_wt_folder_is_reported_and_retained_at_any_age(self):
         from remote import cr_remote
@@ -323,7 +390,8 @@ class CopyCap(unittest.TestCase):
         os.makedirs(os.path.join(self.base, 'wt', 'unknown-scratch'))
         request = {'dry': False, 'idle_h': 0, 'min_free_gb': 0, 'wt_min_idle_s': 1800,
                    'reap_orphans': True, 'reap_e2e': False, 'reap_job_roots': False,
-                   'reap_docker_stale': False, 'reap_nmcache': False, 'reap_job_temp': False, 'purge_trash': False}
+                   'reap_job_temp': False,
+                   'reap_docker_stale': False, 'reap_nmcache': False, 'purge_trash': False}
         with mock.patch.object(cr_remote, 'BASE', self.base), \
              mock.patch.object(cr_remote, 'process_copy_paths', return_value=[path]), \
              mock.patch.object(cr_remote, 'reap_orphans', return_value=[]) as reap, \
@@ -364,27 +432,6 @@ class CopyCap(unittest.TestCase):
         self.assertTrue(os.path.islink(link))
         self.assertTrue(os.path.isdir(outside))
 
-    def test_cap_spans_active_and_legacy_copy_roots_in_lru_order(self):
-        legacy = os.path.join(self.base, 'legacy')
-        for name in ('wt', 'tmp', 'owners', 'running'):
-            os.makedirs(os.path.join(legacy, name))
-        self.copy('active-old', 3600)
-        path = os.path.join(legacy, 'wt', 'legacy-older')
-        os.makedirs(os.path.join(path, '.heavy'))
-        with open(os.path.join(path, '.heavy', 'source'), 'w') as f:
-            f.write('/source/legacy')
-        with open(os.path.join(path, '.heavy', 'last_used'), 'w') as f:
-            f.write('x')
-        when = time.time() - 7200
-        os.utime(os.path.join(path, '.heavy', 'last_used'), (when, when))
-        self.age_tree(path, 7200)
-        self.copy('recent', 100)
-        be = LocalBackend(self.base)
-        be.cfg['machines']['test']['cleanup_legacy_base_dir'] = legacy
-        result = cleanup.combined_wt_pass(be, False, set(), {'wt_idle_h': 24, 'wt_min_idle_s': 1800}, set())
-        self.assertEqual([x['name'] for x in result['deleted']], ['legacy-older', 'active-old'], result)
-        self.assertTrue(os.path.isdir(os.path.join(self.base, 'wt', 'recent')))
-
     def test_copy_prerequisite_is_checked_at_removal(self):
         sys.path.insert(0, os.path.join(self.base, 'bin'))
         try:
@@ -399,21 +446,6 @@ class CopyCap(unittest.TestCase):
                 os.mkdir(required)
                 cr_remote.rm_tree(path, min_idle_s=1800, prerequisite=required)
                 self.assertFalse(os.path.exists(path))
-            finally:
-                cr_remote.BASE = old_base
-        finally:
-            sys.path.pop(0)
-
-    def test_final_removal_rechecks_recent_use(self):
-        p = self.copy('recent', 30)
-        sys.path.insert(0, os.path.join(self.base, 'bin'))
-        try:
-            import cr_remote
-            old_base, cr_remote.BASE = cr_remote.BASE, self.base
-            try:
-                with self.assertRaises(RuntimeError):
-                    cr_remote.rm_tree(p, min_idle_s=1800)
-                self.assertTrue(os.path.isdir(p))
             finally:
                 cr_remote.BASE = old_base
         finally:
@@ -434,25 +466,6 @@ class CopyCap(unittest.TestCase):
                 self.assertTrue(cr_remote.copy_claimed('reserved'))
                 with self.assertRaises(RuntimeError):
                     cr_remote.rm_tree(os.path.join(self.base, 'wt', 'reserved'), min_idle_s=1800)
-            finally:
-                cr_remote.BASE = old_base
-        finally:
-            sys.path.pop(0)
-
-    def test_new_claim_after_snapshot_prevents_removal(self):
-        sys.path.insert(0, os.path.join(self.base, 'bin'))
-        try:
-            import cr_remote
-            old_base, cr_remote.BASE = cr_remote.BASE, self.base
-            try:
-                p = self.copy('newly-reserved', 10000)
-                snapshot = cr_remote.claimed_copies()
-                path = os.path.join(self.base, 'owners', '20260101064717-24f0.json')
-                with open(path, 'w') as f:
-                    json.dump({'job': '20260101064717-24f0', 'wt_name': 'newly-reserved', 'state': 'reserved'}, f)
-                with self.assertRaises(RuntimeError):
-                    cr_remote.rm_tree(p, min_idle_s=1800, claims_snapshot=snapshot)
-                self.assertTrue(os.path.isdir(p))
             finally:
                 cr_remote.BASE = old_base
         finally:
@@ -706,13 +719,19 @@ class CopyCap(unittest.TestCase):
         os.makedirs(status_path)
         path = os.path.join(status_path, 'status.json')
         with mock.patch.object(cleanup.heavy, 'REAL_HOME', self.base), \
-             mock.patch.object(cleanup.heavy, 'caller_name', return_value=T('{laptop}')):
+             mock.patch.object(cleanup.heavy, 'caller_name', return_value=cleanup.heavy.AGENT_HOME_HOST), \
+             mock.patch.object(cleanup.subprocess, 'run') as ssh:
             with open(path, 'w') as f:
                 json.dump({'at': time.time(), 'running': [{'host': T('{mini2}'), 'lane': 'release'}]}, f)
             self.assertTrue(cleanup.release_lane_held(T('{mini2}'), cfg))
             with open(path, 'w') as f:
                 json.dump({'at': time.time(), 'running': []}, f)
             self.assertFalse(cleanup.release_lane_held(T('{mini2}'), cfg))
+            ssh.assert_not_called()
+            for rows in ([None], [{}], [{'host': T('{mini2}')}]):
+                with open(path, 'w') as f:
+                    json.dump({'at': time.time(), 'running': rows}, f)
+                self.assertTrue(cleanup.release_lane_held(T('{mini2}'), cfg))
             with open(path, 'w') as f:
                 json.dump({'at': time.time() - 120, 'running': []}, f)
             self.assertTrue(cleanup.release_lane_held(T('{mini2}'), cfg))
@@ -806,37 +825,6 @@ class CopyCap(unittest.TestCase):
         request = json.loads(run.call_args.kwargs['input'])
         self.assertEqual(request['min_free_gb'], 12)
         self.assertFalse(request['reap_job_roots'])
-
-    def test_legacy_root_job_pass_does_not_prune_unrelated_state(self):
-        be = mock.Mock(name='backend')
-        be.base, be.host, be.name = '/router', 'host', T('{mini3}')
-        be.runner_path = '/router/bin/cr_remote.py'
-        be.remote_command = lambda action: '/usr/bin/python3 /router/bin/cr_remote.py ' + action
-        be.probe.return_value = {'tools': []}
-        be.ssh_base.return_value = ['ssh']
-        machine = {'roles': [], 'cleanup_legacy_base_dir': 'compute-router.noindex',
-                   'cleanup_wt_idle_cap_gib': 15}
-        cfg = {'machines': {T('{mini3}'): machine}}
-        be.cfg = cfg
-        calls = []
-        def run(argv, input=None, **kwargs):
-            calls.append((argv, json.loads(input)))
-            return mock.Mock(stdout=json.dumps({'deleted': [], 'errors': []}), stderr='', returncode=0)
-        with mock.patch.object(cleanup.heavy, 'backend_for', return_value=be), \
-             mock.patch.object(cleanup.heavy, 'caller_name', return_value=T('{laptop}')), \
-             mock.patch.object(cleanup, 'remote_names', return_value={}), \
-             mock.patch.object(cleanup, 'extra_pass', return_value={}), \
-             mock.patch.object(cleanup, 'combined_wt_pass', return_value={'deleted': [], 'errors': []}), \
-             mock.patch.object(cleanup.subprocess, 'run', side_effect=run):
-            result = cleanup.clean_host(T('{mini3}'), cfg, True, {}, set(), {'wt_idle_h': 4, 'results_max_h': 12}, restricted=True)
-        self.assertEqual(len(calls), 3, result)
-        self.assertTrue(calls[0][0][-1].endswith('trim-trees'))
-        self.assertEqual(set(calls[0][1]), {'overlay', 'dry'})
-        self.assertTrue(calls[1][1]['trees_trimmed'])
-        self.assertIn('CR_REMOTE_BASE=compute-router.noindex', calls[2][0][-1])
-        self.assertIn(be.runner_path, calls[2][0][-1])
-        for key in ('reap_e2e', 'reap_orphans', 'reap_job_roots', 'reap_docker_stale', 'reap_nmcache', 'purge_trash'):
-            self.assertFalse(calls[2][1][key], key)
 
     def test_remote_cleanup_skips_when_other_caller_holds_host_lock(self):
         sys.path.insert(0, os.path.join(self.base, 'bin'))

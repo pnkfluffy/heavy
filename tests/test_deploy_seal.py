@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 from deploy_sandbox import ARGS, NEW, OLD, host, load_deploy, write_tree
 
@@ -59,6 +60,19 @@ class SealTest(unittest.TestCase):
 
     def build(self):
         return deploy.build_release(C, self.tree, self.releases)[0]
+
+    def test_receiver_refuses_uncompilable_source_before_publishing_or_switching(self):
+        self.box.enroll()
+        shipped = write_tree(self.box.root / 'shipped', self.box.trees[NEW])
+        (shipped / 'router/n.py').write_text('N =\n')
+        with mock.patch.object(deploy, 'REPO', shipped):
+            with self.assertRaisesRegex(OSError, 'compile'):
+                self.box.run(deploy.receive, NEW, deploy.release_hash(shipped))
+            self.assertFalse((self.releases / NEW).exists())
+            self.assertEqual(self.box.state(), 'OLD-OK')
+            write_tree(shipped, self.box.trees[NEW])
+            self.assertEqual(self.box.run(deploy.receive, NEW, deploy.release_hash(shipped)), 0)
+            self.assertEqual(self.box.state(), 'NEW-OK')
 
     def test_the_release_hash_that_a_receiving_host_checks_covers_every_source_file(self):
         tested = deploy.release_hash(self.tree)
@@ -119,6 +133,17 @@ class SealTest(unittest.TestCase):
         change_plug(release)
         with self.assertRaisesRegex(deploy.DeployError, 'differ from commit'):
             self.build()
+
+    def test_compilation_failure_leaves_the_old_release_metadata_unsealed(self):
+        release = self.build()
+        for tree in (self.tree, release):
+            (tree / 'router/m.py').write_text('def broken(\n')
+        self.as_before_the_seal(release, C)
+        metadata = release / 'DEPLOY.json'
+        original = metadata.read_bytes()
+        with self.assertRaisesRegex(OSError, 'compile'):
+            self.build()
+        self.assertEqual(metadata.read_bytes(), original)
 
 
 class RollbackToOlderSealTest(unittest.TestCase):

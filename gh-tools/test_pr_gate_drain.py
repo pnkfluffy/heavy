@@ -72,7 +72,7 @@ class DrainTest(unittest.TestCase):
         self.assertIn('\nKillMode=mixed\n', unit)
         self.assertIn('\nTimeoutStopSec=1800\n', unit)
         install = unit.split('# Install', 1)[1].split('[Unit]', 1)[0]
-        self.assertIn('host-support/install-user-units.sh', install, 'a link, so a deploy changes the unit too')
+        self.assertIn('a link to the unit', install, 'a link, so a deploy changes the unit too')
         self.assertNotIn('cp systemd/', install, 'a hand copy drifts from the release')
 
 
@@ -89,20 +89,29 @@ class DrainRunsTest(unittest.TestCase):
         self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
         self.hold()
         first = self.fx.open_pr(31, MAIN, {'HOLD': '', 'pr31.py': 'x = 1\n'})
-        seen = {}
+        seen, draining, busy = {}, threading.Event(), self.gate.busy
+
+        def busy_once_draining():
+            draining.set()
+            return busy()
+        self.gate.busy = busy_once_draining
 
         def restart():
-            self.assertTrue(self.wait_for('waiting'), 'the PR suite client waits')
-            seen['later'] = self.fx.open_pr(32, MAIN, {'pr32.py': 'x = 1\n'})
-            os.kill(os.getpid(), signal.SIGTERM)
-            time.sleep(1.5)
-            seen['before the release'] = list(self.fx.states(first))
-            (self.held / 'release').touch()
+            try:
+                seen['waiting'] = self.wait_for('waiting', 60)
+                seen['later'] = self.fx.open_pr(32, MAIN, {'pr32.py': 'x = 1\n'})
+            finally:
+                os.kill(os.getpid(), signal.SIGTERM)
+                draining.wait(60)
+                seen['before the release'] = list(self.fx.states(first))
+                (self.held / 'release').touch()
         helper = threading.Thread(target=restart)
         helper.start()
-        with mock.patch.object(pr_gate, 'release_of', return_value='same'):
+        with mock.patch.object(pr_gate, 'release_of', return_value='same'), \
+                mock.patch.object(pr_gate, 'DRAIN_POLL_S', 0.01):
             self.assertEqual(pr_gate.serve(3600, gates=[self.gate]), 0)
         helper.join(30)
+        self.assertTrue(seen.get('waiting'), 'the PR suite client waits')
         self.assertEqual(seen['before the release'], ['pending'], 'serve waited for the gate in flight')
         self.assertEqual(self.fx.states(first), ['pending', 'success'])
         self.assertEqual(self.read('stopped'), [], 'the suite client got no signal')

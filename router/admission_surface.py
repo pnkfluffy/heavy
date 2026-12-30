@@ -1,18 +1,19 @@
-"""the release-admission surface, the only router bytes that decide a release-kit admission.
+"""Release checks for installations with an external release driver.
+The public checkout alone cannot compute a release digest.
 
 The surface is:
 
-- every router module that live_release.py imports or runs, transitively (read from the code text, so a module
+- every router module that the release driver imports or runs, transitively (read from the code text, so a module
   named inside a driver string or as a script file counts too);
-- the route config (--config of live_release.py, default ~/.config/compute/routing.json);
+- the route config (--config, default ~/.config/compute/routing.json);
 - the kit seal list (kit_seals): the dedicated seal file SEAL_FILE when it exists, else kit_seals of the
   release's own config/system.json.
 
 A kit pins the digest of this surface (PIN_FILE) instead of the whole router commit. deploy.py refuses a
-release or rollback that changes a pinned surface, and release_generic.py refuses a seal change while a pin
+release or rollback that changes a pinned surface, and the external release tool refuses a seal change while a pin
 holds. A router commit that leaves the surface alone ships under a pin.
 
-SEAL_FILE is a fixed path under the current home. It must be a regular file of
+SEAL_FILE is a fixed path under the Heavy home. It must be a regular file of
 this user that no other user can write. Once it exists it is the whole seal list: the system.json entry is
 not read.
 
@@ -25,19 +26,22 @@ can run it as a command:
     admission_surface.py --unpin-seal-surface HOLDER
 """
 import argparse
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import stat
 import sys
+from typing import Optional, TypedDict, Union, cast
 
-from remote.heavy_home import heavy_home
-
-HOME = Path(heavy_home())
+_home = os.environ.get("HEAVY_HOME", "").strip()
+HOME = Path(os.path.abspath(_home) if _home else pwd.getpwuid(os.getuid()).pw_dir)
 SEAL_FILE = HOME / '.config/compute/kit-seals.json'
-# Beside deploy.py's deploy.lock in the live deploy base (deploy.py reads BASE / PIN_FILE.name).
 PIN_FILE = HOME / '.local/share/compute-router-repo/admission-pin.json'
 ROOT_MODULE = 'live_release'
 RELEASE = Path(__file__).resolve().parents[1]
@@ -47,30 +51,33 @@ PIN_KIND = 'release-admission-pin/v1'
 SHA256 = re.compile(r'[0-9a-f]{64}')
 REFERENCE = re.compile(r'''\b(?:from|import)\s+([A-Za-z_]\w*)|['"/]([A-Za-z_]\w*)\.py['"]''')
 
+PathValue = Union[str, os.PathLike[str]]
+Surface = TypedDict('Surface', {'surface': str, 'files': dict[str, str]})
+Pin = TypedDict('Pin', {'kind': str, 'holder': str, 'surface': str})
 
-def sha(data):
+
+def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def standard_modules():
+def standard_modules() -> frozenset[str]:
     """The top-level standard module names. sys.stdlib_module_names is Python 3.10+; the Macs run /usr/bin/python3
     3.9, so there the names are the built-in modules and the entries of the standard library folder (the folder of
     os.py) and of its lib-dynload."""
-    names = getattr(sys, 'stdlib_module_names', None)
+    names = cast(Optional[frozenset[str]], getattr(sys, 'stdlib_module_names', None))
     if names is not None:
         return names
     folder = Path(os.__file__).parent
-    found = set(sys.builtin_module_names)
-    for path in (*folder.iterdir(), *(folder / 'lib-dynload').glob('*')):
-        if path.name != 'site-packages':
-            found.add(path.name.split('.')[0])
-    return frozenset(found)
+    return frozenset(sys.builtin_module_names).union(
+        path.name.split('.')[0] for path in (*folder.iterdir(), *(folder / 'lib-dynload').glob('*'))
+        if path.name != 'site-packages'
+    )
 
 
-def modules(router):
-    """Names of the router modules live_release.py uses, transitively, sorted. A router file named like a standard
+def modules(router: PathValue) -> list[str]:
+    """Names of the router modules the release driver uses, transitively, sorted. A router file named like a standard
     module counts too: router/ is first on sys.path, so it would shadow the standard module."""
-    seen = set()
+    seen: set[str] = set()
     standard = standard_modules()
     queue = [ROOT_MODULE] + [path.stem for path in Path(router).glob('*.py') if path.stem in standard]
     while queue:
@@ -79,13 +86,13 @@ def modules(router):
         if name in seen or not path.is_file():
             continue
         seen.add(name)
-        queue += [a or b for a, b in REFERENCE.findall(path.read_text())]
+        queue += [a or b for a, b in cast(list[tuple[str, str]], REFERENCE.findall(path.read_text()))]
     if ROOT_MODULE not in seen:
         raise ValueError('no ' + ROOT_MODULE + '.py in ' + str(router))
     return sorted(seen)
 
 
-def own_file(path, label):
+def own_file(path: PathValue, label: str) -> bytes:
     """The bytes of a regular file of this user that no other user can write (no link), checked on the open file."""
     refused = ValueError(label + ' must be a regular file of this user that no other user can write: ' + str(path))
     try:
@@ -101,50 +108,58 @@ def own_file(path, label):
         return handle.read()
 
 
-def seal_record(release, seal_file=None):
+def seal_record(release: PathValue, seal_file: Optional[PathValue] = None) -> tuple[str, bytes]:
     """(source, bytes) of the kit seal list: SEAL_FILE when it exists, else kit_seals of RELEASE/config/system.json."""
     seal_file = Path(seal_file or SEAL_FILE)
     if os.path.lexists(seal_file):
         return str(seal_file), own_file(seal_file, 'kit seal file')
-    system = json.loads((Path(release) / 'config/system.json').read_text())
+    system_file = Path(release) / 'config/system.json'
+    system = cast(object, json.loads(system_file.read_text()))
     if not isinstance(system, dict) or 'kit_seals' not in system:
-        raise ValueError('no kit_seals in ' + str(Path(release) / 'config/system.json'))
-    return 'system.json#kit_seals', json.dumps(system['kit_seals'], sort_keys=True, separators=(',', ':')).encode()
+        raise ValueError('no kit_seals in ' + str(system_file))
+    return 'system.json#kit_seals', _canonical_json(cast(dict[str, object], system)['kit_seals'])
 
 
-def surface(release, config, seal_file=None):
+def _canonical_json(data: object) -> bytes:
+    return json.dumps(data, sort_keys=True, separators=(',', ':')).encode()
+
+
+def surface(release: PathValue, config: PathValue, seal_file: Optional[PathValue] = None) -> Surface:
     """{'surface': digest, 'files': {name: sha256}} of the admission surface of RELEASE (a release or checkout)."""
     router = Path(release) / 'router'
     files = {'router/' + name + '.py': sha((router / (name + '.py')).read_bytes()) for name in modules(router)}
     files['routing.json'] = sha(Path(config).read_bytes())
     source, data = seal_record(release, seal_file)
     files['kit_seals'] = source + ' ' + sha(data)
-    body = json.dumps({'kind': SURFACE_KIND, 'files': files}, sort_keys=True, separators=(',', ':')).encode()
+    body = _canonical_json({'kind': SURFACE_KIND, 'files': files})
     return {'surface': sha(body), 'files': files}
 
 
-def release_digest(config):
-    """The surface digest of the release this module is installed in (what live_release.py admits under)."""
+def release_digest(config: PathValue) -> str:
+    """The surface digest of the release this module is installed in (what the release driver admits under)."""
     return surface(RELEASE, config)['surface']
 
 
-def read_pin(pin_file=None):
-    """The pin a kit holds, or None. A pin that is not a valid record refuses (fail closed)."""
+def read_pin(pin_file: Optional[PathValue] = None) -> Optional[Pin]:
+    """The pin a kit holds, or None. A pin that is not a valid record refuses (fail closed). PIN_FILE is beside
+    deploy.py's deploy.lock in the live deploy base (deploy.py reads BASE / PIN_FILE.name)."""
     pin_file = Path(pin_file or PIN_FILE)
     if not os.path.lexists(pin_file):
         return None
     try:
-        pin = json.loads(own_file(pin_file, 'admission pin'))
+        record = cast(object, json.loads(own_file(pin_file, 'admission pin')))
     except ValueError as error:
         raise ValueError('admission pin is unreadable, so nothing may change the admission surface: '
                          + str(error)) from None
-    if (not isinstance(pin, dict) or pin.get('kind') != PIN_KIND or not isinstance(pin.get('surface'), str)
-            or not SHA256.fullmatch(pin['surface']) or not isinstance(pin.get('holder'), str) or not pin['holder']):
+    pin = cast(dict[str, object], record) if isinstance(record, dict) else {}
+    digest, holder = pin.get('surface'), pin.get('holder')
+    if (pin.get('kind') != PIN_KIND or not isinstance(digest, str) or not SHA256.fullmatch(digest)
+            or not isinstance(holder, str) or not holder):
         raise ValueError('admission pin is not a ' + PIN_KIND + ' record: ' + str(pin_file))
-    return pin
+    return cast(Pin, cast(object, pin))
 
 
-def require_pin_allows(digest, what, pin_file=None):
+def require_pin_allows(digest: str, what: str, pin_file: Optional[PathValue] = None) -> None:
     """Refuse WHAT when a kit pins another admission surface than DIGEST."""
     pin = read_pin(pin_file)
     if pin is not None and pin['surface'] != digest:
@@ -152,43 +167,55 @@ def require_pin_allows(digest, what, pin_file=None):
                          + pin['surface'][:12] + ' -> ' + digest[:12] + '); wait until the kit removes its pin')
 
 
-def write_pin(holder, digest, pin_file=None):
+@contextmanager
+def pin_writer(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + '.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('another request is updating the admission pin') from None
+        yield
+
+
+def write_pin(holder: str, digest: str, pin_file: Optional[PathValue] = None) -> None:
     """Pin DIGEST for HOLDER. The same holder may pin again; another holder's pin refuses."""
     pin_file = Path(pin_file or PIN_FILE)
-    pin = read_pin(pin_file)
-    if pin is not None and pin['holder'] != holder:
-        raise ValueError('admission surface is already pinned by ' + pin['holder'])
-    pin_file.parent.mkdir(parents=True, exist_ok=True)
-    temp = pin_file.with_name('.' + pin_file.name + '.' + str(os.getpid()))
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, 'w') as handle:
-        handle.write(json.dumps({'kind': PIN_KIND, 'holder': holder, 'surface': digest}) + '\n')
-    os.replace(temp, pin_file)
+    with pin_writer(pin_file):
+        pin = read_pin(pin_file)
+        if pin is not None and pin['holder'] != holder:
+            raise ValueError('admission surface is already pinned by ' + pin['holder'])
+        temp = pin_file.with_name('.' + pin_file.name + '.' + str(os.getpid()))
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as handle:
+            handle.write(json.dumps({'kind': PIN_KIND, 'holder': holder, 'surface': digest}) + '\n')
+        os.replace(temp, pin_file)
 
 
-def remove_pin(holder, pin_file=None):
+def remove_pin(holder: str, pin_file: Optional[PathValue] = None) -> None:
     """Remove HOLDER's pin. No pin is a no-op; another holder's pin refuses."""
     pin_file = Path(pin_file or PIN_FILE)
-    pin = read_pin(pin_file)
-    if pin is None:
-        return
-    if pin['holder'] != holder:
-        raise ValueError('admission surface is pinned by ' + pin['holder'] + ', not ' + holder)
-    os.unlink(pin_file)
+    with pin_writer(pin_file):
+        pin = read_pin(pin_file)
+        if pin is None:
+            return
+        if pin['holder'] != holder:
+            raise ValueError('admission surface is pinned by ' + pin['holder'] + ', not ' + holder)
+        os.unlink(pin_file)
 
 
-def command(args):
-    current = surface(RELEASE, args.config)
-    if args.seal_surface:
+def command(args: argparse.Namespace) -> int:
+    current = surface(RELEASE, cast(str, args.config))
+    if cast(bool, args.seal_surface):
         print(json.dumps(current, indent=2, sort_keys=True))
-    elif args.pin_seal_surface:
-        write_pin(args.pin_seal_surface, current['surface'])
+    elif holder := cast(Optional[str], args.pin_seal_surface):
+        write_pin(holder, current['surface'])
         print(current['surface'])
-    elif args.unpin_seal_surface:
-        remove_pin(args.unpin_seal_surface)
+    elif holder := cast(Optional[str], args.unpin_seal_surface):
+        remove_pin(holder)
     else:
         pin = read_pin()
-        expected = args.verify_seal_surface or (pin or {}).get('surface')
+        expected = cast(Optional[str], args.verify_seal_surface) or (pin['surface'] if pin is not None else None)
         if not expected:
             raise ValueError('--verify-seal-surface needs a digest or a pin')
         if pin is not None and pin['surface'] != expected:
@@ -199,9 +226,9 @@ def command(args):
     return 0
 
 
-def main(argv=None):
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--config', default=str(ROUTING), help='the route config live_release.py reads')
+    parser.add_argument('--config', default=str(ROUTING), help='the route config the release driver reads')
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--seal-surface', action='store_true', help='print the surface digest and its file digests')
     action.add_argument('--verify-seal-surface', nargs='?', const='', metavar='SHA',

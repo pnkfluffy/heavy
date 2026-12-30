@@ -1,6 +1,4 @@
-"""finished jobs left compute-router-job-<id> roots on every host (mini1 78 / 21 GB,
-mini2 147, laptop 64). (1) The retire pass spent its 45 s budget on records already removed and never reached today's
-roots; (2) the end-of-job scratch emptying ran on Linux only; (3) no reaper removed roots that no live job owns."""
+"""Retire completed jobs on all platforms without spending the cleanup budget on missing roots."""
 import fcntl
 import io
 import json

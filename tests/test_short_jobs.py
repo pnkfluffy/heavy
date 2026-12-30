@@ -29,7 +29,7 @@ def host(**extra):
 
 def job(**extra):
     return dict({"cpus": 2.5, "class": "compute", "tiny": False, "strict_pin": False,
-                 "whole_host_holder": False, "short": True}, **extra)
+                 "short": True}, **extra)
 
 
 def runs(seconds, task="t", cmd="npm test -- a.test.ts", exit_code=0):

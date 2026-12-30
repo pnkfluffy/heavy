@@ -28,7 +28,51 @@
       "type": "object", "additionalProperties": false,
       "properties": {
         "ci_lanes": {"type": "array", "items": {"enum": ["gate", "batch", "release", "hotfix", "revert"]}, "uniqueItems": true},
-        "remote_for": {"type": "array", "items": {"enum": ["os", "host", "capability", "copy"]}, "uniqueItems": true}
+        "remote_for": {"type": "array", "items": {"enum": ["os", "host", "capability", "copy"]}, "uniqueItems": true},
+        "offload": {
+          "description": "Portable in-place agent work runs on the home host first unless it is a project whole-suite run (not known fast under suite_min_duration_s); those wait up to mac_wait_s for a Mac before falling back in place, once agent-run.slice has suite_memory_gib free. Also routes when agent-run.slice has no room for its usual cores (slice_cores: the slice's CPU quota in cores); or when it usually runs spill_min_duration_s while the home host is spill_cpu_ratio busy; or when it has no timing history while the home host is past pressure (load1, MemAvailable GiB, share of agent-run.slice CPU periods throttled). Absent: all agent work stays in place.",
+          "type": "object", "additionalProperties": false,
+          "required": ["spill_cpu_ratio", "spill_min_duration_s", "slice_cores"],
+          "properties": {
+            "spill_cpu_ratio": {"type": "number", "exclusiveMinimum": 0},
+            "spill_min_duration_s": {"type": "number", "exclusiveMinimum": 0},
+            "slice_cores": {"type": "number", "exclusiveMinimum": 0},
+            "suite_min_duration_s": {"type": "number", "exclusiveMinimum": 0},
+            "mac_wait_s": {"type": "number", "exclusiveMinimum": 0},
+            "suite_memory_gib": {"type": "number", "exclusiveMinimum": 0},
+            "pressure": {
+              "type": "object", "additionalProperties": false,
+              "required": ["load1", "mem_available_gib", "throttled"],
+              "properties": {
+                "load1": {"type": "number", "exclusiveMinimum": 0},
+                "mem_available_gib": {"type": "number", "exclusiveMinimum": 0},
+                "throttled": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+              }
+            }
+          }
+        },
+        "scope": {
+          "description": "Limits of each in-place run's systemd scope, and the worker threads (PYTHON_CPU_COUNT, GOMAXPROCS, UV_THREADPOOL_SIZE) its command gets when the caller set none.",
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "cpu_quota_percent": {"type": "number", "exclusiveMinimum": 0},
+            "memory_high_gib": {"type": "number", "exclusiveMinimum": 0},
+            "memory_max_gib": {"type": "number", "exclusiveMinimum": 0},
+            "memory_swap_max_gib": {"type": "number", "minimum": 0},
+            "threads": {"type": "integer", "minimum": 1}
+          }
+        },
+        "slice": {
+          "description": "Limits of agent-run.slice on the home host. When all in-place scopes together pass MemoryMax, the kernel kills the scope with the largest process as a whole (OOMPolicy=kill) and the other scopes continue.",
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "cpu_weight": {"type": "integer", "minimum": 1, "maximum": 10000},
+            "cpu_quota_percent": {"type": "number", "exclusiveMinimum": 0},
+            "memory_high_gib": {"type": "number", "exclusiveMinimum": 0},
+            "memory_max_gib": {"type": "number", "exclusiveMinimum": 0},
+            "memory_swap_max_gib": {"type": "number", "minimum": 0}
+          }
+        }
       }
     },
     "hosts": {
@@ -78,7 +122,7 @@
       }
     },
     "control_plane": {
-      "description": "ci-control.slice, the systemd user slice of the CI control plane (PR gate, merge batches, Factory, watchers). host-support/install-user-units.sh renders systemd/ci-control.slice.in with these values. cpu_weight and io_weight: 1 to 10000, the systemd default is 100. memory_low: bytes with an optional K, M, G or T suffix; 0 reserves nothing.",
+      "description": "ci-control.slice, the systemd user slice of the CI control plane (PR gate, merge batches, Factory, watchers). cpu_weight and io_weight: 1 to 10000, the systemd default is 100. memory_low: bytes with an optional K, M, G or T suffix; 0 reserves nothing.",
       "type": "object", "additionalProperties": false, "required": ["cpu_weight", "io_weight", "memory_low"],
       "properties": {
         "cpu_weight": {"type": "integer", "minimum": 1, "maximum": 10000},
@@ -135,7 +179,7 @@
       }
     },
     "kit_seals": {
-      "description": "router/release_generic.py: reviewed stock release kit seals. seals maps the SHA-256 of a kit's deploy-v2/reseed/REVIEW-SHA256SUMS to the SHA-256 of its passing kit-CI receipt (`release_generic.py register` saves it as ~/.local/state/compute-router/kit-ci/SEAL.json); null only for a seal reviewed before receipts were required. readerCode maps each reviewed reader-pack file outside the kit to its reviewed SHA-256 digests. Add an entry only in a reviewed change.",
+      "description": "Optional release kit seals. The seals map associates a kit digest with its passing receipt digest. Use null only for a seal reviewed before receipts were required. readerCode maps each reviewed reader-pack file outside the kit to its reviewed SHA-256 digests. Add an entry only in a reviewed change.",
       "type": "object", "additionalProperties": false, "required": ["seals", "readerCode"],
       "properties": {
         "seals": {"type": "object", "propertyNames": {"$ref": "#/$defs/sha256"},

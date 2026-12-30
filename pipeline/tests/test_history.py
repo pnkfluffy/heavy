@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,8 +12,12 @@ import time
 import unittest
 from unittest import mock
 
+import fast_tools
 from engine import history
+from fast_tools import seed
 import history_sync
+
+fast_tools.install()
 
 SCRIPT = Path(history_sync.__file__).resolve()
 ROOT = SCRIPT.parents[1]
@@ -49,6 +54,45 @@ def git(repo, *args, env=None):
                           env=env).stdout.strip()
 
 
+def git_time(when):
+    stamp = datetime.fromisoformat(when.replace('Z', '+00:00'))
+    offset = int(stamp.utcoffset().total_seconds()) // 60
+    return '%d %s%02d%02d' % (stamp.timestamp(), '-' if offset < 0 else '+', abs(offset) // 60, abs(offset) % 60)
+
+
+def commits(repo, rows):
+    """Commit the index once per (message, when, extra parents) row on HEAD, in one fast-import; the new shas."""
+    found = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--verify', '--quiet', 'HEAD'],
+                           capture_output=True, text=True)
+    parent = found.stdout.strip() if found.returncode == 0 else None
+    tree = git(repo, 'write-tree')
+    stream = []
+    for mark, (message, when, extra) in enumerate(rows, 1):
+        data = (message if message.endswith('\n') else message + '\n').encode()
+        who = 'Dev <dev@example.invalid> ' + git_time(when)
+        lines = ['commit HEAD', 'mark :%d' % mark, 'author ' + who, 'committer ' + who, 'data %d' % len(data)]
+        links = (['from ' + parent] if parent else []) + ['merge ' + sha for sha in extra]
+        stream.append('\n'.join(lines).encode() + b'\n' + data + '\n'.join(links + ['M 040000 %s ""' % tree, '']).encode())
+        parent = ':%d' % mark
+    with tempfile.TemporaryDirectory() as scratch:
+        marks = Path(scratch) / 'marks'
+        subprocess.run(['git', '-C', str(repo), 'fast-import', '--quiet', '--export-marks=' + str(marks)],
+                       input=b''.join(stream), check=True, capture_output=True)
+        shas = dict(line.split() for line in marks.read_text().splitlines())
+    return [shas[':%d' % mark] for mark in range(1, len(rows) + 1)]
+
+
+def drop_samples(repo):
+    for sample in repo.glob('**/hooks/*.sample'):
+        sample.unlink()
+    return repo
+
+
+def bare_seed(path):
+    subprocess.run(['git', 'init', '--quiet', '--bare', str(path)], check=True)
+    return drop_samples(path)
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -78,39 +122,34 @@ class Fixture(unittest.TestCase):
 
     def bare(self, name):
         path = self.root / name
-        subprocess.run(['git', 'init', '--quiet', '--bare', str(path)], check=True)
+        shutil.copytree(seed('bare.git', bare_seed), path, symlinks=True)
         return path
 
     def commit(self, message, when, *parents_extra):
-        env = dict(os.environ, GIT_AUTHOR_NAME='Dev', GIT_AUTHOR_EMAIL='dev@example.invalid', GIT_COMMITTER_NAME='Dev',
-                   GIT_COMMITTER_EMAIL='dev@example.invalid', GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
-        tree = git(self.checkout, 'write-tree')
-        parents = [arg for sha in ([git(self.checkout, 'rev-parse', 'HEAD')] if self.has_head() else []) + list(parents_extra)
-                   for arg in ('-p', sha)]
-        sha = git(self.checkout, 'commit-tree', tree, *parents, '-m', message, env=env)
-        git(self.checkout, 'update-ref', 'HEAD', sha)
-        return sha
+        return commits(self.checkout, [(message, when, parents_extra)])[0]
 
-    def has_head(self):
-        return subprocess.run(['git', '-C', str(self.checkout), 'rev-parse', '--verify', '--quiet', 'HEAD'],
-                              capture_output=True).returncode == 0
+    @staticmethod
+    def seed_checkout(path):
+        path.mkdir()
+        git(path, 'init', '--quiet', '-b', 'main')
+        git(path, 'remote', 'add', 'origin', '.')
+        (path / 'a.txt').write_text('a')
+        git(path, 'add', 'a.txt')
+        base, squash, head = commits(path, [('initial', '2025-12-20T10:00:00+00:00', ()),
+                                            ('Add the report page (#12)', '2026-01-03T10:00:00+00:00', ()),
+                                            ('feature work', '2026-01-03T12:00:00+00:00', ())])
+        git(path, 'update-ref', 'HEAD', squash)
+        rows = [('Merge pull request #%d from example/fix\n\nFix the export at /Users/%s' % (13, HOME_USER),
+                 '2026-01-04T10:00:00+00:00', (head,)),
+                ('Tidy docs', '2026-01-06T09:00:00+00:00', ()), ('Not closed yet (#15)', '2026-01-08T09:00:00+00:00', ())]
+        shas = [base, squash, head, *commits(path, rows)]
+        git(path, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+        return drop_samples(path), shas
 
     def make_checkout(self):
-        self.checkout.mkdir()
-        git(self.checkout, 'init', '--quiet', '-b', 'main')
-        git(self.checkout, 'remote', 'add', 'origin', '.')
-        (self.checkout / 'a.txt').write_text('a')
-        git(self.checkout, 'add', 'a.txt')
-        self.base = self.commit('initial', '2025-12-20T10:00:00+00:00')
-        self.squash = self.commit('Add the report page (#12)', '2026-01-03T10:00:00+00:00')
-        main = git(self.checkout, 'rev-parse', 'HEAD')
-        self.head = self.commit('feature work', '2026-01-03T12:00:00+00:00')
-        git(self.checkout, 'update-ref', 'HEAD', main)
-        self.merge = self.commit('Merge pull request #%d from example/fix\n\nFix the export at /Users/%s' % (13, HOME_USER),
-                                 '2026-01-04T10:00:00+00:00', self.head)
-        self.later = self.commit('Tidy docs', '2026-01-06T09:00:00+00:00')
-        self.today = self.commit('Not closed yet (#15)', '2026-01-08T09:00:00+00:00')
-        git(self.checkout, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+        path, shas = seed('app', self.seed_checkout)
+        shutil.copytree(path, self.checkout, symlinks=True)
+        self.base, self.squash, self.head, self.merge, self.later, self.today = shas
 
     def enroll(self):
         site = json.loads((ROOT / 'config' / 'site.example.json').read_text())
@@ -120,6 +159,9 @@ class Fixture(unittest.TestCase):
         (self.root / 'site').mkdir()
         (self.root / 'site' / 'site.json').write_text(json.dumps(site))
         patched = mock.patch.dict(os.environ, {'COMPUTE_SITE_CONFIG': str(self.root / 'site' / 'site.json')})
+        patched.start()
+        self.addCleanup(patched.stop)
+        patched = mock.patch.object(history, 'infra_patterns', return_value=history.infra_patterns())     # slow to load
         patched.start()
         self.addCleanup(patched.stop)
 
@@ -170,8 +212,16 @@ class Fixture(unittest.TestCase):
 
     def remote_files(self, remote=None):
         remote = remote or self.remote
-        names = git(remote, 'ls-tree', '-r', '--name-only', 'main').splitlines()
-        return {name: git(remote, 'show', 'main:' + name) for name in names}
+        rows = [row.split('\t', 1) for row in git(remote, 'ls-tree', '-r', '-z', 'main').split('\0') if row]
+        blobs = subprocess.run(['git', '-C', str(remote), 'cat-file', '--batch'], check=True, capture_output=True,
+                               input=b''.join(meta.split()[2].encode() + b'\n' for meta, _ in rows)).stdout
+        files = {}
+        for _, name in rows:
+            header, blobs = blobs.split(b'\n', 1)
+            size = int(header.split()[2])
+            text = blobs[:size].decode().replace('\r\n', '\n').replace('\r', '\n')
+            files[name], blobs = text.strip(), blobs[size + 1:]
+        return files
 
     def lines(self, path):
         return [json.loads(line) for line in self.remote_files()[path].splitlines()]

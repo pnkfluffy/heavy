@@ -101,7 +101,7 @@ test('a failed refresh leaves the cursor unchanged for retry', async t => {
   assert.deepEqual((await read(path)).rows, [{ x: 1 }, { x: 2 }]);
 });
 
-test('an in-place rewrite on the same inode is read again from the start (audit J5)', async t => {
+test('an in-place rewrite on the same inode is read again from the start', async t => {
   const path = await ledger(t);
   const read = createJsonlTail();
   await writeFile(path, '{"sha":"aaa"}\n');
@@ -184,7 +184,7 @@ test('a call issued after an append completes sees it, even while an older refre
   assert.deepEqual((await after).rows, [{ x: 1 }, { x: 2 }]);
 });
 
-test('an edit inside the last 4 KiB before the offset is read again after an append (audit J5)', async t => {
+test('an edit inside the last 4 KiB before the offset is read again after an append', async t => {
   const path = await ledger(t);
   await writeFile(path, Array.from({ length: 400 }, (_, n) => JSON.stringify({ x: n, pad: 'p'.repeat(40) }) + '\n').join(''));
   const read = createJsonlTail();

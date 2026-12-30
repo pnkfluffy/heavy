@@ -30,7 +30,7 @@ Rules of this module:
   (no `/`, no `..`); each path is resolved and must stay in its folder. The digest does not cover these names
   (exports made before this check must still import), so they are checked one by one.
 
-Python 3.10 or later, standard library only.
+Python 3.9, standard library only.
 """
 import fcntl
 import hashlib
@@ -43,6 +43,7 @@ import sys
 import tempfile
 import time
 
+import ciq_rules
 import ciq_site
 
 SCHEMA = "ciq-move/2"           # /1 kept `final` and `at` outside the digest
@@ -229,7 +230,7 @@ def check_import(data, base, sock, now, rehearsal=False, max_age=900.0, live_bas
         return "no state in the file"
     if not isinstance(data.get("policy"), dict) or data["policy"].get("mode") not in ("off", "shadow", "order"):
         return "no policy with a mode in the file"
-    unsafe = name_refusal(data) or state_refusal(data, now)
+    unsafe = name_refusal(data) or ciq_rules.check_closed_map(data.get("closed")) or state_refusal(data, now)
     if unsafe:
         return unsafe
     holder = ciq.socket_holder(sock, timeout=10.0)
@@ -268,7 +269,10 @@ def do_import(data, base, now, policy_patch=None, history_dir=None, dry=False):
 
 def import_files(data, base, now, policy_patch, history_dir, dry):
     policy = merge(data["policy"], policy_patch)
-    closed = {h: r for h, r in (data.get("closed") or {}).items() if isinstance(r, dict) and float(r.get("until") or 0) > now}
+    bad = ciq_rules.check_closed_map(data.get("closed"))
+    if bad:
+        raise ValueError(bad)
+    closed = {h: r for h, r in (data.get("closed") or {}).items() if ciq_rules.close_until(r) > now}
     files = {"state.json": data["state"], "closed.json": closed, "policy.json": policy}
     if isinstance(data.get("capabilities"), dict) and data["capabilities"]:
         files["capabilities.json"] = data["capabilities"]
@@ -368,9 +372,9 @@ def read_events(path, since):
         for line in stream:
             try:
                 row = json.loads(line)
-                if isinstance(row, dict) and float(row.get("t") or 0) >= since:
+                if isinstance(row, dict) and since <= float(row.get("t") or 0) < float("inf"):
                     rows.append(row)
-            except (TypeError, ValueError, OverflowError):
+            except (TypeError, ValueError, OverflowError, RecursionError):
                 continue
     return rows
 

@@ -1,5 +1,4 @@
-"""ciq counted 1,040 s of 'turn on laptop' without a start in one hour: the final check under
-the lock refused after the queue gave the turn. heavy now writes the reason to queue.log (not to stdout/stderr)."""
+"""Log refusals after a queue turn to queue.log without changing command output."""
 import io
 import json
 import os

@@ -20,23 +20,31 @@ fi
 
 box=$(mktemp -d "${TMPDIR:-/tmp}/coldstart.XXXXXX")
 trap 'rm -rf "$box"' EXIT
-mkdir -p "$box/home/stranger" "$box/tmp" "$box/src"
+mkdir -p "$box/demo-account" "$box/tmp" "$box/src"
 cp -R "$root" "$box/src/heavy"
-printf 'stranger:x:%s:%s:stranger:/home/stranger:/bin/sh\n' "$(id -u)" "$(id -g)" > "$box/passwd"
+printf 'stranger:x:%s:%s:stranger:/demo-account:/bin/sh\n' "$(id -u)" "$(id -g)" > "$box/passwd"
 host_path=$PATH
+if [ "$mode" = home ]; then
+  cat > "$box/sitecustomize.py" <<'PYTHON'
+import os, pwd
+home = os.environ["HOME"]
+row = pwd.getpwuid(os.getuid())
+pwd.getpwuid = lambda uid: pwd.struct_passwd((*row[:5], home, row[6]))
+PYTHON
+fi
 
 sandbox() {
   if [ "$mode" = bwrap ]; then
     bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
       --ro-bind "$box/passwd" /etc/passwd --proc /proc --dev /dev --tmpfs /tmp \
-      --bind "$box/home/stranger" /home/stranger --bind "$box/src/heavy" /home/stranger/heavy \
-      --setenv HOME /home/stranger --setenv HEAVY_HOME /home/stranger \
-      --setenv PATH /home/stranger/.local/bin:/usr/local/bin:/usr/bin:/bin --setenv TERM dumb \
-      --unsetenv TMPDIR --unshare-net --unshare-pid --die-with-parent --chdir /home/stranger/heavy \
+      --bind "$box/demo-account" /demo-account --bind "$box/src/heavy" /demo-account/heavy \
+      --setenv HOME /demo-account --setenv HEAVY_HOME /demo-account \
+      --setenv PATH /demo-account/.local/bin:/usr/local/bin:/usr/bin:/bin --setenv TERM dumb \
+      --unsetenv TMPDIR --unshare-net --unshare-pid --die-with-parent --chdir /demo-account/heavy \
       timeout 60 sh -c "$1"
   else
-    (cd "$box/src/heavy" && env -i HOME="$box/home/stranger" HEAVY_HOME="$box/home/stranger" TMPDIR="$box/tmp" TERM=dumb \
-      PATH="$box/home/stranger/.local/bin:$host_path" perl -e 'alarm 60; exec @ARGV' sh -c "$1")
+    (cd "$box/src/heavy" && env -i PYTHONPATH="$box" HOME="$box/demo-account" HEAVY_HOME="$box/demo-account" TMPDIR="$box/tmp" TERM=dumb \
+      PATH="$box/demo-account/.local/bin:$host_path" perl -e 'alarm 60; exec @ARGV' sh -c "$1")
   fi
 }
 

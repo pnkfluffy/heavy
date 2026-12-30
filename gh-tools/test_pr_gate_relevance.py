@@ -7,32 +7,42 @@ import sys
 import unittest
 from pathlib import Path
 
+import fast_tools
 import gate_tests
 import reach
 import test_pr_gate as base
+
+fast_tools.install()
 
 pr_gate = base.pr_gate
 MAIN = base.MAIN
 ROOT = Path(__file__).resolve().parents[1]
 # the fixture project's test command: each file with unittest discovery, then the line the gate reads
-RUNNER = '''import os, subprocess, sys, time
+RUNNER = '''import os, sys, time, unittest
 failed = 0
 for number, path in enumerate(sys.argv[1:], 1):
     start = time.monotonic()
     folder, name = os.path.split(path)
-    code = subprocess.call([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', folder, '-p', name])
+    modules, search = set(sys.modules), list(sys.path)
+    try:
+        unittest.main(module=None, argv=['unittest', 'discover', '-s', folder, '-p', name])
+    except SystemExit as exit:
+        code = exit.code
+    for module in set(sys.modules) - modules:
+        del sys.modules[module]
+    sys.path[:] = search
     print('gate-tests: %d exit %d in %.1f s' % (number, code, time.monotonic() - start), flush=True)
     failed = failed or code
 sys.exit(1 if failed else 0)
 '''
 COMMAND = [sys.executable, '-B', 'run_files.py', '{files}']
 PASS = 'import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n'
-# watcher/test_throughput.py: an unchanged test that imports the changed module
+# Fixture for an unchanged test that imports the changed module
 THROUGHPUT = ('import unittest\nfrom goal_alerts import Alerts\nclass T(unittest.TestCase):\n'
               '    def test_observe(self): Alerts().observe("row", "old argument")\n')
 ALERTS = 'class Alerts:\n    def observe(self, row, extra):\n        return row\n'
 ALERTS_NEW = 'class Alerts:\n    def observe(self, row):\n        return row\n'
-# tests/test_gate_workers.py: an unchanged test that reads config/routing.json and imports a router module
+# Fixture for an unchanged test that reads config/routing.json and imports a router module
 GATE_WORKERS = ('import json, os, sys, unittest\nROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n'
                 'sys.path.insert(0, os.path.join(ROOT, "router"))\nimport peak_admission\n'
                 'with open(os.path.join(ROOT, "config", "routing.json")) as stream:\n    ROUTING = json.load(stream)\n'
@@ -77,10 +87,8 @@ class RelevanceGateTest(unittest.TestCase):
     def gate_pr(self, number, files, deleted=()):
         head = self.fx.open_pr(number, MAIN, files or {f'notes/pr-{number}.txt': 'x\n'}, merge=False)
         if deleted:
-            base.git(self.fx.work, 'rm', '-q', *deleted)
-            base.git(self.fx.work, 'commit', '-q', '-m', 'delete')
-            head = base.git(self.fx.work, 'rev-parse', 'HEAD')
-            base.git(self.fx.work, 'push', '-q', '-f', str(self.fx.origin), head + f':refs/pull/{number}/head')
+            head, = base.fast_import(self.fx.origin, [(f'refs/pull/{number}/head', [head], dict.fromkeys(deleted),
+                                                       'delete')])
             self.fx.prs[number]['head']['sha'] = self.fx.activity[f'refs/heads/pr-{number}'][0]['after'] = head
         self.calls.clear()
         self.gate.tick(wait=True, pr_number=number)
@@ -92,7 +100,7 @@ class RelevanceGateTest(unittest.TestCase):
         head, tests, description = self.gate_pr(30, {'watcher/goal_alerts.py': ALERTS_NEW})
         self.assertEqual(tests, ['watcher/test_throughput.py'])
         self.assertEqual(self.fx.states(head), ['pending', 'failure'])
-        self.assertRegex(description, r'^PR 30: router pass, tests fail \(log \S+-tests-1-\S+\.log\)$')
+        self.assertRegex(description, r'^PR 30: router pass, tests fail \(log \S+-tests-1-\S+\.log\) \[HV-201\]$')
 
     def test_an_unchanged_test_that_reads_the_changed_config_runs(self):
         self.start({'router/peak_admission.py': 'LIMIT = 2\n', 'config/routing.json': '{"gate_workers": 2}\n',
@@ -243,12 +251,19 @@ class ReachTest(unittest.TestCase):
 
     def test_python_imports_relative_imports_and_joined_literals(self):
         files = {'pkg/__init__.py': '', 'pkg/core.py': 'from . import util\n', 'pkg/util.py': 'X = 1\n',
-                 'tools/budget.py': 'import json\n', 'tools/budget.json': '{}', 'tests/helper.py': '',
+                 'tools/settings.py': 'import json\n', 'tools/settings.json': '{}', 'tests/helper.py': '',
                  'tests/test_a.py': 'import pkg.core\nfrom . import helper\n',
-                 'tests/test_b.py': 'from budget import load\nPATH = ROOT / "tools" / "budget.json"\n'}
+                 'tests/test_b.py': 'from settings import load\nPATH = ROOT / "tools" / "settings.json"\n'}
         self.assertEqual(self.named(files, 'tests/test_a.py'),
                          {'tests/test_a.py', 'pkg/__init__.py', 'pkg/core.py', 'tests/helper.py'})
-        self.assertEqual(self.named(files, 'tests/test_b.py'), {'tests/test_b.py', 'tools/budget.py', 'tools/budget.json'})
+        self.assertEqual(self.named(files, 'tests/test_b.py'), {'tests/test_b.py', 'tools/settings.py', 'tools/settings.json'})
+
+    def test_a_module_loaded_by_its_name_is_named(self):
+        files = {'tests/test_a.py': 'import importlib\nwatch = importlib.import_module("watch")\n',
+                 'tests/test_b.py': 'from importlib import import_module\nimport_module("." + name)\nimport_module("pkg.part")\n',
+                 'router/watch.py': '', 'pkg/part.py': '', 'router/other.py': ''}
+        self.assertEqual(self.named(files, 'tests/test_a.py'), {'tests/test_a.py', 'router/watch.py'})
+        self.assertEqual(self.named(files, 'tests/test_b.py'), {'tests/test_b.py', 'pkg/part.py'})
 
     def test_every_path_in_a_list_of_paths_is_named(self):
         files = {'router/placement.py': '', 'router/lease_run.py': '', 'deploy.py': '', 'config/a.json': '',

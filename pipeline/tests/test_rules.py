@@ -1,4 +1,4 @@
-"""The fixed engine rules (engine/rules.json). A change here needs the owner's or the CI admin's word."""
+"""Check that the engine and project schema agree with the shared rules."""
 import json
 import unittest
 from pathlib import Path
@@ -8,25 +8,24 @@ from engine import rules
 SCHEMA = json.loads((Path(rules.__file__).parent / 'schema/factory.v2.schema.json').read_text())
 
 PINNED = {
-    'gate.maxBudgetSeconds': 300,            # rule R077
-    'gate.maxLandingSeconds': 600,           # rule R077
-    'gate.lightOnly': True,                  # rule R078
-    'batch.inFlight': 1,                     # rule R079
-    'batch.atNewestTip': True,               # rule R079
+    'gate.maxBudgetSeconds': 300,
+    'gate.maxLandingSeconds': 600,
+    'gate.lightOnly': True,
+    'batch.inFlight': 1,
+    'batch.atNewestTip': True,
     'verdict.failedFileReruns': 1,
     'verdict.infraStartsRevert': False,
     'bisect.redAtCulprit': 2,
     'bisect.greenAtParent': 2,
     'bisect.sameOsClass': True,
-    'revert.only': True,                     # rule R080
+    'revert.only': True,
     'revert.ladder': ['exact', 'set', 'restore'],
     'revert.setMaxMerges': 5,
     'revert.undoMigrations': False,
     'release.rollbackAcrossMigration': False,
     'release.select': ['green-batch-head', 'merge-head'],
-    'config.typeRequired': True,
-    'schema.newKeyNeedsOwner': True,         # rule R081
-    'config.needs': ['darwin', 'linux', 'browser', 'git', 'docker'],   # rule R030
+    'schema.newKeyNeedsOwner': True,
+    'config.needs': ['darwin', 'linux', 'browser', 'git', 'docker'],
     'config.forbiddenArgs': ['--lane', '--host', '--avoid-host', '--os', '--class', '--kind'],
     'config.forbiddenEnvPrefixes': ['COMPUTE_', 'HEAVY_', 'PR_GATE_', 'CI_PIPELINE_', 'LEASE1_', 'GH_', 'GITHUB_'],
     'config.loaderEnvNames': ['PATH', 'PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP', 'NODE_OPTIONS', 'BASH_ENV', 'ENV', 'IFS'],

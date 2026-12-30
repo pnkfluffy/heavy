@@ -23,12 +23,16 @@ The helper has no imports from the runner and runs on Python 3.9 and later.
 """
 import ctypes
 import errno
+import functools
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+from collections.abc import Mapping
+from contextlib import suppress
+from typing import Callable, Optional, TypedDict, cast, final
 
 CONFIG = "/etc/heavy/root-helper.json"
 LINUX = sys.platform.startswith("linux")
@@ -44,25 +48,26 @@ class Refused(Exception):
     """An argument or the configuration is not acceptable."""
 
 
-_libc = None
+RootConfig = TypedDict("RootConfig", {"job_roots": list[str], "ci_slice": Optional[str], "copy_scope_uids": list[int]})
 
 
-def libc():
-    global _libc
-    if _libc is None:
-        _libc = ctypes.CDLL(None, use_errno=True)
-        _libc.syscall.restype = ctypes.c_long
-    return _libc
+@functools.cache
+def libc() -> ctypes.CDLL:
+    """The C library, loaded once, with a C long result for syscall()."""
+    library = ctypes.CDLL(None, use_errno=True)
+    library.syscall.restype = ctypes.c_long
+    return library
 
 
-def syscall(number, *args):
-    result = libc().syscall(ctypes.c_long(number), *args)
+def syscall(number: int, *args: object) -> int:
+    result = cast(int, libc().syscall(ctypes.c_long(number), *args))
     if result < 0:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code))
     return result
 
 
+@final
 class OpenHow(ctypes.Structure):
     _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
 
@@ -70,7 +75,7 @@ class OpenHow(ctypes.Structure):
 _openat2 = [LINUX]
 
 
-def open_child(dirfd, name, no_xdev):
+def open_child(dirfd: int, name: str, no_xdev: bool) -> int:
     """Open the folder name (one component) in dirfd. Never follows a symlink; with no_xdev, never enters a
     mount point (openat2 RESOLVE_NO_XDEV; without openat2, a device check)."""
     check_component(name)
@@ -91,70 +96,69 @@ def open_child(dirfd, name, no_xdev):
     return fd
 
 
-def check_component(name):
+def check_component(name: str) -> None:
     if not name or name in (".", "..") or "/" in name or "\0" in name:
         raise Refused("bad path component %r" % name)
 
 
-def check_path(path):
+def check_path(path: object) -> str:
     if (not isinstance(path, str) or not path.startswith("/") or os.path.normpath(path) != path or path == "/"
             or "\0" in path or any(ord(c) < 32 or ord(c) == 127 for c in path)):
         raise Refused("not a plain absolute path: %r" % path)
     return path
 
 
-def check_owner_file(st, what, trusted_uid):
+def check_owner_file(st: os.stat_result, what: str, trusted_uid: int) -> None:
     if st.st_uid != trusted_uid or st.st_mode & 0o022:
         raise Refused("%s must be owned by root and not group or world writable" % what)
 
 
-def load_config(path=CONFIG, trusted_uid=0):
+def load_config(path: str = CONFIG, trusted_uid: int = 0) -> RootConfig:
     """The root-owned config: {job_roots: [abs path], ci_slice: str, copy_scope_uids: [int]}. The file and each
     folder above it must be root-owned and not group or world writable (a test passes its own trusted_uid and
     checks only the config's own folder)."""
-    folder = os.path.dirname(path)
+    folder: str = os.path.dirname(path)
     folders = [folder]
     while trusted_uid == 0 and folder != "/":
         folder = os.path.dirname(folder)
         folders.append(folder)
     for folder in folders:
         check_owner_file(os.lstat(folder), folder, trusted_uid)
-    fd =os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as stream:
         st = os.fstat(stream.fileno())
         if not stat.S_ISREG(st.st_mode):
             raise Refused("config is not a regular file")
         check_owner_file(st, path, trusted_uid)
-        data = json.loads(stream.read(65536).decode())
+        data = cast(object, json.loads(stream.read(65536).decode()))
     return parse_config(data)
 
 
-def parse_config(data):
+def parse_config(data: object) -> RootConfig:
     if not isinstance(data, dict):
         raise Refused("config is not an object")
-    roots = data.get("job_roots")
-    if not isinstance(roots, list) or not roots:
+    fields = cast("dict[str, object]", data)
+    if not isinstance(roots := fields.get("job_roots"), list) or not roots:
         raise Refused("config has no job_roots")
-    for root in roots:
-        check_path(root)
-    slice_name = data.get("ci_slice")
+    job_roots = [check_path(root) for root in cast("list[object]", roots)]
+    slice_name = fields.get("ci_slice")
     if slice_name is not None and (not isinstance(slice_name, str)
                                    or not re.fullmatch(r"[A-Za-z0-9_.@-]+\.slice", slice_name)):
         raise Refused("bad ci_slice")
-    uids = data.get("copy_scope_uids", [])
-    if not isinstance(uids, list) or any(type(u) is not int or u <= 0 for u in uids):
+    uids = fields.get("copy_scope_uids", [])
+    if not isinstance(uids, list) or any(type(u) is not int or u <= 0 for u in cast("list[object]", uids)):
         raise Refused("bad copy_scope_uids")
-    return {"job_roots": list(roots), "ci_slice": slice_name, "copy_scope_uids": list(uids)}
+    return {"job_roots": job_roots, "ci_slice": slice_name, "copy_scope_uids": list(cast("list[int]", uids))}
 
 
-def caller_uid(environ=None):
+def caller_uid(environ: Optional[Mapping[str, str]] = None) -> int:
     value = (os.environ if environ is None else environ).get("SUDO_UID", "")
     if not re.fullmatch(r"[1-9][0-9]{0,9}", value):
         raise Refused("run through sudo by a non-root user")
     return int(value)
 
 
-def split_path(path, roots):
+def split_path(path: str, roots: list[str]) -> tuple[str, list[str]]:
     """-> (job root, [components below it])."""
     check_path(path)
     for root in sorted(roots, key=len, reverse=True):
@@ -166,7 +170,7 @@ def split_path(path, roots):
     raise Refused("not inside a job root: %s" % path)
 
 
-def open_root(root, uid):
+def open_root(root: str, uid: int) -> int:
     """Open a job root from / with no symlink; it must belong to the calling user."""
     fd = os.open("/", DIR_FLAGS)
     try:
@@ -182,7 +186,7 @@ def open_root(root, uid):
         raise
 
 
-def open_parts(rootfd, parts, no_xdev):
+def open_parts(rootfd: int, parts: list[str], no_xdev: bool) -> int:
     """Open rootfd/parts[0]/.../parts[-1] one component at a time. Returns a new fd; rootfd stays open."""
     fd = os.dup(rootfd)
     try:
@@ -196,7 +200,7 @@ def open_parts(rootfd, parts, no_xdev):
         raise
 
 
-def rm_shape(parts):
+def rm_shape(parts: list[str]) -> bool:
     if len(parts) != 2:
         return False
     first, name = parts
@@ -204,7 +208,7 @@ def rm_shape(parts):
             or (first in ("wt", "ovl") and name.startswith("ovl-")))
 
 
-def clear_folder(dirfd, device, depth=0):
+def clear_folder(dirfd: int, device: int, depth: int = 0) -> None:
     """Remove everything in dirfd, by names relative to open folder fds only. Raises on a mount point."""
     if depth > MAX_DEPTH:
         raise OSError(errno.ELOOP, "tree too deep")
@@ -213,27 +217,8 @@ def clear_folder(dirfd, device, depth=0):
         if not names:
             return
         for name in names:
-            try:
-                st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
-            except FileNotFoundError:
+            if (child := open_entry(dirfd, name, device)) is None:
                 continue
-            if not stat.S_ISDIR(st.st_mode):
-                try:
-                    os.unlink(name, dir_fd=dirfd)
-                except FileNotFoundError:
-                    pass
-                continue
-            if st.st_dev != device:
-                raise OSError(errno.EXDEV, "mount point in tree", name)
-            try:
-                child = open_child(dirfd, name, True)
-            except FileNotFoundError:
-                continue
-            except OSError as error:
-                if error.errno in (errno.ELOOP, errno.ENOTDIR):      # replaced by a link or a file meanwhile
-                    os.unlink(name, dir_fd=dirfd)
-                    continue
-                raise
             try:
                 if os.fstat(child).st_dev != device:
                     raise OSError(errno.EXDEV, "mount point in tree", name)
@@ -242,16 +227,39 @@ def clear_folder(dirfd, device, depth=0):
                 os.close(child)
             try:
                 os.rmdir(name, dir_fd=dirfd)
-            except FileNotFoundError:
-                pass
             except OSError as error:
-                if error.errno != errno.ENOTEMPTY:
+                if error.errno not in (errno.ENOENT, errno.ENOTEMPTY):
                     raise
     if os.listdir(dirfd):
         raise OSError(errno.ENOTEMPTY, "folder keeps changing")
 
 
-def do_rm(path, config, uid):
+def open_entry(dirfd: int, name: str, device: int) -> Optional[int]:
+    """Open the folder name of dirfd for clear_folder to empty and remove; it stays the only recursive call, one
+    stack frame for each level. A file or a link is unlinked, and so is a folder replaced by a link or a file
+    meanwhile; an entry that is gone meanwhile is done. Those give None. Raises on a mount point."""
+    try:
+        st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        with suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=dirfd)
+        return None
+    if st.st_dev != device:
+        raise OSError(errno.EXDEV, "mount point in tree", name)
+    try:
+        return open_child(dirfd, name, True)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            os.unlink(name, dir_fd=dirfd)
+            return None
+        raise
+
+
+def do_rm(path: str, config: RootConfig, uid: int) -> int:
     root, parts = split_path(path, config["job_roots"])
     if not rm_shape(parts):
         raise Refused("rm accepts only trash, tmp/trash-*, wt/ovl-* and ovl/ovl-* folders: %s" % path)
@@ -273,16 +281,14 @@ def do_rm(path, config, uid):
             clear_folder(target, os.fstat(target).st_dev)
         finally:
             os.close(target)
-        try:
+        with suppress(FileNotFoundError):
             os.rmdir(parts[-1], dir_fd=parent)
-        except FileNotFoundError:
-            pass
     finally:
         os.close(parent)
     return 0
 
 
-def process_real_uid(pid):
+def process_real_uid(pid: int) -> list[int]:
     if LINUX:
         with open("/proc/%d/status" % pid) as stream:
             for line in stream:
@@ -296,16 +302,16 @@ def process_real_uid(pid):
     return [int(v) for v in out.stdout.split()]
 
 
-def parse_pid(value):
+def parse_pid(value: str) -> int:
     if not re.fullmatch(r"[1-9][0-9]{0,9}", value or ""):
         raise Refused("bad PID")
     return int(value)
 
 
-def do_renice(value, pid, uid):
+def do_renice(value: str, pid_text: str, uid: int) -> int:
     if not re.fullmatch(r"[0-9]{1,2}", value or "") or not 0 <= int(value) <= 20:
         raise Refused("nice value must be 0..20")
-    pid = parse_pid(pid)
+    pid = parse_pid(pid_text)
     uids = process_real_uid(pid)
     if uids[0] != uid or uids[1] != uid:
         raise Refused("process %d does not belong to the calling user" % pid)
@@ -313,12 +319,12 @@ def do_renice(value, pid, uid):
     return 0
 
 
-def do_copy_scope(pid, config, uid):
+def do_copy_scope(pid_text: str, config: RootConfig, uid: int) -> int:
     if not LINUX:
         raise Refused("copy-scope is Linux only")
-    if not config.get("ci_slice"):
+    if not (slice_name := config.get("ci_slice")):
         raise Refused("config has no ci_slice")
-    pid = parse_pid(pid)
+    pid = parse_pid(pid_text)
     allowed = {uid} | set(config["copy_scope_uids"])
     allowed.discard(0)
     if not set(process_real_uid(pid)) <= allowed:
@@ -326,14 +332,14 @@ def do_copy_scope(pid, config, uid):
     unit = "cr-copyin-%d.scope" % pid
     call = ["/usr/bin/busctl", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
             "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", "3",
-            "Slice", "s", config["ci_slice"], "PIDs", "au", "1", str(pid), "IOAccounting", "b", "true", "0"]
+            "Slice", "s", slice_name, "PIDs", "au", "1", str(pid), "IOAccounting", "b", "true", "0"]
     return subprocess.run(call, stdin=subprocess.DEVNULL, timeout=10, env={"PATH": "/usr/bin:/bin"}).returncode
 
 
 USAGE = "usage: root-helper rm PATH | renice VALUE PID | copy-scope PID"
 
 
-def run(argv, config_loader=load_config, environ=None):
+def run(argv: list[str], config_loader: Callable[[], RootConfig] = load_config, environ: Optional[Mapping[str, str]] = None) -> int:
     if not argv:
         raise Refused(USAGE)
     uid = caller_uid(environ)
@@ -348,7 +354,7 @@ def run(argv, config_loader=load_config, environ=None):
     raise Refused(USAGE)
 
 
-def main():
+def main() -> int:
     os.umask(0o022)
     try:
         return run(sys.argv[1:])

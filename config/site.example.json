@@ -1,6 +1,7 @@
 {
-  "_doc": "Site values of this installation: host roles, paths, project names and repository URLs. Code reads them through router/site_config.py. config/site.example.json is the template with the same keys and neutral values; tests/test_site_config.py fails when the key sets differ. The notes (keys that start with _) are in the template only. Paths without a leading / are relative to the passwd home.",
+  "_doc": "Replace these example host roles, paths, project names and URLs with local values. Browser commands belong to the project. State guards refer to files in external deployments. Code reads them through router/site_config.py. config/site.example.json is the template with the same keys and neutral values; tests/test_site_config.py fails when the key sets differ. The notes (keys that start with _) are in the template only. Paths without a leading / are relative to the passwd home.",
   "_export_keep_values": [
+    "unit_alerts.ignore",
     "hosts.local_alias",
     "dashboard.closure_source"
   ],
@@ -87,13 +88,35 @@
     "test_parts": "AGENT_TEST_PARTS"
   },
   "agent_hooks": {
-    "_doc": "Hooks into the agent system that runs the jobs (router/agent_hooks.py). module: a Python module beside the router with task_of(row, home), task_landed(task, home) and open_paths(); an empty string: no agent system (a failed output then needs a later run as evidence, and disk_guard lists open files with lsof).",
+    "_doc": "Hooks into the agent system that runs the jobs (router/agent_hooks.py). module: a Python module beside the router with task_of(row, home), task_landed(task, home) and open_paths(); an empty string: no agent system (a failed output then needs a later run as evidence, and the external disk check uses lsof to list open files).",
     "module": ""
   },
   "notify": {
     "_doc": "Alert delivery (router/notify.py). adapter: stdout, webhook, argv or the name of a module with send() and check_target(); routing.json mini_alerts.notify can choose another. target_pattern: the form (a regular expression) of every alert target: routing.json mini_alerts.topic and .ci/factory.json owner.topic; an empty string accepts any one-line string.",
     "adapter": "stdout",
     "target_pattern": ""
+  },
+  "queue_watch": {
+    "_doc": "router/mini_watch.py on the caller `host` asks the job queue for its version once a minute, and asks it again from link_host (ssh) through the forward of the queue's socket. An empty host turns the check off.",
+    "host": "",
+    "link_host": ""
+  },
+  "unit_alerts": {
+    "_doc": "router/unit_watch.py: watch systemd user services on the host (one alert per failure, one per recovery, grouped per owner). owners maps exact unit names or prefixes to alert targets; unmatched units go to default_target (or mini_alerts.topic). allowed_exits maps exact or template unit names to intentional nonzero exit codes. ignore lists fnmatch patterns to skip.",
+    "enabled": false,
+    "default_target": "",
+    "owners": {},
+    "allowed_exits": {},
+    "ignore": [],
+    "fail_hold_s": 300,
+    "boot_grace_s": 900,
+    "fail_burst_count": 3,
+    "exit0_restart_count": 20,
+    "fail_window_s": 3600,
+    "recovery_hold_s": 900,
+    "cooldown_s": 21600,
+    "reminder_s": 86400,
+    "oneshot_default_limit_s": 3600
   },
   "remote": {
     "_doc": "Values that heavy embeds in the remote runner (cr_remote.py) when it installs it.",
@@ -106,11 +129,17 @@
     "batch_runner_jobs": "/Users/Shared/app-batch-runner-%s/tmp/jobs",
     "sharp_bundled_libvips_hosts": [],
     "e2e_db": "app_test",
+    "_doc_hold_file": "Job host name (as in the router's host config) -> a file that signals when to lower job priority on that host. While the path is a regular file whose mtime is less than 30 s from now, the runner keeps every process of its running jobs at macOS background priority; once it is not, the runner restores them and then leaves later processes alone. The runner reads the path with one lstat and never opens it. A host not listed has no signal.",
+    "hold_file": {},
     "fix_guard": {
       "package": "web",
       "project": "example/web",
       "kind": "legacy-web-fix-guard-temp"
     }
+  },
+  "docker_cleanup": {
+    "_doc": "router/cleanup.py and cr_remote.py: Mac mini Colima online fstrim when unused datadisk blocks reach trim_slack_gb. Set to 0 (or omit this block) to disable.",
+    "trim_slack_gb": 0
   },
   "deploy": {
     "origin": "https://github.com/example/compute-router-site.git",

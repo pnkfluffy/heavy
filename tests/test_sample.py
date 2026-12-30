@@ -14,9 +14,8 @@ from types import SimpleNamespace
 from unittest import mock
 import os as _os, sys as _sys  # noqa: E401
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
-import installed_runner  # noqa: E402
+from installed_runner import SOURCE, heavy  # noqa: E402
 
-SOURCE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "router", "remote", "cr_remote.py")
 FIELDS = ("op", "host", "cores", "cpu_busy", "cpu_now", "mem_gb", "mem_free_gb", "pressure", "swapout_rate",
           "disk_free_gb", "jobs")
 
@@ -55,8 +54,7 @@ class Sample(unittest.TestCase):
         shutil.rmtree(self.folder, ignore_errors=True)
 
     def install(self, budget=None):
-        with open(SOURCE) as stream:
-            text = installed_runner.embed(stream.read())
+        text = heavy.runner_body(SOURCE)
         if budget is not None:
             old = "SAMPLE_WRITE_BUDGET_S = 10.0"
             self.assertEqual(text.count(old), 1)

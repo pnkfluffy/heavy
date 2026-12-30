@@ -31,8 +31,8 @@ class PinRule(unittest.TestCase):
     def test_the_wiring_ends_a_real_run_before_the_queue(self):
         with open(os.path.join(ROOT, "router", "heavy.py")) as stream:
             source = stream.read()
-        check = source.index("    pin_rule = strict_pin_rule_refusal(forced_host if strict_host and not quiet_hotfix else None, cfg)")
-        self.assertLess(check, source.index("        refused = {h: host_job_refusal(h, cfg) for h in (cfg.get(\"machines\") or {})}"))
+        check = source.index("    pin_rule = strict_pin_rule_refusal(forced_host if strict_host else None, cfg)")
+        self.assertLess(check, source.index("        refused = {h: host_job_refusal(h, cfg) for h in fleet.section(cfg, \"machines\")}"))
         block = source[check:check + 900]
         self.assertIn("say(", block)                        # stderr
         self.assertIn("if not dry:", block)                 # `where` goes on and prints its result line

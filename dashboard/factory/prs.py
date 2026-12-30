@@ -1,324 +1,196 @@
-"""The PR view: one row per PR at the furthest stage it has reached, read from the API object that server.build() makes.
+"""Read one row per PR at its furthest stage from the Factory API.
 
-A row's `state` is one of STATES; `stage` is the station the page draws it at. Each project is read by its landing
-adapter from the project options ("ledger", "jobs", "pulls"), so the code names no project. A "direct" project has no
-merge batch: its PR goes from Merge straight to Release, and never waits for a batch or a verdict. `rows(api, now)` also
-reads an older moment of the same object: a fact counts only once its time is at or before `now`. The landing queues,
-the queue jobs and the running batches have no history, so they count only near the moment the object was built.
+Historical views count only facts at or before now. Live queue jobs and running batches need a current sample.
 """
+from __future__ import annotations
+
 import re
+from collections.abc import Callable, Iterable
+from typing import cast
 
-RECENT_S = 3600      # landed, fixed forward or reverted in the last hour
-LIVE_S = 120         # snapshot-only facts count this close to built_at
-AT_MERGE_S = 300     # a direct project's PR shows at Merge this long, then at Release (no live release to wait for)
-TITLE_MAX = 60
+from model import Obj, Row, must, num, obj, objs, raw, record, text
+from pr_model import FIXED, GREEN, RED, Fact, Floor, Landed, PrRevert, Rows, at_or_before, batch_verdict, state_of
 
-STATES = {           # state -> (stage, words)
-    "in_gate": ("landing", "in gate"),
-    "waiting_gate": ("landing", "waiting for a gate"),
-    "landed": ("merge", "landed"),
-    "in_batch": ("batch", "in batch"),
-    "waiting_batch": ("batch", "waiting for a batch"),
-    "red_batch": ("verdict", "red batch"),
-    "culprit": ("verdict", "culprit"),
-    "reverted": ("revert", "reverted"),
-    "fixed_later": ("revert", "fixed by a later landing"),
-    "released": ("release", "released"),
-    "direct": ("release", "straight from Merge, no merge batch"),
-    "verified": ("release", "verified green"),
-    "no_verdict": ("batch", "no verdict after an hour"),
-    "no_release": ("merge", "no release after an hour"),
-}
-GREEN = {"green", "passed"}
-RED = {"red", "inherited"}
+LIVE_S = 120
+PASSING = GREEN | frozenset(("flaky",))
 PR_LABEL = re.compile(r"\bPR #(\d+)\b")
 TASK = re.compile(r"(\d+)$")
 
 
-def short(title):
-    title = " ".join(str(title or "").split())
-    return title if len(title) <= TITLE_MAX else title[:TITLE_MAX - 1].rstrip() + "…"
-
-
-def task_id(value):
+def task_id(value: object) -> str | None:
     m = TASK.search(str(value or ""))
     return m.group(1) if m else None
 
 
-def at_or_before(t, now):
-    return t is not None and t <= now
+def part(api: Obj, key: str, line: str) -> Obj:
+    return record(api, key, line)
 
 
-class Rows:
-    """PR facts by (line, id); id is the PR number, or the landed commit for a project that lands jobs, or the queued
-    job. A commit seen with its PR is that PR's row from then on, so a PR named only by its commit is never a second row."""
-
-    def __init__(self):
-        self.by, self.pr_of = {}, {}
-
-    def get(self, line, pr=None, sha=None, ident=None):
-        short = (sha or "")[:8]
-        if pr is None and not ident:
-            pr = self.pr_of.get((line, short))
-        elif pr is not None and short:
-            self.pr_of[line, short] = pr
-            if (line, short) in self.by and (line, pr) not in self.by:
-                self.by[line, pr] = dict(self.by.pop((line, short)), pr=pr, key=pr)
-        key = (line, pr if pr is not None else ident or short)
-        if key not in self.by:
-            self.by[key] = {"line": line, "pr": pr, "sha": short or None, "title": None, "task": None,
-                            "ready": None, "gate_start": None, "landed": None, "batch": None, "batch_start": None,
-                            "verdict_at": None, "verdict": None, "running": False, "gate": None, "jobs": [],
-                            "gates": [], "red": None, "culprit": None, "revert": None, "back": False, "key": key[1]}
-        r = self.by[key]
-        if sha and not r["sha"]:
-            r["sha"] = sha[:8]
-        return r
+def land_all(rows: Rows, line: str, api: Obj, now: float, when: str,
+             parse: Callable[[Obj], Landed]) -> list[Fact]:
+    """Fold the landings of a line at or before `now` (time field `when`) into their rows; -> those rows."""
+    return [rows.land(line, parse(x), now) for x in objs(part(api, "landings", line).get("last"))
+            if at_or_before(num(x.get(when)), now)]
 
 
-def red_rows(api, line):
-    return (((api.get("reds") or {}).get("lines") or {}).get(line) or {}).get("last") or []
-
-
-def red_open(red, now):
-    return at_or_before(red.get("red_at"), now) and (red.get("closed_at") is None or red["closed_at"] > now)
-
-
-def read_reds(rows, line, reds, now, members):
+def read_reds(rows: Rows, line: str, api: Obj, now: float, members: Callable[[Obj], Iterable[Fact]]) -> None:
     """Culprits, reverts and the PRs inside a red batch that is still open at `now`."""
-    for red in reds:
-        if not at_or_before(red.get("red_at"), now):
+    for red in objs(record(api, "reds", "lines", line).get("last")):
+        red_at, closed_at = num(red.get("red_at")), num(red.get("closed_at"))
+        if not at_or_before(red_at, now):
             continue
-        open_now = red_open(red, now)
-        if open_now:
-            for r in members(red):
-                r["red"] = r["red"] or red.get("run") or red.get("batch")
-        c = red.get("culprit") or {}
-        named = (red.get("bisect") or {}).get("finished_at")
-        if not (c.get("pr") or c.get("sha")) or not at_or_before(named or red["red_at"], now):
+        open_now = not at_or_before(closed_at, now)
+        who = cast("str | None", record(red, "story").get("who"))
+        for f in members(red) if open_now else ():
+            f.red, f.blocked_by = True, f.blocked_by or who
+        c, named = record(red, "culprit"), num(record(red, "bisect").get("finished_at"))
+        pr, sha = cast("int | None", c.get("pr")), cast("str | None", c.get("sha"))
+        if not (pr or sha) or not at_or_before(named or red_at, now):
             continue
-        r = rows.get(line, c.get("pr"), c.get("sha"))
-        r["task"] = r["task"] or task_id(c.get("job"))
-        rv = red.get("revert") or {}
-        if rv.get("state") == "landed" and at_or_before(rv.get("landed_at"), now):
-            r["revert"] = {"state": "reverted", "ref": rv.get("ref"), "at": rv["landed_at"]}
-        elif not open_now and red.get("closed_at"):
-            if not r["revert"]:
-                r["revert"] = {"state": "fixed_later", "ref": None, "at": red["closed_at"]}
+        f = rows.get(line, pr, sha)
+        m = obj(next((m for m in objs(api.get("merge_history")) if text(m["sha"])[:8] == f.sha), None))
+        f.task, f.title, f.landed = f.task or task_id(c.get("job")), f.title or cast("str | None", m.get("title")), f.landed or num(m.get("merged_at"))
+        rv = record(red, "revert")
+        if rv.get("state") == "landed" and at_or_before(at := num(rv["landed_at"]), now):
+            f.revert = PrRevert("reverted", cast("str | None", rv.get("ref")), must(at))
+        elif not open_now and red.get("closed_by") in FIXED:
+            f.revert = f.revert or PrRevert("fixed_later", None, must(closed_at))
         elif open_now:
-            r["culprit"] = red.get("run") or red.get("batch")
+            f.culprit = cast("str | None", red.get("run") or red.get("batch"))
 
 
-def read_ledger(rows, line, api, now, live):
-    flow = api.get("flow") or {}
-    land = (api.get("landing") or {}).get(line) or {}
+def _read_batches(rows: Rows, line: str, flow: Obj, now: float, live: bool) -> None:
+    for x in (r for r in objs(flow.get("batch_history")) if r.get("line") == line):
+        if not at_or_before(at := num(x.get("at")), now):
+            continue
+        f = rows.get(line, cast(int, x["pr"]))
+        f.title, f.landed, f.batch = f.title or cast("str | None", x.get("title")), f.landed or at, f.batch or cast("str | None", x.get("run"))
+        if at_or_before(start := num(x.get("started_at")), now):
+            f.batch_start = f.batch_start or start
+        if at_or_before(end := num(x.get("finished_at")), now):
+            f.verdict, f.verdict_at = batch_verdict(cast(str, x["outcome"])), end
+    for b in (r for r in objs(flow.get("batches")) if r.get("line") == line):
+        run, start = cast("str | None", b.get("run")), num(b.get("start"))
+        end, state = num(b.get("end")), cast("str | None", b.get("state"))
+        for p in objs(b.get("prs")):
+            f = rows.get(line, cast(int, p["pr"]))
+            f.title = f.title or cast("str | None", p.get("title"))
+            if f.batch in (None, run):
+                f.batch, f.batch_start = run, start or f.batch_start
+                f.running = live and state == "running"
+                if end and at_or_before(end, now) and state not in ("running", None):
+                    f.verdict, f.verdict_at = f.verdict or state, f.verdict_at or end
+
+
+def read_ledger(rows: Rows, line: str, api: Obj, now: float, live: bool) -> None:
+    flow = record(api, "flow")
     if live:
-        for x in land.get("active") or []:
-            r = rows.get(line, x["pr"])
-            r["gate"] = "in_gate"
-            r["ready"] = now - x.get("asked_s", 0)
-            r["gate_start"] = now - x.get("ran_s", 0)
-        for x in (land.get("queued") or []) + (land.get("held") or []):
-            r = rows.get(line, x["pr"])
-            r["gate"] = r["gate"] or "waiting_gate"
-            r["ready"] = now - x.get("waited_s", 0)
-    L = (api.get("landings") or {}).get(line) or {}
-    for x in L.get("last") or []:
-        if not at_or_before(x.get("at"), now):
-            continue
-        r = rows.get(line, x["pr"], x.get("sha"))
-        r.update(title=r["title"] or x.get("title"), landed=x["at"], batch=x.get("batch") or x.get("tested_by"))
-        if at_or_before(x.get("tested_at"), now):
-            r.update(verdict=x.get("tested_state") or x.get("verdict"), verdict_at=x["tested_at"])
-    for x in flow.get("batch_history") or []:
-        if x.get("line") != line or not at_or_before(x.get("at"), now):
-            continue
-        r = rows.get(line, x["pr"])
-        r.update(title=r["title"] or x.get("title"), landed=r["landed"] or x["at"])
-        if at_or_before(x.get("started_at"), now):
-            r["batch_start"] = r["batch_start"] or x["started_at"]
-        if at_or_before(x.get("finished_at"), now):   # its own first batch, not a later one that covers it
-            r.update(verdict={"reverted": "red", "culprit": "red"}.get(x["outcome"], x["outcome"]), verdict_at=x["finished_at"])
-    for b in flow.get("batches") or []:
-        if b.get("line") != line:
-            continue
-        for p in b.get("prs") or []:
-            r = rows.get(line, p["pr"])
-            r["title"] = r["title"] or p.get("title")
-            if r["batch"] in (None, b["run"]):
-                r.update(batch=b["run"], batch_start=b.get("start") or r["batch_start"])
-                r["running"] = live and b.get("state") == "running"
-                if b.get("end") and at_or_before(b["end"], now) and b.get("state") not in ("running", None):
-                    r.update(verdict=r["verdict"] or b["state"], verdict_at=r["verdict_at"] or b["end"])
-    for a in (flow.get("calls") or {}).get("answers") or []:
-        if at_or_before(a.get("at"), now) and (line, a.get("pr")) in rows.by:
-            rows.by[(line, a["pr"])]["gates"].append({"at": a["at"], "ran_s": a.get("ran_s"), "word": a.get("word"),
-                                                      "gates": a.get("gates")})
-    for x in flow.get("back") or []:
-        if (line, x.get("pr")) in rows.by or x.get("back"):
-            r = rows.get(line, x["pr"], x.get("sha"))
-            r["task"] = r["task"] or task_id(x.get("lane"))
-            r["title"] = r["title"] or x.get("title")
-            r["back"] = bool(x.get("back")) and at_or_before(x.get("at"), now)
-
-    def members(red):
-        run = red.get("run")
-        return [r for r in rows.by.values() if r["line"] == line and r["batch"] == run
-                or r["line"] == line and r["verdict"] in RED and r["verdict_at"] == red.get("red_at")]
-    read_reds(rows, line, red_rows(api, line), now, members)
+        land = part(api, "landing", line)
+        for x in objs(land.get("active")):
+            f = rows.get(line, cast(int, x["pr"]))
+            f.gate, f.ready, f.gate_start = "in_gate", now - must(x.get("asked_s", 0)), now - must(x.get("ran_s", 0))
+        for x in objs(land.get("queued")) + objs(land.get("held")):
+            f = rows.get(line, cast(int, x["pr"]))
+            f.gate, f.ready = f.gate or "waiting_gate", now - must(x.get("waited_s", 0))
+    land_all(rows, line, api, now, "at", lambda x: Landed(
+        must(x["at"]), cast(int, x["pr"]), cast("str | None", x.get("sha")), cast("str | None", x.get("title")),
+        batch=cast("str | None", x.get("batch") or x.get("tested_by")),
+        verdict=cast("str | None", x.get("tested_state") or x.get("verdict")), verdict_at=num(x.get("tested_at"))))
+    _read_batches(rows, line, flow, now, live)
+    for a in objs(record(flow, "calls").get("answers")):
+        at, pr = num(a.get("at")), cast(int, a.get("pr"))
+        if at is not None and at <= now and (f := rows.by.get((line, pr))):
+            f.gates.append((at, dict({"at": at}, **{key: raw(a.get(key)) for key in ("ran_s", "word", "gates")})))
+    for x in objs(flow.get("back")):
+        pr, back = cast(int, x.get("pr")), bool(x.get("back"))
+        if (line, pr) in rows.by or back:
+            f = rows.get(line, cast(int, x["pr"]), cast("str | None", x.get("sha")))
+            f.task, f.title = f.task or task_id(x.get("lane")), f.title or cast("str | None", x.get("title"))
+            f.back = back and at_or_before(num(x.get("at")), now)
+    read_reds(rows, line, api, now, lambda red: [
+        f for f in rows.by.values()
+        if f.line == line and (f.batch == red.get("run") or f.verdict in RED and f.verdict_at == red.get("red_at"))])
 
 
-def read_jobs(rows, line, api, now, live):
-    L = (api.get("landings") or {}).get(line) or {}
-    reds = red_rows(api, line)
-    for x in L.get("last") or []:
-        if not at_or_before(x.get("time"), now):
-            continue
-        r = rows.get(line, None, x.get("sha"))
-        r.update(task=r["task"] or task_id(x.get("job")), landed=x["time"], batch=x.get("batch"))
-        r["title"] = r["title"] or (f"job {x['job']}" if x.get("job") else None)
-        if at_or_before(x.get("batch_at"), now):
-            r.update(verdict=x.get("batch_verdict"), verdict_at=x["batch_at"])
+def read_jobs(rows: Rows, line: str, api: Obj, now: float, live: bool) -> None:
+    land = part(api, "landings", line)
+    land_all(rows, line, api, now, "time", lambda x: Landed(
+        must(x["time"]), sha=cast("str | None", x.get("sha")), title=f"job {x['job']}" if x.get("job") else None,
+        task=task_id(x.get("job")), batch=cast("str | None", x.get("batch")),
+        verdict=cast("str | None", x.get("batch_verdict")), verdict_at=num(x.get("batch_at"))))
     if live:
-        for b in L.get("running") or []:
-            for m in b.get("rows") or []:
-                r = rows.get(line, None, m.get("sha"))
-                r.update(batch=b.get("name"), batch_start=b.get("time"), running=True)
-                r["task"] = r["task"] or task_id(m.get("job"))
-        for i, q in enumerate(L.get("queue") or []):
-            r = rows.get(line, ident=f"job {q['job']}")
-            r.update(gate="waiting_gate", ready=q.get("time"), task=task_id(q["job"]), title=f"job {q['job']}")
-
-    def members(red):
-        name = red.get("batch")
-        out = []
-        for r in rows.by.values():
-            if r["line"] != line or r["verdict"] not in RED:
-                continue
-            if r["batch"] == name or r["verdict"] == "inherited" and red["red_at"] <= (r["verdict_at"] or 0):
-                out.append(r)
-        return out
-    read_reds(rows, line, reds, now, members)
+        for b in objs(land.get("running")):
+            name, at = cast("str | None", b.get("name")), num(b.get("time"))
+            for m in objs(b.get("rows")):
+                f = rows.get(line, sha=cast("str | None", m.get("sha")))
+                f.batch, f.batch_start, f.running, f.task = name, at, True, f.task or task_id(m.get("job"))
+        for q in objs(land.get("queue")):
+            job = f"job {q['job']}"
+            f = rows.get(line, ident=job)
+            f.gate, f.ready, f.task, f.title = "waiting_gate", num(q.get("time")), task_id(q["job"]), job
+    read_reds(rows, line, api, now, lambda red: [
+        f for f in rows.by.values() if f.line == line and f.verdict in RED and
+        (f.batch == red.get("batch") or f.verdict == "inherited" and must(red["red_at"]) <= (f.verdict_at or 0))])
 
 
-def read_pulls(rows, line, api, now, live):
-    """Merged pull requests. A project with a merge batch (Heavy) also has each PR's first batch in the flow's
-    batch_history and the running batches in its verdicts: a batch tests main at its tip, so it covers every
-    landing after the newest green tip, up to and including its own."""
-    landed = []
-    for x in ((api.get("landings") or {}).get(line) or {}).get("last") or []:
-        if at_or_before(x.get("at"), now):
-            r = rows.get(line, x["pr"], x.get("sha"))
-            r.update(title=x.get("title"), landed=x["at"], ready=x.get("requested_at"))
-            landed.append(r)
-    for x in (api.get("flow") or {}).get("batch_history") or []:
-        r = rows.by.get((line, x.get("pr")))
-        if x.get("line") == line and r and r["landed"] and at_or_before(x.get("finished_at"), now):
-            r.update(batch=x.get("run"), batch_start=x.get("started_at"), verdict_at=x["finished_at"],
-                     verdict={"reverted": "red", "culprit": "red"}.get(x["outcome"], x["outcome"]))
-    green = max((r["landed"] for r in landed if r["verdict"] in GREEN), default=0)
-    after = sorted((r for r in landed if r["landed"] > green), key=lambda r: r["landed"])
-    for r in after:
-        if r["verdict"] in RED:
-            r["red"] = r["batch"] or "after the last green"
-    running = ((api.get("verdicts") or {}).get(line) or {}).get("running") or []
-    for b in running if live else []:
-        head = (b.get("head") or b.get("sha") or "")[:8]
-        tip = next((i for i, r in enumerate(after) if head and r["sha"] and r["sha"].startswith(head)), None)
-        for r in after[:tip + 1] if tip is not None else []:
-            if r["verdict"] is None:
-                r.update(batch=b.get("run"), batch_start=api["built_at"] - (b.get("ran_s") or 0), running=True)
+def read_pulls(rows: Rows, line: str, api: Obj, now: float, live: bool) -> None:
+    landed = land_all(rows, line, api, now, "at", lambda x: Landed(
+        must(x["at"]), cast(int, x["pr"]), cast("str | None", x.get("sha")), cast("str | None", x.get("title")),
+        ready=num(x.get("requested_at"))))
+    for x in objs(record(api, "flow").get("batch_history")):
+        f = rows.by.get((line, cast(int, x.get("pr"))))
+        if x.get("line") == line and f and f.landed and at_or_before(end := num(x.get("finished_at")), now):
+            f.batch, f.batch_start, f.verdict_at = cast("str | None", x.get("run")), num(x.get("started_at")), end
+            f.verdict = batch_verdict(cast(str, x["outcome"]))
+    green = max((must(f.landed) for f in landed if f.verdict in PASSING), default=0)
+    after = sorted((f for f in landed if must(f.landed) > green), key=lambda f: must(f.landed))
+    for f in after:
+        f.red = f.verdict in RED
+    for b in objs(part(api, "verdicts", line).get("running")) if live else []:
+        head = text(b.get("head") or b.get("sha"))[:8]
+        tip = next((i for i, f in enumerate(after) if head and f.sha and f.sha.startswith(head)), -1)
+        for f in after[:tip + 1]:
+            if f.verdict is None:
+                f.batch, f.batch_start, f.running = cast("str | None", b.get("run")), must(api["built_at"]) - (num(b.get("ran_s")) or 0), True
 
 
 ADAPTERS = {"ledger": read_ledger, "jobs": read_jobs, "pulls": read_pulls}
 
 
-def read_queue_jobs(rows, lines, api, now):
-    """Gate jobs in the queue that name their PR ("PR #N ...")."""
-    for j in api.get("jobs") or []:
-        m = PR_LABEL.search(j.get("label") or "")
-        if not m or j.get("station") != "landing" or j.get("line") not in lines:
+def read_queue_jobs(rows: Rows, lines: set[str], api: Obj, now: float) -> None:
+    for j in objs(api.get("jobs")):
+        m, line = PR_LABEL.search(text(j.get("label"))), text(j.get("line"))
+        if not m or j.get("station") != "landing" or line not in lines:
             continue
-        r = rows.get(j["line"], int(m.group(1)))
-        r["jobs"].append(j["k"])
-        if j.get("state") == "running":
-            r["gate"] = "in_gate"
-            start = now - (j.get("ran_s") or 0)
-            r["gate_start"] = min(r["gate_start"] or start, start)
+        f = rows.get(line, int(m.group(1)))
+        f.jobs.append(cast(str, j["k"]))
+        running = j.get("state") == "running"
+        since = now - (num(j.get("ran_s" if running else "waited_s")) or 0)
+        if running:
+            f.gate, f.gate_start = "in_gate", min(f.gate_start or since, since)
         else:
-            r["gate"] = r["gate"] or "waiting_gate"
-            ready = now - (j.get("waited_s") or 0)
-            r["ready"] = min(r["ready"] or ready, ready)
+            f.gate, f.ready = f.gate or "waiting_gate", min(f.ready or since, since)
 
 
-def state_of(r, option, release, green_to, now):
-    """The furthest stage the PR has reached at `now`, or None when it left the view.
-
-    green_to: the newest landing time a green batch covers on this line; main is linear, so that batch verified
-    every landing before it too."""
-    rv = r["revert"]
-    reverted = rv and rv["state"] == "reverted"
-    if reverted and (r["back"] or now - rv["at"] < RECENT_S):
-        return "reverted"
-    if r["culprit"]:
-        return "culprit"
-    if rv and now - rv["at"] < RECENT_S:
-        return rv["state"]
-    if r["red"]:
-        return "red_batch"
-    if r["landed"] is None or reverted:
-        return r["gate"]
-    recent = now - r["landed"] < RECENT_S
-    released = release and at_or_before(release.get("at"), now) and r["landed"] <= release["at"]
-    if released and (recent or option["batch"] and r["verdict"] not in GREEN):
-        return "released"
-    if option.get("type") == "direct":
-        if release and release.get("at"):
-            return None if released else "landed" if recent else "no_release"
-        return None if not recent else "landed" if now - r["landed"] < AT_MERGE_S else "direct"
-    if option["batch"]:
-        if r["verdict"] in GREEN or r["verdict"] not in RED and r["landed"] <= green_to and not r["running"]:
-            return "verified" if recent else None
-        if r["running"]:
-            return "in_batch"
-        if r["verdict"] not in RED:
-            return "waiting_batch" if recent else "no_verdict"
-    return "landed" if recent else None
-
-
-def rows(api, now=None):
+def rows(api: Obj, now: float | None = None) -> list[Row]:
     """API object -> the `prs` list: one row per PR in view, newest landing or request first."""
-    now = api["built_at"] if now is None else now
-    live = abs(now - api["built_at"]) <= LIVE_S
-    options = {o["id"]: o for o in api.get("projects") or []}
+    built = must(api["built_at"])
+    now = built if now is None else now
+    live = abs(now - built) <= LIVE_S
+    options = {cast(str, o["id"]): o for o in objs(api.get("projects"))}
     facts = Rows()
     if live:
         read_queue_jobs(facts, set(options), api, now)
     for line, option in options.items():
-        read = ADAPTERS.get(option.get("landing"))
-        if read:
+        if read := ADAPTERS.get(text(option.get("landing"))):
             read(facts, line, api, now, live)
-    green_to = {}
-    for r in facts.by.values():
-        if r["verdict"] in GREEN and r["landed"]:
-            green_to[r["line"]] = max(green_to.get(r["line"], 0), r["landed"])
-    out = []
-    for r in facts.by.values():
-        option = options[r["line"]]
-        state = state_of(r, option, (api.get("release") or {}).get(r["line"]), green_to.get(r["line"], 0), now)
-        if not state:
-            continue
-        stage, words = STATES[state]
-        if state in ("in_batch", "red_batch") and (r["batch"] or r["red"]):
-            words += f" {r['red'] or r['batch']}" if state == "red_batch" else f" {r['batch']}"
-        out.append({
-            "key": f"{r['line']}:{r['key']}",
-            "line": r["line"], "pr": r["pr"], "sha": r["sha"], "title": short(r["title"]),
-            "stage": stage, "state": state, "sub": words, "batch": r["batch"], "back": r["back"] and state == "reverted",
-            "times": {"ready": r["ready"], "gate_start": r["gate_start"], "landed": r["landed"],
-                      "batch_start": r["batch_start"], "verdict": r["verdict_at"]},
-            "verdict": r["verdict"], "revert": r["revert"], "task": r["task"], "jobs": r["jobs"],
-            "gates": sorted(r["gates"], key=lambda g: g["at"]),
-        })
-    out.sort(key=lambda x: -(x["times"]["landed"] or x["times"]["ready"] or x["times"]["gate_start"] or now))
-    return out
+    green_to: dict[str, float] = {}
+    for f in facts.by.values():
+        passing = PASSING if options[f.line].get("landing") == "pulls" else GREEN
+        if f.landed and (f.verdict in passing or f.sha and f.sha == part(api, "verified", f.line).get("sha")):
+            green_to[f.line] = max(green_to.get(f.line, 0), f.landed)
+    floors = {line: Floor(o.get("type") == "direct", cast(bool, o["batch"]), num(part(api, "release", line).get("at")),
+                          green_to.get(line, 0), "unread" not in part(api, "verdicts", line), o.get("landing") == "pulls")
+              for line, o in options.items()}
+    ordered = sorted(facts.by.values(), key=lambda f: -(f.landed or f.ready or f.gate_start or now))
+    return [f.row(state) for f in ordered if (state := state_of(f, floors[f.line], now))]

@@ -25,6 +25,7 @@ MODE picks its behaviour:
   cap1          a running cap of 1: a take holds the one place for 90 s, a quote holds nothing
   old           a plug older than quote: quote gets the unknown op error, everything else as ok
   beatforever   start: accepted, phase execution, then a beat every BEAT_S and never an end; cancel confirmed
+  live          start: as ok, with the beats of LIVE_BEATS
   script        the JSON file SCRIPT, read again at each request, says what happens (heavy's job tests write it):
                 offer {..}     fields over the free take (take false with a why: a refusal)
                 refuse TEXT    start ends at prepare with this why, before any claim (a start-role plug, a command
@@ -53,6 +54,10 @@ import uuid
 V = 1
 REFUSAL = "Fake day window: 3 free day starts (closed; opens at 20)"
 DRAINING = "plug draining"
+LIVE_BEATS = ({"live": {"cpu_pct": 42.5, "mem_pct": 25.0, "mem_used_gb": 4.0, "mem_limit_gb": 16.0, "cpus": 8}},
+              {"live": {"cpu_pct": -1, "mem_pct": "50", "cpus": True, "mem_used_gb": float("nan"), "mem_limit_gb": 16,
+                        "load": 3}},
+              {"live": "busy"}, {"live": {}}, {})
 
 
 def peer(conn):
@@ -165,11 +170,12 @@ class Plug:
         if self.mode == "outcrash":
             self.send(conn, {"ev": "out", "fd": 1, "b64": base64.b64encode(b"ran\n").decode()})
             os._exit(3)
-        if self.mode in ("ok", "slowclaim", "ticket"):
+        if self.mode in ("ok", "slowclaim", "ticket", "live"):
             for name in ("prepare", "transfer_in", "execution", "copy_back"):
                 self.send(conn, {"ev": "phase", "name": name, "t": time.time()})
             self.send(conn, {"ev": "out", "fd": 1, "b64": base64.b64encode(b"hello\n").decode()})
-            self.send(conn, {"ev": "beat", "t": time.time()})
+            for beat in LIVE_BEATS if self.mode == "live" else ({},):
+                self.send(conn, dict(beat, ev="beat", t=time.time()))
             self.send(conn, {"ev": "end", "exit": 0, "stage": "copy_back", "infra": False, "why": None, "copied": 1,
                         "env_id": "env-1", "refused": None, "out_overflow": False, "facts": {}})
             self.leases.discard(lease)

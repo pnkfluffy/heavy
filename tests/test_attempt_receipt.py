@@ -1,4 +1,5 @@
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -136,8 +137,8 @@ class AttemptReceipt(unittest.TestCase):
                 mock.patch.dict(os.environ, COMPUTE_CALLER=heavy.LEGACY_OWNER), \
                 mock.patch.multiple(heavy, DATA=folder, LOG=os.path.join(folder, "jobs.log"),
                                     TIMING_LOG=os.path.join(folder, "jobs-timing.log"),
-                                    LOCAL_RUN=folder, _GATE_JOB={}, _REF_JOB={}, ciq_client=queue), \
-                mock.patch.dict(heavy._INFRA_ATTEMPT, root_job=None), \
+                                    LOCAL_RUN=folder, _GATE_JOB=heavy.job_record.Job(), _REF_JOB={}, ciq_client=queue), \
+                mock.patch.object(heavy, "_INFRA_ATTEMPT", dataclasses.replace(heavy._INFRA_ATTEMPT, root_job=None)), \
                 mock.patch.object(heavy, "load_cfg", return_value=cfg), \
                 mock.patch.object(heavy, "caller_identity", return_value={"caller_origin": "review.service"}), \
                 mock.patch.object(heavy, "ensure_cache"), mock.patch.object(heavy, "caller_tmp_setup"), \
@@ -149,12 +150,12 @@ class AttemptReceipt(unittest.TestCase):
 
     def test_agent_extension_absent_routes_silently(self):
         stderr = io.StringIO()
-        attempt = {"index": 0}
+        attempt = heavy.retry.Attempts()
         with mock.patch.dict(sys.modules, {"agent_run": None}), \
                 mock.patch.object(heavy, "_INFRA_ATTEMPT", attempt), contextlib.redirect_stderr(stderr):
             self.assertIsNone(heavy.agent_inplace.enter(heavy, {}, [], [], {"root": None}))
         self.assertEqual(stderr.getvalue(), "")
-        self.assertNotIn("routed_reason", attempt)
+        self.assertIsNone(attempt.routed_reason)
 
     def test_routed_reason_matches_the_decision_in_submit_and_run_receipts(self):
         call = heavy.agent_inplace.Call(lane="work", home=True, home_name=heavy.AGENT_HOME_HOST,
@@ -168,13 +169,13 @@ class AttemptReceipt(unittest.TestCase):
             with mock.patch.dict(sys.modules, extensions), \
                     mock.patch.dict(os.environ, {"HEAVY_ATTEMPT_FILE": attempt}), \
                     mock.patch.multiple(heavy, DATA=folder, LOG=log,
-                                            TIMING_LOG=os.path.join(folder, "jobs-timing.log"), _REF_JOB={}, _INFRA_ATTEMPT={"index": 0}), \
+                                            TIMING_LOG=os.path.join(folder, "jobs-timing.log"), _REF_JOB={}, _INFRA_ATTEMPT=heavy.retry.Attempts()), \
                     mock.patch.object(heavy.agent_inplace, "facts", return_value=call), contextlib.redirect_stderr(stderr):
                 heavy.agent_inplace.enter(heavy, {}, [], [], {"root": None})
                 self.assertEqual(stderr.getvalue(), "[heavy] routed, not in place: %s\n" % reason)
 
                 for index, job in enumerate(("first", "retry")):
-                    heavy._INFRA_ATTEMPT["index"] = index
+                    heavy._INFRA_ATTEMPT.index = index
                     if index:
                         heavy.agent_inplace.enter(heavy, {}, [], [], {"root": None})
                     heavy.write_job_state("queued")

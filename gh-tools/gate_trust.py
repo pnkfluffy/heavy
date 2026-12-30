@@ -1,47 +1,41 @@
-"""Who may run code on the gate hosts.
+"""Pin each enrolled repository to its numeric GitHub ID. Run a PR head only if GitHub identifies its pusher as a site-approved account."""
+from __future__ import annotations
 
-A repository name is not an identity: a deleted repository's name can be reused. Each enrolled repository pins its
-numeric GitHub ID (site file `enrolled.<project>.repo_id`), and the gate refuses the repository when GitHub's ID for
-the name differs.
-
-The PR author does not decide who wrote the head: any account with write access can push to a PR branch. The gate
-reads who pushed each PR head from the repository activity API (one call per head, then cached) and runs only heads
-pushed by the site's `pushers`. A pusher it cannot read is refused. A project file can change none of this.
-"""
 import time
 import urllib.parse
+from collections.abc import Callable, Iterable, Mapping
+from typing import cast, final
 
 UNKNOWN_RETRY_S = 300       # an unknown pusher is read again after this delay, not on every pass
 
 
-def valid_id(value):
+def valid_id(value: object) -> bool:
     return type(value) is int and value > 0
 
 
-def repo_refusal(slug, pinned, repo):
-    """Why GitHub's answer for `slug` is not the configured repository, or None."""
+def repo_refusal(slug: str, pinned: object, repo: object) -> str | None:
     if not valid_id(pinned):
         return 'the enrollment has no repo_id for this repository'
-    if (repo.get('full_name') or '').lower() != slug:
+    row = cast(Mapping[str, object], repo)
+    if (cast('str | None', row.get('full_name')) or '').lower() != slug:
         return 'GitHub returned a different repository name'
-    if not valid_id(repo.get('id')):
+    if not valid_id(repo_id := row.get('id')):
         return 'GitHub did not provide a repository ID'
-    if repo['id'] != pinned:
-        return f'GitHub repository ID {repo["id"]} is not the pinned repo_id {pinned}'
-    return None
+    return f'GitHub repository ID {repo_id} is not the pinned repo_id {pinned}' if repo_id != pinned else None
 
 
+@final
 class Pushers:
     """The account that pushed each PR head. Only the gate's discovery pass uses it, so it needs no lock."""
 
-    def __init__(self, gh, slug, allowed, clock=time.monotonic):
+    def __init__(self, gh: Callable[[str], object], slug: str, allowed: Iterable[str],
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.gh, self.slug, self.clock = gh, slug, clock
         self.allowed = {login.lower() for login in allowed}
-        self.known = {}         # head sha -> login that pushed it
-        self.retry_at = {}      # head sha -> clock time of the next lookup of an unknown pusher
+        self.known: dict[object, str] = {}         # head sha -> login that pushed it
+        self.retry_at: dict[object, float] = {}      # head sha -> clock time of the next lookup of an unknown pusher
 
-    def refusal(self, branch, sha):
-        """Why the gate must not run this PR head, or None."""
+    def refusal(self, branch: object, sha: object) -> str | None:
         login = self.known.get(sha)
         if login is None:
             if self.clock() < self.retry_at.get(sha, 0):
@@ -54,21 +48,19 @@ class Pushers:
             self.retry_at.pop(sha, None)
         return None if login.lower() in self.allowed else f'pusher {login!r} is not in the allow-list'
 
-    def lookup(self, branch, sha):
+    def lookup(self, branch: object, sha: object) -> tuple[str | None, str | None]:
         """(login, None) when the newest push to the branch made `sha` its head, else (None, reason)."""
-        if not (isinstance(branch, str) and branch and isinstance(sha, str) and sha):
+        if not isinstance(branch, str) or not isinstance(sha, str) or '' in (branch, sha):
             return None, 'GitHub did not give the head branch'
         query = urllib.parse.urlencode({'ref': 'refs/heads/' + branch, 'per_page': 1})
         try:
             rows = self.gh(f'repos/{self.slug}/activity?{query}')
         except Exception as error:      # GitHub, the network or gh itself: never run an unverified head
             return None, 'activity API: ' + str(error)[-160:]
-        row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else None
-        if row is None:
+        if not (isinstance(rows, list) and rows and isinstance(first := cast(list[object], rows)[0], dict)):
             return None, 'no push to the branch in the activity API'
+        row = cast(Mapping[str, object], first)
         if row.get('after') != sha:
             return None, 'the newest push to the branch is not this head'
-        login = (row.get('actor') or {}).get('login')
-        if not (isinstance(login, str) and login):
-            return None, 'the push has no actor'
-        return login, None
+        login = cast(Mapping[str, object], row.get('actor') or {}).get('login')
+        return (login, None) if isinstance(login, str) and login else (None, 'the push has no actor')

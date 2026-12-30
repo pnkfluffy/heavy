@@ -1,6 +1,6 @@
 """A plug reply line that nests deeper than the JSON parser can follow (well under LINE_MAX) is an invalid reply:
 offer says no and strikes the plug, start ends at prepare and cancels, as for any other broken line
-(router/outside.py, docs/OUTSIDE-RUNNERS.md). One fake plug socket in this process; no plug code."""
+(router/outside.py). One fake plug socket in this process; no plug code."""
 import os
 import shutil
 import socket

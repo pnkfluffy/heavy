@@ -1,23 +1,31 @@
+import atexit
+import errno
 import importlib.util
 import json
 import os
 import time
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 import urllib.parse
+from concurrent.futures import Future
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event
 from unittest import mock
 import sys as _s, pathlib as _p; _s.path.append(str(next(d / "router" for d in _p.Path(__file__).resolve().parents if (d / "router" / "site_names.py").is_file()))); from site_names import T  # noqa: E402,E702  (real names: config/names.json)
+import fast_tools
 import peak_admission
+
+fast_tools.install()
 
 spec = importlib.util.spec_from_file_location('pr_gate', Path(__file__).resolve().parent / 'pr_gate.py')
 pr_gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pr_gate)
+fast_tools.reuse_git_reads(sys.modules['engine.tree'])
 
 MAIN, CIQ = 'main', 'queue/ciq'
 PROJECT_FILE = '.ci/factory.json'
@@ -62,7 +70,7 @@ while [ "$1" != "--" ]; do
 done
 shift
 if [ -n "$HEAVY_FAKE_EXIT" ]; then exit "$HEAVY_FAKE_EXIT"; fi
-sleep "${HEAVY_FAKE_QUEUE_S:-0}"
+if [ -n "$HEAVY_FAKE_QUEUE_S" ]; then sleep "$HEAVY_FAKE_QUEUE_S"; fi
 if [ -n "$HEAVY_FAKE_QUEUE_STATE" ]; then
     /usr/bin/python3 -c 'import json, pathlib, sys, time
 pid = int(sys.argv[1])
@@ -81,15 +89,69 @@ def git(cwd, *args):
                                    GIT_COMMITTER_EMAIL='t@t')).stdout.strip()
 
 
+def quoted(path):
+    return '"%s"' % path.replace('\\', '\\\\').replace('"', '\\"')
+
+
+def fast_import(repo, commits):
+    """Write each (ref, parents, files, message) commit into repo with one git process and return their shas.
+
+    A commit holds its first parent's tree with `files` written (a text) or deleted (None); parents may name an
+    earlier commit as ':N' (1-based); a ref of None leaves the commit unreferenced. GIT_AUTHOR_DATE and
+    GIT_COMMITTER_DATE set the dates as they do for git commit."""
+    author, committer = (git(repo, 'var', 'GIT_%s_IDENT' % role) if 'GIT_%s_DATE' % role in os.environ
+                         else 't <t@t> %d +0000' % time.time() for role in ('AUTHOR', 'COMMITTER'))
+    stream = []
+    for mark, (ref, parents, files, message) in enumerate(commits, 1):
+        name = ref or 'refs/fixture/unreferenced'
+        stream += ['commit %s' % name, 'mark :%d' % mark, 'author ' + author, 'committer ' + committer,
+                   'data %d' % len(message.encode()), message]
+        stream += ['%s %s' % (kind, parent) for kind, parent in zip(['from'] + ['merge'] * len(parents), parents)]
+        for path, text in files.items():
+            stream += ['D ' + quoted(path)] if text is None else [
+                'M 100644 inline ' + quoted(path), 'data %d' % len(text.encode()), text]
+        stream += ['get-mark :%d' % mark]
+        if ref is None:
+            stream += ['reset ' + name, 'from ' + '0' * 40]
+    out = subprocess.run(['git', '-C', str(repo), 'fast-import', '--quiet', '--force'], check=True,
+                         input=('\n'.join(stream) + '\n').encode(), capture_output=True).stdout
+    return out.decode().split()
+
+
+_seed = []
+
+
+def seed():
+    """origin.git with the first commits of main and the CIQ branch, and an empty work repository; built once."""
+    if not _seed:
+        folder = Path(tempfile.mkdtemp(prefix='pr-gate-seed.'))
+        atexit.register(shutil.rmtree, folder, True)
+        git(folder, 'init', '-q', '--template=', '--bare', 'origin.git')
+        git(folder, 'init', '-q', '--template=', 'work')
+        for config in (folder / 'origin.git' / 'config', folder / 'work' / '.git' / 'config'):
+            with config.open('a') as stream:
+                stream.write('[maintenance]\n\tauto = false\n[receive]\n\tautogc = false\n')
+        fast_import(folder / 'origin.git', [
+            ('refs/heads/' + MAIN, [], {'tests/run.sh': 'exit 0\n', PROJECT_FILE: project_file(MAIN, MAIN_CHECKS)}, 'c'),
+            ('refs/heads/' + CIQ, [], {'test_ok.py': 'import unittest\nclass T(unittest.TestCase):\n'
+                                                     '    def test_ok(self): pass\n',
+                                       PROJECT_FILE: project_file(CIQ, CIQ_CHECKS)}, 'c')])
+        _seed.append(folder)
+    return _seed[0]
+
+
 class Fixture:
-    """A local origin with main, the CIQ branch and PR refs as GitHub keeps them, plus a fake GitHub API."""
+    """A local origin with main, the CIQ branch and PR refs as GitHub keeps them, plus a fake GitHub API.
+
+    Commits go straight into origin; work is a repository that borrows origin's objects."""
 
     def __init__(self, root):
         self.root = Path(root)
         self.origin = self.root / 'origin.git'
         self.work = self.root / 'work'
-        git(self.root, 'init', '-q', '--bare', str(self.origin))
-        git(self.root, 'init', '-q', str(self.work))
+        shutil.copytree(seed() / 'origin.git', self.origin, symlinks=True)
+        shutil.copytree(seed() / 'work', self.work, symlinks=True)
+        (self.work / '.git/objects/info/alternates').write_text(str(self.origin.resolve() / 'objects') + '\n')
         self.prs = {}
         self.repo = {'id': 42, 'full_name': 'x/y', 'private': True}
         self.protected = [MAIN, CIQ]
@@ -98,52 +160,38 @@ class Fixture:
         self.mergeable = {}
         self.activity = {}      # branch ref -> repository activity rows, newest first
         self.pushers = {}       # branch -> who pushed its tip: the activity API names the origin tip by default
-        self.commit_tree(MAIN, None, {'tests/run.sh': 'exit 0\n', PROJECT_FILE: project_file(MAIN, MAIN_CHECKS)})
-        self.commit_tree(CIQ, None, {'test_ok.py': 'import unittest\nclass T(unittest.TestCase):\n'
-                                                   '    def test_ok(self): pass\n',
-                                     PROJECT_FILE: project_file(CIQ, CIQ_CHECKS)})
+        self.pushers.update({MAIN: 'Worker', CIQ: 'Worker'})
 
     def commit_tree(self, branch, parent, files, pusher='Worker'):
         """A commit of `files` on `parent`; with a branch, pushed there by `pusher` (the activity API's actor)."""
-        if parent:
-            git(self.work, 'checkout', '-q', '-f', '--detach', parent)
-            git(self.work, 'clean', '-fdxq')
-        else:
-            git(self.work, 'checkout', '-q', '-f', '--orphan', 'tmp-' + branch.replace('/', '-'))
-            git(self.work, 'rm', '-rqf', '.', '--ignore-unmatch')
-            git(self.work, 'clean', '-fdxq')
-        for name, text in files.items():
-            path = self.work / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
-            git(self.work, 'add', name)
-        git(self.work, 'commit', '-q', '-m', 'c')
-        sha = git(self.work, 'rev-parse', 'HEAD')
+        sha, = fast_import(self.origin, [('refs/heads/' + branch if branch else None, [parent] if parent else [],
+                                          files, 'c')])
         if branch:
-            git(self.work, 'push', '-q', '-f', str(self.origin), sha + ':refs/heads/' + branch)
             self.pushers[branch] = pusher
         return sha
 
+    def tip(self, ref):
+        """The sha of an origin ref ('' without one); a loose ref file spares a git process."""
+        try:
+            return (self.origin / ref).read_text().strip()
+        except OSError:
+            return git(self.origin, 'for-each-ref', '--format=%(objectname)', ref)
+
     def head(self, branch):
-        return git(self.origin, 'rev-parse', 'refs/heads/' + branch)
+        return self.tip('refs/heads/' + branch) or git(self.origin, 'rev-parse', 'refs/heads/' + branch)
 
     def open_pr(self, number, base, files, merge=True, pusher='Worker'):
-        head = self.commit_tree(None, self.head(base), files)
-        git(self.work, 'push', '-q', '-f', str(self.origin), head + ':refs/pull/%d/head' % number)
+        """The PR's head commit on the tip of `base` and, with `merge`, GitHub's test merge."""
+        tip = self.head(base)
+        commits = [('refs/pull/%d/head' % number, [tip], files, 'c')]
+        if merge:
+            commits.append(('refs/pull/%d/merge' % number, [tip, ':1'], files, 'merge'))
+        head = fast_import(self.origin, commits)[0]
         self.activity['refs/heads/pr-%d' % number] = [{'after': head, 'actor': {'login': pusher}}]
         self.prs[number] = {'number': number, 'base': {'ref': base, 'repo': {'id': 42}},
                             'head': {'sha': head, 'ref': 'pr-%d' % number, 'repo': {'id': 42}},
                             'user': {'login': 'Worker'}, 'updated_at': '2026-01-20T00:00:%02dZ' % number}
-        if merge:
-            self.remerge(number)
         return head
-
-    def remerge(self, number):
-        pr = self.prs[number]
-        git(self.work, 'checkout', '-q', '-f', '--detach', self.head(pr['base']['ref']))
-        git(self.work, 'clean', '-fdxq')
-        git(self.work, 'merge', '-q', '--no-ff', '-m', 'merge', pr['head']['sha'])
-        git(self.work, 'push', '-q', '-f', str(self.origin), 'HEAD:refs/pull/%d/merge' % number)
 
     def runner(self, argv, stop=None, **kwargs):
         if argv[0] == 'gh':
@@ -166,7 +214,7 @@ class Fixture:
                 ref = urllib.parse.parse_qs(path.split('?', 1)[1])['ref'][0]
                 rows = self.activity.get(ref)
                 if rows is None:
-                    tip = git(self.origin, 'for-each-ref', '--format=%(objectname)', ref)
+                    tip = self.tip(ref)
                     rows = [{'after': tip, 'actor': {'login': self.pushers.get(ref[len('refs/heads/'):], 'Worker')}}] if tip else []
                 return subprocess.CompletedProcess(argv, 0, json.dumps(rows[:1]), '')
             if path.startswith(repo_path + '/branches?protected=true'):
@@ -192,19 +240,10 @@ def gate_future(gate, sha):
     return next(waits.future for (posted, _), waits in reversed(gate.target_waits.items()) if posted == sha)
 
 
-def join(gates):
-    """Wait for every thread of the gates before the temp folder goes, as the service drains before it exits."""
-    for gate in gates:
-        for pool in (gate.head_target_pool, gate.target_pool, gate.head_suite_pool, gate.suite_pool):
-            pool.shutdown()
-
-
 class PrGateTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.gates = []
-        self.addCleanup(join, self.gates)
         root = Path(self.tmp.name)
         self.fx = Fixture(root)
         heavy = root / 'heavy'
@@ -232,7 +271,6 @@ class PrGateTest(unittest.TestCase):
             self.gate.close()
         self.gate = pr_gate.Gate(runner=runner or self.fx.runner, state_dir=self.state, origin=str(self.fx.origin),
                                  **kwargs)
-        self.gates.append(self.gate)
         self.addCleanup(self.gate.close)
         return self.gate
 
@@ -270,15 +308,13 @@ class PrGateTest(unittest.TestCase):
         self.assertEqual(self.fx.states(head), ['pending', 'success', 'pending', 'failure'])
         description = self.description(head)
         self.assertTrue(description.startswith('main: router pass, router-mac pass, dashboard fail (log '), description)
-        self.assertTrue(description.endswith('), export pass'), description)
+        self.assertTrue(description.endswith('), export pass [HV-201]'), description)
 
     def test_pr_rename_out_of_router_still_gates_the_removed_router_path(self):
         base = self.fx.commit_tree(MAIN, self.fx.head(MAIN), {'router/guide.md': 'guide\n'})
         self.fx.open_pr(39, MAIN, {'docs/guide.md': 'guide\n'}, merge=False)
-        git(self.fx.work, 'rm', 'router/guide.md')
-        git(self.fx.work, 'commit', '-q', '-m', 'move guide to docs')
-        head = git(self.fx.work, 'rev-parse', 'HEAD')
-        git(self.fx.work, 'push', '-q', '-f', str(self.fx.origin), head + ':refs/pull/39/head')
+        head, = fast_import(self.fx.origin, [('refs/pull/39/head', [self.fx.prs[39]['head']['sha']],
+                                              {'router/guide.md': None}, 'move guide to docs')])
         self.fx.prs[39]['head']['sha'] = self.fx.activity['refs/heads/pr-39'][0]['after'] = head
         self.fx.commit_tree(MAIN, base, {'unmapped-base-only.py': 'x = 1\n'})
         self.gate.tick(wait=True, pr_number=39)
@@ -291,7 +327,7 @@ class PrGateTest(unittest.TestCase):
         self.gate.tick(wait=True, pr_number=40)
         self.assertEqual(self.fx.states(head), ['pending', 'failure'])
         self.assertEqual(self.description(head),
-                         f'PR {40}: router pass, dashboard fail, export pass. Skipped router-mac (not run for this diff)')
+                         f'PR {40}: router pass, dashboard fail, export pass. Skipped router-mac (not run for this diff) [HV-201]')
         pr_gate.forget(self.gate.store, head)
         self.assertFalse([key for key in self.gate.store.data['suites'] if key.startswith('dashboard:')])
 
@@ -316,7 +352,7 @@ class PrGateTest(unittest.TestCase):
     def test_tick_pr_posts_to_that_pr_only(self):
         target = self.fx.open_pr(41, MAIN, {'a.py': 'a = 1\n'})
         other = self.fx.open_pr(42, MAIN, {'b.py': 'b = 1\n'})
-        with mock.patch.object(pr_gate, 'gate_home', return_value=os.environ['HOME']), \
+        with mock.patch.object(pr_gate.site_config, 'gate_home', return_value=os.environ['HOME']), \
                 mock.patch.object(pr_gate, 'Gate', return_value=self.gate):
             self.assertEqual(pr_gate.main(['tick', '--pr', '41']), 0)
             for argv in (['tick', '41'], ['tick', '--pr'], ['tick', '--pr', '0'], ['tick', '--pr', '41', '42']):
@@ -406,10 +442,12 @@ class PrGateTest(unittest.TestCase):
             failed.tick.side_effect = RuntimeError('repo unavailable')
             second = mock.Mock(slug='other/repo')
             failed.busy.return_value = second.busy.return_value = False
-            with mock.patch.object(pr_gate, 'Gate', side_effect=[failed, second]) as make_gate, \
+            with mock.patch.dict(os.environ, {'PR_GATE_RECEIPT': '/example/approval.py'}), \
+                    mock.patch.object(pr_gate, 'Gate', side_effect=[failed, second]) as make_gate, \
                     mock.patch.object(pr_gate, 'release_of', side_effect=['old', 'new']):
                 self.assertEqual(pr_gate.serve(60), 0)
-            self.assertEqual(make_gate.call_args_list, [mock.call(slug='x/y'), mock.call(slug='other/repo')])
+            receipt = '/example/approval.py'
+            self.assertEqual(make_gate.call_args_list, [mock.call(slug=slug, receipt=receipt) for slug in repos])
             failed.tick.assert_called_once_with()
             second.tick.assert_called_once_with()
 
@@ -602,7 +640,7 @@ class PrGateTest(unittest.TestCase):
         return self.new_gate(suite_runner=pr_gate.run_graceful)
 
     def hanging_router(self, marker=None):
-        """The router hangs on its first run (an export run once printed nothing for 46 min); with `marker` it
+        """The router hangs on its first run; with `marker` it
         passes from the second run on."""
         if marker is None:
             return self.slow_router('exec sleep 60')
@@ -674,9 +712,9 @@ class PrGateTest(unittest.TestCase):
         stubborn = ['/bin/sh', '-c', 'trap "" TERM; while :; do sleep 0.1; done']
         started = time.monotonic()
         with mock.patch.object(pr_gate, 'SUITE_QUEUE_LIMIT_S', 0.5), mock.patch.object(pr_gate, 'SUITE_TERM_GRACE_S', 0.5):
-            self.assertEqual(pr_gate.run_graceful(polite, timeout=5), pr_gate.SuiteRun(None))
+            self.assertEqual(pr_gate.run_graceful(polite, timeout=5), pr_gate.merge_core.HeavyExit(None))
             self.assertEqual((folder / 'term').read_text().strip(), 'term')
-            self.assertEqual(pr_gate.run_graceful(stubborn, timeout=5), pr_gate.SuiteRun(None))
+            self.assertEqual(pr_gate.run_graceful(stubborn, timeout=5), pr_gate.merge_core.HeavyExit(None))
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(pr_gate.run_graceful(['/bin/sh', '-c', 'exit 3'], timeout=5).returncode, 3)
 
@@ -779,6 +817,120 @@ def suite(name):
     return pr_gate.gate_project.Suite(name, ('/bin/sh', '-c', 'true'), None, {})
 
 
+
+
+class GateDelivery(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        suite = pr_gate.gate_project.Suite('router', ('check',), None, {})
+        side = pr_gate.gate_project.Side('router', {}, {'router': suite})
+        base = pr_gate.PRBase(7, MAIN, 'b' * 40, 1)
+        self.target = pr_gate.Target('a' * 40, 'PR 7', side, (('.', 'c' * 40),), None, 7, base)
+        self.gate = self.open_gate('state')
+        self.gate.pr_bases[7, self.target.sha] = (MAIN, 1)
+        self.log = self.root / 'check.log'
+
+    def open_gate(self, folder):
+        gate = pr_gate.Gate(slug='x/y', state_dir=self.root / folder, runner=mock.Mock())
+        self.addCleanup(gate.close)
+        gate.gh = mock.Mock(return_value=[])
+        return gate
+
+    def check(self, verdict, **fields):
+        result = Future()
+        result.set_result(dict(verdict=verdict, log=str(self.log), **fields))
+        self.gate.suite_future = mock.Mock(return_value=result)
+
+    def test_outcome_reasons_use_the_worst_verdict_and_hide_setup_details(self):
+        for verdict, reason, label in [('error', 'setup: private note', 'HV-101 setup failed'),
+                                       ('no_host', 'no host', 'HV-102'),
+                                       ('timeout', 'timeout after 5 s', 'HV-211'),
+                                       ('fail', 'exit 1', 'HV-201')]:
+            with self.subTest(verdict=verdict):
+                results = {'router': dict(verdict=verdict, reason=reason), 'docs': dict(verdict='pass')}
+                detail = pr_gate.describe('PR 7', results, {})
+                self.assertTrue(detail.endswith(f'[{label}]'), detail)
+                self.assertNotIn('private note', detail)
+        results['docs'] = dict(verdict='error', reason='setup: private note')
+        self.assertTrue(pr_gate.describe('PR 7', results, {}).endswith('[HV-201]'))
+
+    def test_private_log_text_never_goes_to_github(self):
+        email = 'reader+orders' + '@' + 'example.org'
+        self.log.write_text(f'{email}\nprivate order note\n')
+        self.check('fail')
+        with mock.patch.object(pr_gate.site_config, 'gate_comments', return_value=True, create=True), \
+                mock.patch.object(pr_gate.site_config, 'gate_publisher', return_value=PUBLISHER):
+            self.assertEqual(self.gate.gate(self.target), 'failure')
+        calls = str(self.gate.gh.call_args_list)
+        self.assertNotIn(email, calls)
+        self.assertNotIn('private order note', calls)
+        self.assertNotIn('/comments', calls)
+
+    def test_new_green_head_cannot_receive_a_stale_failure_comment(self):
+        old = self.target
+        new = old._replace(sha='d' * 40, base=old.base._replace(generation=2), inputs=(('.', 'e' * 40),))
+
+        def advance():
+            self.gate.pr_bases = {(7, new.sha): (MAIN, 2)}
+            self.check('pass')
+            self.gate.gate(new)
+
+        def github(*args):
+            if '/comments?' in args[0] and (7, old.sha) in self.gate.pr_bases:
+                advance()
+            return []
+
+        self.gate.gh.side_effect = github
+        self.check('fail')
+        with mock.patch.object(pr_gate.site_config, 'gate_comments', return_value=True, create=True), \
+                mock.patch.object(pr_gate.site_config, 'gate_publisher', return_value=PUBLISHER):
+            self.gate.gate(old)
+            if (7, old.sha) in self.gate.pr_bases:
+                advance()
+        self.assertEqual(self.gate.store.posted(new.sha)['state'], 'success')
+        self.assertFalse(any(args[0] == '-X' and '/comments' in args[2] for args, _ in self.gate.gh.call_args_list))
+
+    def test_verdict_survives_restart_with_two_free_blocks(self):
+        write = pr_gate.merge_core.write_atomic
+
+        def limited(path, data, **kwargs):
+            blocks = sum((p.stat().st_size + 4095) // 4096 for p in Path(path).parent.iterdir())
+            if blocks + (len(data) + 4095) // 4096 > 2:
+                raise OSError(errno.ENOSPC, 'two free blocks')
+            return write(path, data, **kwargs)
+
+        for verdict, state in [('pass', 'success'), ('fail', 'failure')]:
+            with self.subTest(verdict=verdict):
+                self.gate = self.open_gate(verdict)
+                self.gate.pr_bases[7, self.target.sha] = (MAIN, 1)
+                self.check(verdict)
+                with mock.patch.object(pr_gate.merge_core, 'write_atomic', limited):
+                    self.gate.gate(self.target)
+                self.assertIn('state=' + state, self.gate.gh.call_args.args)
+                self.gate.close()
+                reopened = self.open_gate(verdict)
+                self.assertEqual(reopened.store.posted(self.target.sha)['state'], state)
+
+    def test_short_append_then_recovery_leaves_no_damaged_history(self):
+        write = os.write
+        self.check('fail')
+        with mock.patch.object(os, 'write', lambda fd, data: write(fd, data[:48])):
+            self.gate.gate(self.target)
+        self.check('pass')
+        self.gate.gate(self.target)
+        history = self.gate.state_dir / 'history.jsonl'
+        if history.exists():
+            for line in history.read_text().splitlines():
+                json.loads(line)
+        self.gate.close()
+        self.assertEqual(self.open_gate('state').store.posted(self.target.sha)['state'], 'success')
+
+    def test_retry_keeps_legacy_recheck_description(self):
+        self.check('pass', failed_first=['fail'])
+        self.gate.gate(self.target)
+        self.assertEqual(self.gate.store.posted(self.target.sha)['description'], 'PR 7: router pass on retry')
 
 
 if __name__ == '__main__':

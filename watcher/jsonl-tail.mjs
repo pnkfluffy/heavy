@@ -1,15 +1,28 @@
 import { open as openFile } from 'node:fs/promises';
 
+/** @typedef {import('node:fs/promises').FileHandle} FileHandle */
+/** @typedef {{ rows: any[], malformed: number, invalid: number }} TailResult */
+/** @typedef {{ dev: number, ino: number, size: number, mtimeMs: number, ctimeMs: number, seen: number, offset: number, fingerprint: Buffer, result: TailResult }} Snapshot */
+/** @typedef {{ waiting: boolean, promise: Promise<TailResult> }} PendingEntry */
+
 const chunkSize = 256 * 1024;
 const headBytes = 4096;
 const suffixBytes = 4096;
 const racyMs = 2000;
 
+/**
+ * @param {FileHandle} file
+ * @param {number} size
+ * @param {number} offset
+ * @param {(row: any) => boolean} valid
+ * @param {(row: any) => any} project
+ */
 async function readAppend(file, size, offset, valid, project) {
   const rows = [];
   let malformed = 0;
   let invalid = 0;
   let committed = offset;
+  /** @type {Buffer[]} */
   let parts = [];
   while (offset < size) {
     const buffer = Buffer.allocUnsafe(Math.min(chunkSize, size - offset));
@@ -36,6 +49,11 @@ async function readAppend(file, size, offset, valid, project) {
   return { committed, rows, malformed, invalid };
 }
 
+/**
+ * @param {FileHandle} file
+ * @param {number} start
+ * @param {number} end
+ */
 async function readRange(file, start, end) {
   const buffer = Buffer.alloc(end - start);
   let done = 0;
@@ -47,28 +65,49 @@ async function readRange(file, start, end) {
   return buffer.subarray(0, done);
 }
 
+/**
+ * @param {FileHandle} file
+ * @param {number} offset
+ */
 async function fingerprint(file, offset) {
   return Buffer.concat([await readRange(file, 0, Math.min(headBytes, offset)), Buffer.from([0]),
     await readRange(file, Math.max(0, offset - suffixBytes), offset)]);
 }
 
+/**
+ * @param {{ size: number, mtimeMs: number, ctimeMs: number }} stat
+ * @param {Snapshot} saved
+ */
 function unchanged(stat, saved) {
   return stat.size === saved.size && stat.mtimeMs === saved.mtimeMs && stat.ctimeMs === saved.ctimeMs
     && Math.max(saved.mtimeMs, saved.ctimeMs) + racyMs <= saved.seen;
 }
 
+/**
+ * @param {FileHandle} file
+ * @param {{ dev: number, ino: number, size: number, mtimeMs: number, ctimeMs: number }} stat
+ * @param {Snapshot | undefined} saved
+ */
 async function resumable(file, stat, saved) {
   if (!saved || saved.dev !== stat.dev || saved.ino !== stat.ino || stat.size < saved.size) return false;
   if (stat.size === saved.size && (stat.mtimeMs !== saved.mtimeMs || stat.ctimeMs !== saved.ctimeMs)) return false;
   return (await fingerprint(file, saved.offset)).equals(saved.fingerprint);
 }
 
+/**
+ * @param {{ open?: (path: string, flags: string) => Promise<FileHandle>, valid?: (row: any) => boolean, project?: (row: any) => any, now?: () => number }} [options]
+ * @returns {(path: string) => Promise<TailResult>}
+ */
 export function createJsonlTail({ open = openFile, valid = () => true, project = row => row, now = Date.now } = {}) {
+  /** @type {Map<string, Snapshot>} */
   const snapshots = new Map();
+  /** @type {Map<string, PendingEntry>} */
   const pending = new Map();
 
+  /** @param {string} path */
   async function refresh(path) {
     const file = await open(path, 'r');
+    /** @type {Snapshot} */
     let next;
     try {
       const seen = now();
@@ -98,7 +137,7 @@ export function createJsonlTail({ open = openFile, valid = () => true, project =
   return path => {
     const active = pending.get(path);
     if (active?.waiting) return active.promise;
-    const entry = { waiting: true };
+    const entry = /** @type {PendingEntry} */ ({ waiting: true });
     const start = () => { entry.waiting = false; return refresh(path); };
     entry.promise = (active ? active.promise.catch(() => {}).then(start) : start())
       .finally(() => { if (pending.get(path) === entry) pending.delete(path); });

@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from unittest import mock
+import ciq_site; ciq_site.isolate_tests()    # before the import of a queue module
 import ciq
 import ciq_client
 from ciq_site import T  # noqa: E402  (real names: the site file's names section)
@@ -47,7 +48,7 @@ class RevertPriority(unittest.TestCase):
 
 
 class PolicyKept(unittest.TestCase):
-    """CIQ audit Domain 1: a missing or broken policy.json never puts a configured queue on the defaults."""
+    """a missing or broken policy.json never puts a configured queue on the defaults."""
     def setUp(self):
         box = tempfile.TemporaryDirectory()
         self.addCleanup(box.cleanup)

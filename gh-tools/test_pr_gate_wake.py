@@ -34,6 +34,21 @@ class Wake(unittest.TestCase):
         self.gate.tick(wait=True)
         self.assertEqual(self.request(), {'sha': tip, 'why': 'landing'})
 
+    def test_a_new_queue_commit_wakes_the_same_router_tip_once(self):
+        queue = test_pr_gate.CIQ
+        tip = self.land({'suites': [dict(BATCH['suites'][0], trees={'.ciq-src': queue})]})
+        self.gate.tick(wait=True)
+        self.take()
+        self.fx.commit_tree(queue, self.fx.head(queue), {'queue.py': 'x = 0'}, pusher='unlisted')
+        self.gate.tick(wait=True)
+        self.assertIsNone(self.request(), 'a refused branch cannot start a batch')
+        self.fx.commit_tree(queue, self.fx.head(queue), {'queue.py': 'x = 1\n'})
+        self.gate.tick(wait=True)
+        self.assertEqual(self.request(), {'sha': tip, 'why': 'landing'})
+        self.take()
+        self.gate.tick(wait=True)
+        self.assertIsNone(self.request())
+
     def test_a_landing_branch_without_batch_suites_writes_nothing(self):
         self.land(batch=None)
         self.gate.tick(wait=True)

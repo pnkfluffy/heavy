@@ -3,13 +3,12 @@
 Release cleanup removes a release only while it holds the same flock exclusively, so a client that started through
 `current/` before two deploys keeps its files. The lock is on the directory itself: no file is added to the release,
 and its hash and mtimes stay as deployed."""
-import contextlib
-import fcntl
-import os
-import re
+import contextlib, fcntl, os, re
+from collections.abc import Generator
+from typing import Optional, cast
 
 
-def release_root(path):
+def release_root(path: str) -> Optional[str]:
     """The releases/<commit> folder that holds path after resolving links, or None outside a release store."""
     parts = os.path.realpath(path).split(os.sep)
     for index in range(len(parts) - 1, 0, -1):
@@ -18,12 +17,12 @@ def release_root(path):
     return None
 
 
-def hold(*paths):
+def hold(*paths: str) -> list[int]:
     """Take the shared lease of each release that holds one of paths, and return the open descriptors.
 
     A release whose folder cannot be locked gets no lease. Cleanup then cannot lock it either, and keeps it."""
-    fds = []
-    for root in sorted({release_root(path) for path in paths} - {None}):
+    fds: list[int] = []
+    for root in sorted(cast("set[str]", {release_root(path) for path in paths} - {None})):
         try:
             fd = os.open(root, os.O_RDONLY)
         except OSError:
@@ -38,7 +37,7 @@ def hold(*paths):
 
 
 @contextlib.contextmanager
-def exclusive(root):
+def exclusive(root: str) -> Generator[None, None, None]:
     """Hold the release exclusively. Raises BlockingIOError while any process holds its lease."""
     fd = os.open(root, os.O_RDONLY | os.O_NOFOLLOW)
     try:

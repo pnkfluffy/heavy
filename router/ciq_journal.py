@@ -1,82 +1,98 @@
-"""Read the bounded CIQ journal in append order across rolls."""
+"""Read the bounded CIQ journal in append order across rolls.
 
-from contextlib import ExitStack
+A journal is path, the previous generation path.1 of older releases, and the dated archives
+path.<19-digit nanosecond stamp>[.gz] that segments() lists."""
 import gzip
 import json
 import os
-from pathlib import Path
 import re
+from collections.abc import Callable
+from contextlib import ExitStack, suppress
+from io import BufferedIOBase, BufferedReader
+from pathlib import Path
+from typing import Optional, Union, cast, final
+
+from typed import Json, JsonObject
+
+StrPath = Union[str, os.PathLike[str]]
+Identity = tuple[int, int]
+Entry = tuple[float, JsonObject]
 
 
-def identity(info):
+def identity(info: os.stat_result) -> Identity:
     return info.st_dev, info.st_ino
 
 
-def file_identity(path):
-    try:
+def file_identity(path: Path) -> Optional[Identity]:
+    with suppress(FileNotFoundError):
         return identity(path.stat())
-    except FileNotFoundError:
-        return None
+    return None
 
 
-def archives(path, since):
-    pattern = re.compile(re.escape(path.name) + r"\.([0-9]{19})(\.gz)?")
-    found = {}
+def segments(path: str) -> list[tuple[int, str]]:
+    """The dated archives of path as (stamp, file), oldest first. A stamp with both a raw and a .gz file gives the
+    .gz file. [] when the folder is missing."""
+    directory, name = os.path.split(path)
+    pattern = re.compile(re.escape(name) + r"\.([0-9]{19})(\.gz)?")
     try:
-        for file in path.parent.iterdir():
-            match = pattern.fullmatch(file.name)
-            if match and int(match[1]) >= since * 10**9:
-                stamp = match[1]
-                if stamp not in found or match[2]:
-                    found[stamp] = file
+        names = os.listdir(directory or ".")
     except FileNotFoundError:
-        pass
-    return [found[stamp] for stamp in sorted(found)]
+        return []
+    found: dict[int, str] = {}
+    for candidate in names:
+        match = pattern.fullmatch(candidate)
+        if match and (match[2] or int(match[1]) not in found):
+            found[int(match[1])] = os.path.join(directory, candidate)
+    return sorted(found.items())
 
 
-def open_archive(path):
-    if path.suffix != ".gz":
+def archives(path: Path, since: float) -> list[Path]:
+    return [Path(file) for stamp, file in segments(str(path)) if stamp >= since * 10**9]
+
+
+def open_archive(path: StrPath) -> BufferedIOBase:
+    """A raw archive, or its .gz file when compression replaced it since it was listed."""
+    name = str(path)
+    if not name.endswith(".gz"):
         try:
-            return path.open("rb")
+            return open(name, "rb")
         except FileNotFoundError:
-            path = path.with_suffix(path.suffix + ".gz")
-    return gzip.open(path, "rb")
+            name += ".gz"
+    return gzip.open(name, "rb")
 
 
+def _open(files: ExitStack, path: Path) -> Optional[BufferedReader]:
+    with suppress(FileNotFoundError):
+        return files.enter_context(path.open("rb"))
+    return None
+
+
+@final
 class Journal:
-    def __init__(self, path, *, accept=None, required=False):
-        self.path = Path(path)
-        self.accept = accept
-        self.required = required
-        self.chunks = {}
+    def __init__(self, path: StrPath, *, accept: Optional[Callable[[JsonObject], object]] = None,
+                 required: bool = False) -> None:
+        self.path, self.accept, self.required = Path(path), accept, required
+        self.chunks: dict[Identity, tuple[int, list[Entry]]] = {}
         self.since = float("inf")
 
-    def update(self, since):
+    def update(self, since: float) -> list[Entry]:
+        """The rows at or after since. path.1 and path are opened and the archives listed again until no rename
+        moved path.1 or path meanwhile."""
         names = self.path.with_suffix(self.path.suffix + ".1"), self.path
-        chunks = {}
+        chunks: dict[Identity, tuple[int, list[Entry]]] = {}
         with ExitStack() as files:
             while True:
-                before = [file_identity(path) for path in names]
-                pinned = []
-                for path in names:
-                    try:
-                        pinned.append(files.enter_context(path.open("rb")))
-                    except FileNotFoundError:
-                        pinned.append(None)
-                segments = archives(self.path, since)
-                opened = [identity(os.fstat(stream.fileno())) if stream else None for stream in pinned]
-                if before == opened == [file_identity(path) for path in names]:
+                before = [file_identity(name) for name in names]
+                legacy, active = (_open(files, name) for name in names)
+                found = archives(self.path, since)
+                opened = [identity(os.fstat(stream.fileno())) if stream else None for stream in (legacy, active)]
+                if before == opened == [file_identity(name) for name in names]:
                     break
                 files.close()
-            legacy, active = pinned
             if legacy:
                 self.read(legacy, since, chunks)
-            for segment in segments:
-                try:
-                    stream = open_archive(segment)
-                except FileNotFoundError:
-                    continue
-                with stream:
+            for segment in found:
+                with suppress(FileNotFoundError), open_archive(segment) as stream:
                     self.read(stream, since, chunks)
             if active:
                 self.read(active, since, chunks)
@@ -85,15 +101,17 @@ class Journal:
         self.chunks, self.since = chunks, since
         return [entry for _, rows in chunks.values() for entry in rows]
 
-    def read(self, stream, since, chunks):
+    def read(self, stream: BufferedIOBase, since: float, chunks: dict[Identity, tuple[int, list[Entry]]]) -> None:
+        """Read the lines of stream after the offset its chunk reached (a gzip stream only once), keeping the rows
+        at or after since."""
         info = os.fstat(stream.fileno())
         key = identity(info)
         if key in chunks:
             return
-        offset, rows = self.chunks.get(key, (0, ())) if since >= self.since else (0, ())
+        offset, rows = self.chunks.get(key, (0, [])) if since >= self.since else (0, [])
         compressed = isinstance(stream, gzip.GzipFile)
         if not compressed and offset > info.st_size:
-            offset, rows = 0, ()
+            offset, rows = 0, []
         rows = [entry for entry in rows if entry[0] >= since]
         if not compressed or not offset:
             stream.seek(offset)
@@ -102,10 +120,13 @@ class Journal:
                     break
                 offset += len(line)
                 try:
-                    row = json.loads(line)
+                    row = cast(Json, json.loads(line))
                 except ValueError:
                     continue
-                at = row.get("t") if isinstance(row, dict) else None
-                if type(at) in (int, float) and at >= since and (self.accept is None or self.accept(row)):
+                if not isinstance(row, dict):
+                    continue
+                at = row.get("t")
+                if (isinstance(at, (int, float)) and not isinstance(at, bool) and at >= since
+                        and (self.accept is None or self.accept(row))):
                     rows.append((at, row))
         chunks[key] = offset, rows

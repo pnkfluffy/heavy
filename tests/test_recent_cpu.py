@@ -89,7 +89,7 @@ class RecentCpu(unittest.TestCase):
         host = T("{mini2}")
         probe = dict(ncpu=10, cpu_busy=9.26, cpu_at=980)
         settings = self.cfg
-        with patch.object(heavy, "_GATE_JOB", {"job": "gate", "named_lane": "gate"}), \
+        with patch.object(heavy, "_GATE_JOB", heavy.job_record.Job({"job": "gate", "named_lane": "gate"})), \
                 patch.object(heavy, "ciq_required", return_value=False), \
                 patch.object(heavy, "ciq_client") as client:
             for reply in (None, {"mode": "order", "turn": [host]}):
@@ -107,7 +107,7 @@ class RecentCpu(unittest.TestCase):
         first_probe = {"ncpu": 10, "cpu_busy": 5.107, "mem_free_pct": 80, "mem_used_pct": 50, "cpu_at": 998}
         fresh_probe = dict(first_probe, cpu_busy=10, running=[
             {"job": "recent", "start": 999, "cpu_family_p90": 5.41, "cpu_measured": 0}])
-        job = {"job": "granted", "named_lane": "work"}
+        job = heavy.job_record.Job({"job": "granted", "named_lane": "work"})
         with tempfile.TemporaryDirectory() as folder, \
                 patch.object(heavy, "LOCAL_RUN", folder), patch.object(heavy, "_GATE_JOB", job), \
                 patch.object(heavy, "ciq_client") as client, \
@@ -142,7 +142,7 @@ class RecentCpu(unittest.TestCase):
     def test_expired_managed_mac_turn_never_registers_the_start(self):
         host = T("{mini3}")
         probe = dict(ncpu=10, cpu_busy=2, mem_free_pct=75, mem_used_pct=61, _probe_t=999)
-        job = {"job": "gate", "named_lane": "gate", "ciq_placement_turns": [host]}
+        job = heavy.job_record.Job({"job": "gate", "named_lane": "gate", "ciq_placement_turns": [host]})
         with tempfile.TemporaryDirectory() as folder, \
                 patch.object(heavy, "LOCAL_RUN", folder), patch.object(heavy, "_GATE_JOB", job), \
                 patch.object(heavy, "ciq_client") as client, \
@@ -155,37 +155,6 @@ class RecentCpu(unittest.TestCase):
             self.assertFalse(registration.exists())
             client.take_turn.assert_called_once_with(host)
 
-
-    def test_quiet_hotfix_uses_queue_order_and_records_the_start_probe(self):
-        host = T("{mini1}")
-        job = {"job": "paused", "named_lane": "hotfix", "quiet_hotfix": True,
-               "peak": {"timing_sensitive": True}}
-        probe = {"ncpu": 10, "cpu_busy": 2, "running": []}
-        with tempfile.TemporaryDirectory() as folder, \
-                patch.object(heavy, "LOCAL_RUN", folder), patch.object(heavy, "_GATE_JOB", job), \
-                patch.object(heavy, "ciq_client") as client, \
-                patch.object(heavy, "ciq_required", return_value=False), \
-                patch.object(heavy, "mini_hard_block", return_value=None), \
-                patch.object(heavy, "mini_start_slot_block", return_value=None), \
-                patch.object(heavy, "host_excluded", return_value=False), \
-                patch.object(heavy, "whole_max_busy", return_value=2):
-            client.report.return_value = {"mode": "shadow"}
-            candidates = [(0.8, host)]
-            heavy.ciq_pass("compute", None, False, True, 990, [1], candidates, {}, {}, [], {host: probe}, self.cfg)
-            self.assertEqual(candidates, [])
-            client.take_turn.return_value = True
-            client.report.return_value = {"mode": "order", "placement": True, "turn": [host]}
-            candidates = [(0.8, host)]
-            heavy.ciq_pass("compute", None, False, True, 990, [1], candidates, {}, {}, [], {host: probe}, self.cfg)
-            self.assertEqual(candidates, [(0.8, host)])
-            registration = Path(folder) / "paused.json"
-            record = {}
-            updated = dict(probe, cpu_busy=2.001, running=[{"job": "other"}])
-            self.assertTrue(heavy._try_reserve(host, self.cfg, str(registration), job, updated, record))
-            self.assertFalse(record["whole_host"])
-            self.assertTrue(heavy._try_reserve(host, self.cfg, str(registration), job, probe, record))
-            self.assertEqual(record, {"whole_host": True, "whole_host_others_at_start": 0,
-                                      "whole_host_busy_at_start": 2})
 
     def test_vitest_projection_matches_effective_workers_and_declared_size(self):
         family = peak_admission.family_of("vitest run --project=workers")

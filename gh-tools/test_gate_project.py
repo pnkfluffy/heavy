@@ -6,8 +6,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import fast_tools
 import gate_project
 import test_pr_gate as base
+
+fast_tools.install()
 
 pr_gate = base.pr_gate
 MAIN, CIQ = base.MAIN, base.CIQ
@@ -287,7 +290,7 @@ class UnsupportedTest(unittest.TestCase):
         return self.cfg(gate={'tests': {'use': 'unit', 'select': graph, 'seconds': 9, **tests}}, tests={
             'unit': {'adapter': 'command', 'command': ['run', '{files}'], **(adapter or {})}})
 
-    def test_the_gate_runs_a_tests_step_of_one_import_graph_and_one_files_command(self):
+    def test_the_gate_runs_a_tests_step_of_one_known_selector_and_one_files_command(self):
         cases = {
             '/gate/tests/maxFiles': self.with_tests(maxFiles=5),
             '/gate/tests/select': self.with_tests(select={'kind': 'related-name', 'map': []}),
@@ -305,6 +308,7 @@ class UnsupportedTest(unittest.TestCase):
             with self.subTest(at=at):
                 self.assertEqual(gate_project.unsupported(cfg)[0], at.split()[0])
         self.assertIsNone(gate_project.unsupported(self.with_tests(fileSeconds=3, needs=['darwin'])))
+        self.assertIsNone(gate_project.unsupported(self.with_tests(select={'kind': 'inputs'})))
         self.assertIsNone(gate_project.unsupported(self.cfg(check('tests-2'))), 'without gate.tests the id is free')
 
     def test_the_gate_refuses_what_it_cannot_run(self):
@@ -333,7 +337,7 @@ class UnsupportedTest(unittest.TestCase):
         self.assertEqual(gate_project.selected(side, ['tests/a.sh']), ({'router', 'router-mac', 'export'}, False))
 
     def test_the_tests_step_runs_unless_the_change_is_docs_only(self):
-        tests = gate_project.Tests(('run', '{files}'), ('tests',), 5.0, None)
+        tests = gate_project.Tests(('run', '{files}'), ('tests',), 5.0, None, 'import-graph')
         cfg = {'project': 'fixture', 'repo': {'docsOnly': ['docs/**']}, 'gate': {
             'checks': base.MAIN_CHECKS, 'budgetSeconds': 300,
             'tests': {'use': 'unit', 'select': {'kind': 'import-graph', 'roots': ['tests']}, 'seconds': 9}}}

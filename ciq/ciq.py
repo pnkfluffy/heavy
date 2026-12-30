@@ -1,28 +1,27 @@
 #!/usr/bin/python3
-"""ciq: one shared job queue for your Heavy hosts and the overflow providers (overflow.py).
+"""ciq: the one queue for your job hosts and the overflow providers (overflow.py).
 
-Every heavy client holds one connection for the life of its job. The connection is the lease:
-when the client dies, the kernel closes it and the queue forgets the job at once. The queue keeps
+Each heavy client holds a connection for the life of its job. A local worker job on a Mac
+stays counted after disconnect until the runner stops. The queue keeps
 waiting jobs in the configured lane order with age promotion and answers two
 questions for a client: "may I take this host now?" and "may I go to an overflow provider now?".
 
+    ciq.py --help             print this help
     ciq.py serve              run the queue (launchd)
     ciq.py status [--json]    print the live table
-    ciq.py scoreboard [--since 'YYYY-MM-DD HH:MM[:SS]'] [--until ...] [--json]   the admission measures per hour
     ciq.py mode [MODE]        show or set the mode: off | shadow | order (no set when policy.json is the site link)
     ciq.py close HOST --reason TEXT [--for MINUTES]   no new start on HOST for any caller or lane (default 30 min)
     ciq.py open HOST          end a close at once (a close also ends by itself at its --for time)
     ciq.py export --out FILE [--live]     the state that a move to another host carries
     ciq.py import FILE [--dry-run] [--policy-merge FILE] [--rehearsal]
     ciq.py move-check FILE [--wait S]     after the move: is every job of the export known to the new queue?
-    ciq.py --help             print this help
 
-Python 3.10 or later, standard library only.
+Python 3.9, standard library only.
 """
 import asyncio
 import collections
 import datetime
-import errno
+import fcntl
 import hashlib
 import json
 import math
@@ -40,8 +39,6 @@ import ciq_rules
 import ciq_site
 import overflow
 import sampler
-
-from heavy_home import heavy_home
 
 AGENT_HOME_HOST = ciq_site.agent_home()
 HOME_RULE = AGENT_HOME_HOST + "_rule"                 # the room cause of its runner reserve and overflow rule
@@ -83,7 +80,7 @@ def reported_disk_guard(report):
     return reported_guard(report, "disk_guard", "disk gate", allow_empty=True)
 
 
-REAL_HOME = heavy_home()
+REAL_HOME = ciq_site.REAL_HOME
 BASE = os.environ.get("CIQ_DIR") or os.path.join(REAL_HOME, ".local", "share", "ciq")
 SOCK = os.environ.get("CIQ_SOCK") or os.path.join(BASE, "ciq.sock")
 POLICY = os.path.join(BASE, "policy.json")
@@ -101,9 +98,10 @@ try:
         COMMIT = _stream.read().strip()
 except OSError:
     COMMIT = "dev"
-# Queue protocols served (lowest, highest). 2: the pass reply has no CPU placement turns (before 6d99ce18).
+# Queue protocols served (lowest, highest). 2: the pass reply has no CPU placement turns.
 # 3: CPU placement turns (`placement`, `take_turn`). A peer that is older gets the older path, never a refusal.
 PROTO = (2, 3)
+SECOND_QUEUE_S = 60       # another queue that holds SOCK for this long ends this one (Server.keep_socket)
 
 
 def chosen_proto(offer):
@@ -113,9 +111,8 @@ def chosen_proto(offer):
     return max(PROTO[0], min(offer, PROTO[1]))
 
 
-# The pair check of deploy.sh (Stage 0 PR 4); router deploy.py has the same rule. Releases from before the numbers
-# are known by one line each: 6d99ce18 added `take_turn` (protocol 3); router 473ff9cb refuses a managed host
-# without a placement turn (it needs 3), and Stage 0 PR 3 limits that refusal to protocol 3 (it takes 2 and 3).
+# Infer the supported protocols when a release predates explicit version numbers.
+    # Protocol 3 adds CPU placement turns. Older queues can only offer protocol 2.
 def ciq_proto_of(text):
     """(lowest, highest) protocol that a CIQ release's ciq.py serves."""
     if found := re.search(r"^PROTO = \((\d+), (\d+)\)", text, re.M):
@@ -158,26 +155,26 @@ DEFAULT_POLICY = {
     "grant_s": 30,                   # a turn that is not taken in this time counts as a failed grant
     "failed_grants": 2,
     "cooldown_s": 60,
-    # room: the counters of the owner's view, per hour in status.json `room`, kept for keep_h hours.
+    # room: hourly counters in status.json `room`, kept for keep_h hours.
     "room": {"keep_h": 24},
     "placement": {"late_after_s": 300, "warmup_s": 60, "overcommit": 1.15, "need_cap_by_lane": {}},
-    # One lane order on every host (owner decision): the merge path, then agent work. Work on linux1 does not wait
+    # One lane order on every host: the merge path, then agent work. Work on linux1 does not wait
     # for it (Queue.home_work).
     "lane_priority": {"order": ["hotfix", "revert", "gate", "release", "batch", "work"]},
-    "merge_batch": {"max_parallel_projects": 1},
+    # co_streams {project: [batch id prefix, ...]}: batches of these streams of one project may share its one turn, at
+    # most one batch id for each stream in a turn (ciq_rules.batch_admits). {} = off.
+    # stream_prefer_hosts {batch id prefix: [host, ...]}: soft host preference for jobs of a merge-batch stream.
+    # When a preferred host fits now and no browser/exclusive job is running or waiting there, turn_host() picks it
+    # first (up to two parts of the batch); when offline, closed, full, or busy with browser work, other hosts run at
+    # once. {} = off.
+    "merge_batch": {"max_parallel_projects": 1,
+                    "co_streams": {"web": ["web-unit-batch-", "web-batch-tip-core-"]},
+                    "stream_prefer_hosts": {"web-unit-batch-": ["laptop"]}},
     # turns: one turn per host is not a setting (Queue.turn_refusal).
     "turns": {"backfill": False},
-    # A whole-host job gets a turn on a mini only when no other job of the queue runs
-    # there and the measured CPU busy of the mini is at most this value.
-    "whole_max_busy": 2.0,
-    # A rerun of a failed test (rule R148) that says "on" goes first in its lane and keeps its merge batch only
+    # A rerun of a failed test that says "on" goes first in its lane and keeps its merge batch only
     # when this is true; else it is a shadow rerun. No default enables on.
     "rerun_on": False,
-    # whole: the whole-host slot of a hotfix or revert job (WHOLE_LANES) that asks for a whole host.
-    # sample_max_age_s: a whole-host start on a sampled mini needs a sample this fresh; its router-job rows count as
-    #   jobs on the mini ("empty" must be true, also for jobs the queue does not know).
-    # hosts: the only hosts that serve a whole-host job (empty or missing: none). One whole-host job runs at a time.
-    "whole": {"sample_max_age_s": 30, "hosts": []},
     # restore: running jobs and the room counters are saved in STATE and loaded after a
     # restart. A restored job leaves when a fresh sample of its mini no longer lists it (after gone_after_s), or after
     # max_s on a mini without samples.
@@ -202,8 +199,7 @@ DEFAULT_POLICY = {
     "sampler": False,
     "minis": list(ciq_site.get("hosts.minis")),
     "sampler_every_s": 2,
-    "sampler_restart_s": 5,
-    # Limits for a mini that is not ours (sampler.py): {"<mini>": {"max_self_pct": 2.0, "max_other_cpu": 4.0,
+    # Limits for a shared mini (sampler.py): {"<mini>": {"max_self_pct": 2.0, "max_other_cpu": 4.0,
     # "pause_s": 600, "every_s": 5}}. A mini with no entry has no limit.
     "sampler_limits": {},
     # fit.sample_max_age_s: an older sample of the sampler is "no sample".
@@ -212,9 +208,7 @@ DEFAULT_POLICY = {
 SHAPE = re.compile(r"[0-9][0-9a-f.\-]*")
 # A refusal with one of these causes is a rule of the old admission code, not a full mini.
 POLICY_WHY = ("policy",)
-ROOM_RESOURCE_DENIALS = ("closed", "disk", "mem", "whole", "part_cap")
-# The lanes whose whole-host ask the queue honors; a whole-host ask of another lane makes a normal job.
-WHOLE_LANES = ("hotfix", "revert")
+ROOM_RESOURCE_DENIALS = ("closed", "disk", "mem", "part_cap")
 
 
 def true_submitted(message, now):
@@ -223,12 +217,11 @@ def true_submitted(message, now):
     A client that says hello again after this service restarts can give a later time than its real one."""
     claimed = number(message.get("submitted_at")) or now
     try:
-        with open(os.path.join(HEAVY_STATE, "%d.json" % int(message.get("pid")))) as stream:
-            state = json.load(stream)
+        state = ciq_move.read_json(os.path.join(HEAVY_STATE, "%d.json" % int(message.get("pid"))))
         queued = float(state.get("queued_at"))
         if state.get("worker_limit_job") == message.get("id") and 0 < queued <= now:
             return min(claimed, queued)
-    except (OSError, ValueError, TypeError):
+    except (AttributeError, OSError, ValueError, TypeError):
         pass
     return claimed
 
@@ -268,9 +261,7 @@ def load_policy(path=POLICY, good=None, start=False):
         return load_policy(good)
     try:
         if good:
-            with open(good + ".tmp", "w") as stream:
-                json.dump(data, stream)
-            os.replace(good + ".tmp", good)
+            ciq_move.write_json(good, data)
     except OSError:
         pass                 # a full disk must not block a policy that loaded; the next good load writes the copy
     for key, value in data.items():
@@ -305,7 +296,7 @@ def overflow_inputs(facts):
 
 PLACEMENT_WINDOW_S = 45
 PLACEMENT_BUCKET_S = 5
-CpuReading = collections.namedtuple("CpuReading", "at busy jobs other", defaults=(None,))
+CpuReading = collections.namedtuple("CpuReading", "at busy jobs")
 CpuRoom = collections.namedtuple("CpuRoom", "free measured warmup occupied")
 
 
@@ -330,10 +321,12 @@ class SampleStore(dict):
         if busy is None or not cores or stamp is None:
             return
         rows = self.busy.setdefault(host, collections.deque(maxlen=self.KEEP))
+        if rows and stamp < rows[-1].at:
+            rows.clear()
         if not rows or stamp > rows[-1].at:
             jobs = {str(row["id"]): cpu for row in (data.get("jobs") or ())
                     if isinstance(row, dict) and row.get("id") and (cpu := number(row.get("cpu"))) is not None}
-            rows.append(CpuReading(stamp, busy, jobs, number(data.get("other_cpu"))))
+            rows.append(CpuReading(stamp, busy, jobs))
 
     def update(self, *args, **kwargs):
         for host, value in dict(*args, **kwargs).items():
@@ -357,35 +350,8 @@ def merge_batch_identity(value, lane):
     return {"project": project, "id": batch}
 
 
-BatchView = collections.namedtuple("BatchView", "active_projects holders next_project max_projects")
-
-
-def batch_admits(key, holders, max_projects):
-    """Batch key may hold the turn next to holders: it is one, or its project holds none and fewer than max_projects do."""
-    projects = {held[0] for held in holders}
-    return key in holders or key[0] not in projects and len(projects) < max_projects
-
-
-def merge_batch_view(jobs, now, fresh_s, max_projects):
-    """The merge batch turn, derived from the jobs: one batch id per project in at most max_projects projects (owner: 1).
-    A batch holds the turn while a job runs, has an untaken grant, or has a turn from a fresh report. With no holder,
-    every waiting batch may take the first Mac it gets, but a late batch (past its lane wait target) that the turn held
-    back at its last pass goes first: the oldest one holds the turn until its next pass, at most while its report is fresh."""
-    holders, waiting, late = set(), {}, []
-    for job in jobs:
-        key = Queue.batch_member(job)
-        if key is None or job.dry:
-            continue
-        fresh = job.report_at is not None and now - job.report_at <= fresh_s
-        if job.state != "waiting" or job.batch_grant or (fresh and job.turn):
-            holders.add(key)
-        elif fresh:
-            waiting[key] = min(waiting.get(key, job.submitted), job.submitted)
-            late += [(job.submitted, key)] if job.batch_held and now > job.due else []
-    holders.update([min(late)[1]] if late and not holders else [])
-    active_projects = {key[0] for key in holders}
-    rivals = sorted((at, key) for key, at in waiting.items() if key[0] not in active_projects)
-    return BatchView(active_projects, holders, rivals[0][1][0] if rivals else None, max_projects)
+BatchView, batch_stream, batch_admits, merge_batch_view = (
+    ciq_rules.BatchView, ciq_rules.batch_stream, ciq_rules.batch_admits, ciq_rules.merge_batch_view)
 
 
 class ScoreboardHour:
@@ -419,8 +385,6 @@ class ScoreboardHour:
             row["load1_observed_s"] += elapsed
             row["load1_per_core_s"] += load1 / cores * elapsed
             row["load1_excess_core_s"] += max(0, load1 - 1.25 * cores) * elapsed
-        row["saturated_run_s"] = row["saturated_run_s"] + elapsed if busy >= 0.98 * cores else 0.0
-        row["saturated_s"] += min(elapsed, max(0.0, row["saturated_run_s"] - 60))
 
     def snapshot(self, now, waiting, late_after):
         def wait_stats(samples, starts):
@@ -430,7 +394,7 @@ class ScoreboardHour:
                     "late": sum(1 for wait in ordered if wait >= late_after)}
 
         late_s = self.late_s + sum(self.late_seconds(job, now, late_after) for job in waiting)
-        keys = ("cpu_observed_s", "idle_with_waiters_core_s", "load1_observed_s", "load1_excess_core_s", "saturated_s")
+        keys = ("cpu_observed_s", "idle_with_waiters_core_s", "load1_observed_s", "load1_excess_core_s")
         hosts = {}
         for host, row in self.hosts.items():
             hosts[host] = {key: round(row[key], 3) for key in keys}
@@ -446,20 +410,71 @@ class ScoreboardHour:
                 "hosts": hosts}
 
 
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as stream:
+            return stream.read().strip()
+    except OSError:
+        return None
+
+
+BOOT_ID = boot_id()
+WORKER_JOB = re.compile(r"[0-9]{14}-[0-9a-f]{4}")
+RECONNECT_S = 10
+
+
+def linux_peer(sock):
+    return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+
+
+def local_worker(sock, msg, job):
+    """An SSH forward has a local peer too. Require the worker's own PID and scope."""
+    if (not BOOT_ID or not hasattr(socket, "SO_PEERCRED") or not sock or job.task is None
+            or msg.get("lane") != "work" or job.kind in ("gate", "preland", "hotfix", "release") or job.dry or job.preland
+            or msg.get("mirror") or msg.get("merge_batch") or job.rerun
+            or not WORKER_JOB.fullmatch(job.id)):
+        return False
+    try:
+        pid, _, _ = linux_peer(sock)
+        if pid != job.pid or pid <= 0:
+            return False
+        with open("/proc/%d/cgroup" % pid) as stream:
+            return any(line.startswith("0::") and os.path.basename(line.strip()) == msg["caller_origin"] for line in stream)
+    except OSError:
+        return False
+
+
+def process_start(pid):
+    """Linux start ticks, zero for an exited process, None when its identity is unknown."""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as stream:
+            fields = stream.read().rpartition(b") ")[2].split()  # comm can itself contain a closing parenthesis
+            return 0 if fields[0] in (b"Z", b"X") else int(fields[19])
+    except FileNotFoundError:
+        return 0
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def worker_dead(job):
+    start = process_start(job.pid)
+    return None if start is None else start != job.worker_identity[1]
+
+
 class Job:
-    __slots__ = ("id", "pid", "project", "lane", "cls", "kind", "cpu", "cpu_family_p90", "cpu_early", "cpu_early_by_host", "granted_at", "whole", "capable", "dry", "cmd", "submitted",
+    __slots__ = ("id", "pid", "project", "lane", "cls", "kind", "cpu", "cpu_family_p90", "cpu_early", "cpu_early_by_host", "granted_at", "capable", "dry", "cmd", "submitted",
                  "due", "state", "host", "report_at", "hosts", "denials", "nofit_since", "turn", "failed", "cool", "last_why",
                  "started", "pin", "passes", "conn", "rule_since", "rule_wait", "first_turn", "urgent", "why_shape",
                  "why_at", "usable", "last_turn", "shape", "short", "free_since", "free_wait", "free_by",
-                 "mem_gb", "mem_denied", "tiny", "timing", "preland",
+                 "mem_gb", "mem_denied", "tiny", "preland",
                  "go_at", "room_since", "room_wait", "room_by", "room_cause", "room_cause_host", "restored", "admission_class", "admission_rank",
                  "rules_shape", "rules_at", "meter_since", "meter_state",
                  "trace_row", "trace_pass", "cpu_line_pct",
                  "merge_batch", "batch_key", "batch_grant", "batch_since", "queued_since", "prefer_not", "prefer_until", "rerun",
-                 "take_refusal", "part", "batch_held", "cpu_mean", "cpu_shown")
+                 "take_refusal", "part", "batch_held", "portable", "task", "client_id", "worker_identity", "cancel_after")
 
     def __init__(self, info, now, lanes):
-        self.id = str(info.get("id") or "")[:64]
+        self.id = self.client_id = str(info.get("id") or "")[:64]
         self.pid = info.get("pid") if type(info.get("pid")) is int else None     # state_load restores int pids only
         self.project = str(info.get("project") or "")[:80]
         self.part = ciq_rules.part_facts(info.get("part"))
@@ -468,7 +483,7 @@ class Job:
         if lane == "gate" and self.admission_class == "revert" and "revert" in lanes:
             lane = "revert"   # older callers mark their revert gate instead of sending a lane
         self.lane = lane if lane in lanes else "work"
-        # a rerun of a failed test (rule R148): before prefer_until it avoids its first run's host (Queue.prefer_refusal).
+        # a rerun of a failed test: before prefer_until it avoids its first run's host (Queue.prefer_refusal).
         # A shadow rerun (any rerun value but "on"; Queue.hello) only logs: it waits for another project's merge-batch
         # turn but holds, starts and extends none (Queue.batch_member), drains no mini and waits last in its lane. Its
         # turns follow the one_turn rule like any job's.
@@ -479,12 +494,12 @@ class Job:
         self.batch_key = (self.merge_batch["project"], self.merge_batch["id"]) if self.merge_batch else None
         self.batch_grant = set()
         self.batch_since = None             # when the batch first had the turn (Queue.batch_since)
-        self.batch_held = False             # the last pass waited for another batch's turn (merge_batch_view)
+        self.batch_held = False             # blocked by a confirmed batch since the last eligible pass
         self.take_refusal = info.get("take_refusal") is True     # Queue.offer_holds
+        self.portable, self.task = info.get("portable") is True, overflow.caller_task(info.get("caller_origin"))
         self.cls = str(info.get("class") or "compute")[:16]
         self.kind = str(info.get("kind") or "")[:24]
         self.cpu = number(info.get("cpu")) or 1.0
-        self.cpu_mean, self.cpu_shown = number(info.get("cpu_mean")), False
         self.cpu_family_p90 = number(info.get("cpu_family_p90"))
         line = info.get("cpu_line_pct")
         self.cpu_line_pct = float(line) if type(line) in (int, float) and 0 < line <= 100 else None
@@ -496,13 +511,11 @@ class Job:
         } if isinstance(early_by_host, dict) else {}
         self.granted_at = None
         self.mem_gb = number(info.get("mem_gb"))     # heavy's memory ask; None: an older client, class default
-        self.whole = bool(info.get("whole")) and self.lane in WHOLE_LANES and self.rerun != "shadow"   # a shadow rerun drains no mini
         self.short = info.get("short") is True     # heavy's short rule; an older client sends nothing: not short
-        # P3c step 0: facts of heavy's peak rule (tiny lane, timing-sensitive, gate lane). An older client sends nothing.
+        # Facts of heavy's peak rule (tiny lane, gate lane). An older client sends nothing.
         self.tiny = info.get("tiny") is True
-        self.timing = info.get("timing") is True
         self.preland = info.get("preland") is True
-        # The CI admin B.3, wire API 2: the provider ids for which heavy built a lease client
+        # Wire API 2: the provider ids for which heavy built a lease client
         capable = info.get("overflow_capable")
         self.capable = [str(one)[:41] for one in capable if isinstance(one, str) and one][:8] if isinstance(capable, list) else []
         self.dry = bool(info.get("dry"))
@@ -519,7 +532,7 @@ class Job:
         self.hosts = {}
         self.denials = {}
         self.nofit_since = None
-        self.turn = {}               # host -> time the turn was given and not yet taken
+        self.turn = {}               # host -> time the turn was given and not yet taken (None: it lapsed; the next pass counts it as failed)
         self.failed = {}             # host -> failed grants
         self.cool = {}               # host -> ignore this job's fit on the host until this time
         self.last_why = None
@@ -536,7 +549,7 @@ class Job:
         self.first_turn = None
         self.usable = []             # at the last pass: minis that fit
         self.last_turn = []          # at the last pass: minis where it was this job's turn
-        self.mem_denied = set()      # at the last pass: minis whose reported memory guard refused this job
+        self.mem_denied = set()      # at the last pass: minis that refused this job for memory (reported guard, host reserve)
         self.admission_rank = 1
         self.go_at = None            # the time of the last pass that gave this job an overflow go
         self.room_since = None       # the time of the last pass (for the wait while a host had room)
@@ -544,7 +557,8 @@ class Job:
         self.room_by = {}            # room_wait by cause (Queue.room_cause)
         self.room_cause = None       # the cause at the last pass, or None when no host had room then
         self.room_cause_host = None  # the room host of that cause
-        self.restored = None         # the load time when this running job came from STATE (no client)
+        self.restored = None
+        self.worker_identity = self.cancel_after = None
         self.rules_shape = None      # the {host: rule} map of the last rule_refuse record (ciq_rules)
         self.rules_at = 0.0
         self.meter_since = None      # the time of the last pass (Queue.rule_meter_step)
@@ -560,7 +574,7 @@ class Job:
             return False
         if self.cool.get(host, 0) > now:
             return False
-        if host in self.mem_denied:  # its reported memory guard refused it at its last pass: it cannot use it
+        if host in self.mem_denied:  # refused for memory at its last pass: it cannot use it
             return False
         return bool((self.hosts.get(host) or {}).get("fit"))
 
@@ -570,13 +584,20 @@ class Queue:
 
     def __init__(self, policy=None, log=None):
         self.policy = policy or json.loads(json.dumps(DEFAULT_POLICY))
+        self.pair_hosts = {rule["task_prefix"]: rule["pair_hosts"]
+                           for rule in sampler.routing().get("part_caps") or ()
+                           if isinstance(rule, dict) and isinstance(rule.get("task_prefix"), str)
+                           and isinstance(rule.get("pair_hosts"), list)}
         self.jobs = {}
         self.offers = {}             # batch key -> first pass of its offer (Queue.offer_holds); a rival's turn ends it
+        self.last_batch_project = None
+        self.turn_streams = {}       # project -> {stream_prefix: batch_id} claimed during its active turn
         self.room = {}               # minute (epoch // 60) -> {counter: value} (policy room; status `room`)
         self.scoreboard_hour = None
         self.scoreboard_previous = None
         self.scoreboard_sample_at = None
         self.plugins = {}            # provider -> its plugin's last answer {funding, facts, why, at} (overflow.read_plugin)
+        self.home = []
         queue_dir = os.environ.get("CIQ_DIR")
         self.shadow = overflow.Shadow(os.path.join(queue_dir, "plugs") if queue_dir else None)
         self.windows = {}            # provider -> its day window {open, day, at, why} (limits.day_starts)
@@ -587,7 +608,6 @@ class Queue:
         self.trace_policy = None     # the digest of the overflow policy last written there
         self.explicit_logged = set()  # (job, reason kind) of the explicit_money rows written (Queue.explicit_check)
         self.placement_samples = {}  # host -> 5 s bucket -> first and latest CPU readings
-        self.cpu_shadow_at = {}
         self.sampler_gaps = {}       # host -> (last fresh frame or first check, event published)
         self.samples = SampleStore()  # mini -> (receive time, last sample line) from sampler.py; keeps busy history
         self.caps = {}               # host -> {capability: {ok, since, last_ok, seen, error}} (caps_track)
@@ -596,7 +616,8 @@ class Queue:
         self.lost_logged = {}        # (job, host) -> last `lost` log time
         self.state_saved, self.state_held = 0.0, None   # the time and the job rows of the last state_dump
         self.closed = {}             # host -> {reason, since, until} (ciq close; CLOSED)
-        self.closed_stamp = None
+        self.closed_stamp = -1
+        self.owner_held = set()      # reserved hosts at the last closed_load (ciq_rules.hold_state); not saved
         self.clock = None            # the time of the event in progress (report, take, expire): for sample ages
         self.sessions = {}           # mini -> facts of its sampler session (pid, since, starts, ended, rc, why)
         self.changed = 0             # a counter that moves on each event that can change a decision
@@ -606,21 +627,36 @@ class Queue:
         # answered pass, and the server's own slow answers (op handling time, event-loop lag)
         self.late = {"since": time.time(), "callers": {}, "slow_ops": {}, "loop_lag": {"max_s": 0.0, "over_1s": 0, "over_2s": 0}}
 
-    def hello(self, info, now):
+    def hello(self, info, now, peer=None):
         if info.get("rerun") == "on" and self.policy.get("rerun_on") is not True:
             info = dict(info, rerun="shadow")    # any client of this uid can send "on": it counts only when the policy enables it
         job = Job(info, now, self.policy["lanes"])
+        if self.policy["mode"] == "order" and local_worker(peer, info, job):
+            if start := process_start(job.pid):
+                job.worker_identity = (BOOT_ID, start)
         if self.batch_member(job):
             job.batch_since = self.batch_since(job.batch_key)
-        ghost = self.jobs.get(job.id)
-        if ghost is not None and ghost.restored is not None:
-            del self.jobs[job.id]            # a client of a job restored from STATE says hello again: it replaces it
+        for ghost in [other for other in self.jobs.values() if other.restored is not None and not job.dry
+                      and other.client_id == job.id and other.pid is not None and other.pid == job.pid]:
+            if ghost.worker_identity:
+                if ghost.worker_identity != job.worker_identity:
+                    continue
+                # Keep the reservation but use the current hello's admission facts if the caller retries.
+                job.state, job.host, job.started = ghost.state, ghost.host, ghost.started
+                job.submitted, job.due, job.granted_at = ghost.submitted, ghost.due, ghost.granted_at
+                job.admission_rank = self.lane_rank(job)
+                self.jobs[job.id] = job
+                self.changed += 1
+                self.log({"t": now, "ev": "worker_reconnected", "job": job.id, "host": job.host})
+                return job, self.hello_reply(job, info, now)
+            self.restored_drop(ghost, now, "its client says hello again")
         if not job.id or job.id in self.jobs:
             base, suffix = job.id or "job", len(self.jobs) + int(now * 1000) % 100000
             while "%s#%d" % (base, suffix) in self.jobs:
                 suffix += 1
             job.id = "%s#%d" % (base, suffix)
-        self.admission_apply(job, now)
+            job.worker_identity = None
+        job.admission_rank = self.lane_rank(job)
         self.jobs[job.id] = job
         if not job.dry:
             self.scheduler_hour(now)
@@ -630,25 +666,40 @@ class Queue:
                       "caller_origin": origin if isinstance(origin, str) and 1 <= len(origin) <= 256 and origin.isprintable() else None,
                       "shape": job.shape, "admission_class": job.admission_class, "admission_rank": job.admission_rank,
                       "cpu": job.cpu, "mem_gb": job.mem_gb, **{provider: provider in job.capable for provider in self.provider_ids()},
-                      "whole": job.whole, "short": job.short,
-                      "tiny": job.tiny, "timing": job.timing, "preland": job.preland, "pin": job.pin, "due_in": round(job.due - now, 1),
+                      "short": job.short,
+                      "tiny": job.tiny, "preland": job.preland, "pin": job.pin, "due_in": round(job.due - now, 1),
                       "waited": round(now - job.submitted, 1), "cmd": job.cmd,
                       **({"cpu_line_pct": job.cpu_line_pct} if job.cpu_line_pct is not None else {}),
                       **({"part": job.part} if job.part else {}),
                       **({"merge_batch": job.merge_batch} if job.merge_batch else {}),
                       **({"prefer_not": sorted(job.prefer_not), "prefer_until": job.prefer_until, "rerun": job.rerun} if job.prefer_not or job.rerun else {})})
-        return job, {"ok": True, "id": job.id, "mode": self.policy["mode"], "overflow": OVERFLOW,
-                     "due_in": round(job.due - now, 1)}
+        return job, self.hello_reply(job, info, now)
 
-    def admission_apply(self, job, now=None):
-        job.admission_rank = self.lane_rank(job)
+    def hello_reply(self, job, info, now):
+        reply = {"ok": True, "id": job.id, "mode": self.policy["mode"], "overflow": OVERFLOW,
+                 "due_in": round(job.due - now, 1)}
+        if info.get("whole"):
+            reply["note"] = "whole-host slot removed; job runs as a normal job"
+        return reply
+
+    batch_member = staticmethod(ciq_rules.batch_member)
+
+    def batch_co_streams(self):
+        return ciq_rules.batch_co_streams(self.policy)
+
+    def record_turn_stream(self, key):
+        if key is not None:
+            self.last_batch_project = key[0]
+        ciq_rules.record_turn_stream(self.turn_streams, key, self.batch_co_streams())
 
     def batch_view(self, now):
         if self.policy["mode"] != "order":
             return None
         most = (self.policy.get("merge_batch") or {}).get("max_parallel_projects")
-        return merge_batch_view(self.jobs.values(), now, 2 * float(self.policy["fresh_s"]),
-                                most if type(most) is int and most >= 1 else 1)
+        view = merge_batch_view(self.jobs.values(), now, 2 * float(self.policy["fresh_s"]),
+                                most if type(most) is int and most >= 1 else 1, self.last_batch_project)
+        ciq_rules.sync_turn_streams(self.turn_streams, view, self.batch_co_streams())
+        return view
 
     def batch_since(self, key):
         """When the batch first had the turn. Every job of the batch carries it while any of them is in the queue."""
@@ -664,19 +715,21 @@ class Queue:
                 other.batch_since = now
         return True
 
-    @staticmethod
-    def batch_member(job):
-        """The merge batch whose turn the job holds, starts or extends: none for a shadow rerun."""
-        return job.batch_key if job.rerun != "shadow" else None
-
-    @staticmethod
-    def batch_eligible(job, view):
+    def batch_eligible(self, job, view):
         """A shadow rerun of a batch job waits while another project has the turn, and needs no turn of its own."""
         if view is None or job.batch_key is None:
             return True
         if job.rerun == "shadow":
             return job.batch_key[0] in view.active_projects or len(view.active_projects) < view.max_projects
-        return batch_admits(job.batch_key, view.holders, view.max_projects)
+        return batch_admits(job.batch_key, view.holders, view.max_projects,
+                            self.batch_co_streams(), self.turn_streams, view.confirmed)
+
+    def batch_grant_update(self, job, batch, turn, go, merge_batch_local, now):
+        job.batch_grant = set(turn) if batch is not None else set()
+        if batch is not None and (go or merge_batch_local is True) and self.offer_holds(job, now):
+            job.batch_grant.add(None)           # local start or provider lease
+        if batch is not None and (turn or job.batch_grant):
+            self.record_turn_stream(self.batch_member(job))
 
     def batch_revoke(self, job):
         job.turn.clear()
@@ -698,8 +751,9 @@ class Queue:
             for key in ("cpu", "cores", "mem", "cpu_at"))} if isinstance(hosts, dict) else {}
         self.expire_turns(now, job)          # before the batch view: a dead turn of this job must not hold the batch
         batch = self.batch_view(now) if job.batch_key else None
-        job.batch_held = not self.batch_eligible(job, batch)
-        if job.batch_held:
+        if not self.batch_eligible(job, batch):
+            if batch.confirmed:
+                job.batch_held = True
             projects = sorted(batch.active_projects)
             why = "waits for the merge batch turn: %s %s" % (", ".join(projects), "runs" if len(projects) == 1 else "run")
             self.batch_revoke(job)
@@ -713,6 +767,7 @@ class Queue:
                     "merge_batch_managed": True, "merge_batch_hold": why, "overflow_go": None, "overflow_why": why,
                     "poke": [other.id for other in self.jobs.values() if other.state == "waiting" and not other.dry
                              and other.batch_key and self.batch_eligible(other, batch)]}
+        job.batch_held = False
         if batch is not None and not job.dry and self.batch_turn_start(job, now):
             self.changed += 1
             self.log({"t": now, "ev": "merge_batch_turn", "job": job.id, "merge_batch": job.merge_batch})
@@ -730,14 +785,12 @@ class Queue:
 
         refused = [r for r in job.hosts.values() if isinstance(r, dict) and not r.get("fit")]
         turn, deny = [], {}
-        job.mem_denied = set()
         for host in fit_hosts:
-            blocker = (self.closed_refusal(host, now) or self.whole_refusal(job, host) or self.disk_refusal(job, host, now)
+            blocker = (self.closed_refusal(host, now) or self.disk_refusal(job, host, now)
                        or self.mem_refusal(job, host, now) or self.part_cap_refusal(job, host, now))
             report = job.hosts[host]
             if blocker is None and not self.home_work(job, host) and self.placement_report(report):
-                blocker = self.placement_refusal(job, host, report, now)
-                self.placement_shadow(job, host, report, now, blocker is None)
+                blocker = self.placement_refusal(job, host, report, now) or self.reserve_refusal(job, host, report, now)
             if blocker is None:
                 blocker = self.blocker(job, host, now)
             if blocker is None:
@@ -746,12 +799,14 @@ class Queue:
                 turn.append(host)
             else:
                 deny[host] = blocker
-        job.denials = deny
+        job.denials, job.mem_denied = deny, {host for host, blocker in deny.items() if blocker["kind"] == "mem"}
         if not job.dry:
             self.rule_log(job, now, deny, turn)
         usable = [h for h in fit_hosts if (deny.get(h) or {}).get("kind") not in ROOM_RESOURCE_DENIALS + ("cpu",)]
         for host in [h for h in job.turn if self.is_closed(h, now) or (deny.get(h) or {}).get("kind") in ("cpu", "mem", "disk", "part_cap")]:
             del job.turn[host]           # release a turn when the new pass finds the host full
+        if turn and not job.turn and self.prefer_sibling_turn(job, turn, deny, now):
+            turn = []
         if turn and (measured or self.backfill_enabled()):
             turn = [AGENT_HOME_HOST if measured and job.lane == "work" and AGENT_HOME_HOST in turn else self.turn_host(job, turn)]
         if not job.dry:
@@ -806,9 +861,7 @@ class Queue:
         if not job.dry:
             self.overflow_trace(job, now, facts, decision)
             job.go_at = now if go else None
-            job.batch_grant = set(turn) if batch is not None else set()
-            if batch is not None and (go or merge_batch_local is True) and self.offer_holds(job, now):
-                job.batch_grant.add(None)           # local start or provider lease
+            self.batch_grant_update(job, batch, turn, go, merge_batch_local, now)
         why = self.reason(job, turn, deny, overflow.label(block, decision["provider"]) if go else None)
         if not job.dry:
             shape = SHAPE.sub("N", why)
@@ -823,7 +876,7 @@ class Queue:
                 "router_guards": True,
                 **({"merge_batch_managed": True} if batch is not None else {}),
                 "memory_guard_checked": [host for host in turn if "memory_guard" in job.hosts[host]],
-                "memory_asks_checked": [],   # heavy before c139d883 reads it; CIQ checks no memory asks
+                "memory_asks_checked": [],   # older clients read this field; CIQ checks no memory asks
                 "host_snapshot_checked": [host for host in turn if "disk_guard" in job.hosts[host]
                                           and "memory_guard" in job.hosts[host]],
                 # wire API 2: the go with its funding source, or None, and the reason in words
@@ -914,7 +967,7 @@ class Queue:
 
     def check_count(self, now, cls, path, would_refuse):
         """status.json overflow_check: the explicit money checks since the start, those that would refuse, by class
-        and by path (BUILD.md 9.1: the refusal rows alone gave no call count)."""
+        and by path because refusals alone omit successful calls."""
         tally = self.check_tally
         if not tally:
             tally.update(since=round(now, 1), checks=0, would_refuse=0, by_class={}, by_path={})
@@ -956,16 +1009,16 @@ class Queue:
         return out
 
     def overflow_facts(self, job, now, turn, rule, usable, block=None, digest=True):
-        """The inputs of one pass's overflow decision (overflow.py, Facts): the M0 trace writes them, the rule reads
-        them. Also without a block: ciq_compare.py reads the hosts that each pass offered from these rows."""
+        """The inputs of one pass's overflow decision (overflow.py, Facts): the trace writes them, the rule reads
+        them. Also without a block: external replay tools read the hosts that each pass offered from these rows."""
         facts = {"job": job.id, "lane": job.lane, "shape": job.shape, "submitted": job.submitted, "due": job.due,
-                 "urgent": job.urgent, "capable": list(job.capable), "whole": job.whole,
+                 "urgent": job.urgent, "capable": list(job.capable),
                  "turn": sorted(turn), "rule": bool(rule),
                  "usable": sorted(usable), "has_hosts": bool(job.hosts),
                  "hosts": {host: ((job.denials.get(host) or {}).get("kind") if report.get("fit") else report.get("why"))
                            if isinstance(report, dict) else "?" for host, report in sorted(job.hosts.items())}}
         if block is not None:
-            facts.update(self.provider_facts(block, now))
+            facts.update(self.provider_facts(block, now), **overflow.owned_facts(job, self.jobs.values(), block, self.home, now, AGENT_HOME_HOST))
         else:
             facts["window"] = {"open": False, "why": WINDOW_START["why"]}
         if digest:
@@ -976,7 +1029,7 @@ class Queue:
         return hashlib.sha256(json.dumps(self.overflow_policy_facts(), sort_keys=True, default=str).encode()).hexdigest()[:16]
 
     def overflow_trace(self, job, now, facts, decision):
-        """M0 of write what decided this pass's overflow answer. It reads only; nothing here
+        """Record what decided this pass's overflow answer. It reads only; nothing here
         changes a decision or a reply. Row `overflow_decision` in the queue log when (go, reason kind) changes for the
         job; one row of the pass inputs in OVERFLOW_PASSES when the inputs (time left out) or the answer changes."""
         settings = self.policy.get("overflow_trace") or {}
@@ -1023,14 +1076,13 @@ class Queue:
                       "why": state["why"], "funding": [one.get("id") for one in state["funding"] or ()
                                                        if isinstance(one, dict)]})
         for source in state["funding"] or ():
-            if not isinstance(source, dict):
-                continue
-            fact = (source.get("sample") or {}).get("fact")
+            sample = source.get("sample") if isinstance(source, dict) else None
+            fact = sample.get("fact") if isinstance(sample, dict) else None
             value = state["facts"].get(fact) if isinstance(fact, str) else None
             if isinstance(fact, str) and value != (old.get("facts") or {}).get(fact):
                 changed = True
                 self.log({"t": now, "ev": "%s_%s" % (provider, fact), "account": source.get("account"),
-                          str((source.get("sample") or {}).get("unit") or "remaining"): value[1] if value else None,
+                          str(sample.get("unit") or "remaining"): value[1] if value else None,
                           "observed": value[2] if value else None})
         block = self.policy.get("overflow_providers")
         settings = ((block or {}).get("providers") or {}).get(provider) if isinstance(block, dict) else None
@@ -1063,7 +1115,7 @@ class Queue:
             job.rules_shape = None
 
     def measured_room(self, job, host, rule_id=None, deny=None):
-        """Room by measurement only (STRICT-RULES-ROOT step 2): the host is open and may run the job, its measured
+        """Room by measurement only: the host is open and may run the job, its measured
         idle CPU covers the job's ask, its measured memory is under the capacity line (policy room.mem_capacity_pct,
         92) and its measured free disk less the job's own need is above the floor. No guard, reservation, forecast or
         order rule takes a host out of room; a capacity rule of the registry does."""
@@ -1158,6 +1210,18 @@ class Queue:
         """Write a client's fact to the log (op event). Only the known kinds and their known fields; a value is a number
         or a short text. -> True when it was written."""
         kind = str(msg.get("ev") or "")
+        if kind == "batch_finished":
+            batch = merge_batch_identity(msg.get("merge_batch"), "batch")
+            if self.policy.get("sampler") and msg.get("host") in self.policy.get("minis", []):
+                return False
+            if not batch or type(msg.get("pid")) is not int:
+                return False
+            for job in self.jobs.values():
+                if (job.restored is not None and job.client_id == msg.get("id") and job.pid == msg["pid"]
+                        and job.merge_batch == batch and job.host == msg.get("host")):
+                    self.restored_drop(job, now, "its client finished the batch job")
+                    return True
+            return False
         provider = kind[:-len(LEASE_EVENT)] if kind.endswith(LEASE_EVENT) else None
         if provider and provider in self.provider_ids():
             # a project lease receipt of a provider (`<provider>_project_lease`; the watcher of the provider sends it)
@@ -1270,88 +1334,63 @@ class Queue:
     def mem_refusal(self, job, host, now):
         """Respect the memory guard that the caller reported for the host."""
         guard = reported_memory_guard(job.hosts.get(host))
-        if guard is not None:
-            deny = self.refuse_text(guard, "mem", "mem_pressure")
-            if deny is not None:
-                job.mem_denied.add(host)
-                return deny
-        return None
+        return None if guard is None else self.refuse_text(guard, "mem", "mem_pressure")
 
     def running_on(self, host, but=None):
         return [other for other in self.jobs.values() if other is not but and other.state == "running" and other.host == host]
 
     def part_cap_refusal(self, job, host, now):
+        there = (other for other in self.jobs.values() if other is not job and not other.dry
+                 and ((other.state == "running" and other.host == host)
+                      or (other.state == "waiting" and self.turn_live(other, host, now))))
+        if job.lane in ("release", "batch", "work") and any(host in hosts for hosts in self.pair_hosts.values()):
+            there = list(there)
+            if refusal := self.pair_refusal(job, host, now, there):
+                return refusal
+        return self.part_limit_refusal(job, host, there)
+
+    def pair_refusal(self, job, host, now, there):
+        """Keep a lone part free for a sibling that could take this host in place of job."""
+        running = [other for other in there if other.state == "running"]
+        if len(running) != 1:
+            return None
+        first = running[0]
+        group, batch = first.part.get("group"), self.batch_member(first)
+        if not batch or host not in self.pair_hosts.get(group, ()):
+            return None
+
+        def sibling(other):
+            return self.batch_member(other) == batch and other.part.get("group") == group
+
+        if sibling(job):
+            return None
+        for other in self.jobs.values():
+            if (other.dry or other.state != "waiting" or not sibling(other) or other.batch_held
+                    or (other.pin and other.pin != host)
+                    or any(h != host and self.turn_live(other, h, now) and not self.is_closed(h, now)
+                           for h in other.turn)):
+                continue
+            if self.part_limit_refusal(other, host, running) or not self.host_fit(other, host, now, cpu=True):
+                continue
+            report = other.hosts[host]
+            if self.placement_report(report) and self.reserve_refusal(other, host, report, now):
+                continue
+            return self.refuse("suite_part_cap", f"part cap {host} {group}* waiting for {other.id}", "part_cap", job=other.id)
+        return None
+
+    def part_limit_refusal(self, job, host, there):
+        if (stream := ciq_rules.batch_stream(job.batch_key, self.batch_co_streams())) is not None:
+            there = list(there)
+            if mate := ciq_rules.co_stream_mate(job.batch_key, stream, there, self.batch_co_streams()):
+                return self.refuse("suite_part_cap", f"part cap {host} {mate}* 1/1", "part_cap")
         if not (group := job.part.get("group")):
             return None
         if not (cap := job.part["overrides"].get(host, job.part["default"])):
             return None
-        occupied = sum(other is not job and not other.dry and group in other.part.get("groups", ())
-                       and ((other.state == "running" and other.host == host)
-                            or (other.state == "waiting" and self.turn_live(other, host, now)))
-                       for other in self.jobs.values())
+        occupied = sum(group in other.part.get("groups", ()) for other in there)
         if occupied >= cap:
             return self.refuse("suite_part_cap", f"part cap {host} {group}* {occupied}/{cap}", "part_cap")
         return None
-
-    def whole_refusal(self, job, host):
-        """For a whole-host job: why this mini cannot take it now (another job of the queue runs there, or the
-        mini's measured CPU busy is above whole_max_busy), or None. Fit rule line 5; the model's Fits(w, h)."""
-        if not job.whole:
-            return None
-        if host not in self.whole_rule("hosts"):
-            return self.refuse("whole_host", "whole-host slot: %s is not a whole-host host (policy whole.hosts)" % host, "whole")
-        other = self.other_whole(job)
-        if other is not None:
-            return self.refuse("whole_host", "whole-host slot: whole-host job %s runs or has a turn (one at a time)" % (
-                other.id), "whole")
-        report = job.hosts.get(host)
-        report = report if isinstance(report, dict) else {}
-        ids = self.host_job_ids(host, self.clock, but=job)
-        limit = float(self.policy.get("whole_max_busy", 2.0))
-        busy = report.get("cpu")
-        busy = busy if isinstance(busy, (int, float)) and not isinstance(busy, bool) and busy >= 0 else None
-        if ids is not None and not ids and busy is not None and busy <= limit:
-            return None
-        if ids is None:
-            return self.refuse("probe_missing", "whole-host slot: no fresh sample of %s, so it is not known to be empty" % host, "whole")
-        unknown = len(ids - {o.id for o in self.running_on(host, but=job)})
-        return self.refuse("whole_host", "whole-host slot: %d job(s) still run%s, CPU busy %s (limit %.1f)" % (
-            len(ids), " (%d seen only in the host sample)" % unknown if unknown else "",
-            "unknown" if busy is None else "%.1f" % busy, limit), "whole")
-
-    def other_whole(self, job):
-        """Another whole-host job that runs or holds a live turn, or None: one at a time."""
-        for other in self.jobs.values():
-            if other is job or not other.whole or other.dry:
-                continue
-            if other.state == "running" or (other.state == "waiting"
-                                            and any(self.turn_live(other, h, self.clock) for h in other.turn)):
-                return other
-        return None
-
-    def whole_rule(self, key):
-        rule = self.policy.get("whole") or {}
-        value = rule.get(key, DEFAULT_POLICY["whole"].get(key))
-        return value if value is not None else ()
-
-    def host_job_ids(self, host, now=None, but=None):
-        """the ids of the router jobs on a host: the queue's running jobs there, and on
-        a sampled host the job rows of its fresh sample (jobs that started before a restart of this service, or that
-        the queue does not know). None: a sampled host with no fresh sample (not known to be empty)."""
-        ids = {other.id for other in self.running_on(host, but=but)}
-        sampled = bool(self.policy.get("sampler")) and host in (self.policy.get("minis") or ())
-        if not sampled:
-            return ids
-        got = self.samples.get(host)
-        if now is None:
-            now = got[0] if got else 0.0
-        if (got is None or now - got[0] > float(self.whole_rule("sample_max_age_s") or 30)
-                or got[1].get("sample_mode") == "lightweight"):
-            return None
-        own = but.id if but is not None else None
-        ids |= {str(row.get("id")) for row in (got[1] or {}).get("jobs") or []
-                if isinstance(row, dict) and row.get("id") and str(row.get("id")) != own}
-        return ids
 
     def backfill_enabled(self):
         return (self.policy.get("turns") or {}).get("backfill") is True
@@ -1372,7 +1411,7 @@ class Queue:
             if (not measured and idle is not None and (at := number(report.get("cpu_at"))) is not None
                     and 0 <= self.clock - at <= self.placement_max_age(host)):
                 busy = cores - idle
-            mac_load = max(sum(number(other.cpu) or 0.0 for other in running), busy) / cores
+            mac_load = max(sum(number(other.cpu) or 0.0 for other in running), busy) / max(1e-9, cores - ciq_rules.host_reserve(self.policy, host)[0])
         if idle is not None and (host in MAC_WORK_HOSTS or measured):
             load, load_at, _ = self.measured_load(host, report, self.clock)
             if load is not None and cores:
@@ -1380,8 +1419,66 @@ class Queue:
                 idle -= max(0.0, load + self.load_pending(host, job, load_at, report, cores) - cores)
         return mac_load, (idle is None, -(idle or 0.0), sum(other is not job for other in running), host)
 
+    def host_yields_to_browser(self, host, job, now):
+        """Keep browser work and host-exclusive jobs (such as the headed session) ahead of a soft batch preference."""
+        for other in self.jobs.values():
+            if other is job or other.dry:
+                continue
+            if other.batch_key and job.batch_key and other.batch_key[0] == job.batch_key[0] and other.lane == "batch":
+                continue     # same project's complementary batch stream runs on the remaining hosts
+            exclusive = (other.pin == host
+                         or (bool(other.hosts)
+                             and {h for h, r in other.hosts.items() if isinstance(r, dict) and r.get("fit")} == {host}))
+            if other.cls != "browser" and not exclusive:
+                continue
+            if other.state == "running" and other.host == host:
+                return True
+            if other.state == "waiting":
+                report = other.hosts.get(host)
+                if (isinstance(report, dict) and report.get("fit")
+                        and other.report_at is not None and now - other.report_at <= self.policy["fresh_s"]):
+                    return True
+        return False
+
+    def preferred_turn_host(self, job, hosts, now):
+        """First soft-preferred host in hosts that is clear of browser/exclusive work and under two batch parts."""
+        key = self.batch_member(job)
+        preferred = ciq_rules.stream_preferred_hosts(key, ciq_rules.batch_stream_prefer_hosts(self.policy))
+        for host in preferred:
+            if host not in hosts or self.host_yields_to_browser(host, job, now):
+                continue
+            if sum(1 for other in self.running_on(host, but=job) if other.batch_key == key) >= 2:
+                continue
+            return host
+        return None
+
+    def prefer_sibling_turn(self, job, turn, deny, now):
+        """Yield one pass while a same-batch sibling holds one_turn on a soft-preferred host with room for both."""
+        key = self.batch_member(job)
+        preferred = ciq_rules.stream_preferred_hosts(key, ciq_rules.batch_stream_prefer_hosts(self.policy))
+        if not preferred or any(host in turn for host in preferred):
+            return False
+        for host in preferred:
+            blocker = deny.get(host)
+            if not blocker or blocker.get("rule") != "one_turn" or not (holder_id := blocker.get("job")):
+                continue
+            holder = self.jobs.get(holder_id)
+            if not holder or holder.dry or holder.batch_key != key or self.host_yields_to_browser(host, job, now):
+                continue
+            if sum(1 for other in self.running_on(host, but=job) if other.batch_key == key) >= 1:
+                continue
+            report = job.hosts.get(host)
+            if self.placement_report(report):
+                room = self.placement_room(job, host, report, now)
+                if room is None or room.free - self.placement_need(holder) + 1e-9 < self.placement_need(job):
+                    continue
+            return True
+        return False
+
     def turn_host(self, job, hosts):
         existing = [host for host in hosts if host in job.turn]
+        if not existing and (preferred := self.preferred_turn_host(job, hosts, self.clock)):
+            return preferred
         keys = {host: self.turn_preference(job, host) for host in existing or hosts}
         first = min(keys, key=lambda host: keys[host][1])
         macs = [host for host in keys if host in MAC_WORK_HOSTS] if not existing and first in MAC_WORK_HOSTS else []
@@ -1437,13 +1534,7 @@ class Queue:
         if row := self.placement_reading(report):
             readings.append(row)
         fresh = {row.at: row for row in readings if 0 <= now - row.at <= PLACEMENT_WINDOW_S}
-        buckets = {}
-        for row in fresh.values():
-            bucket = int(row.at // PLACEMENT_BUCKET_S)
-            previous = buckets.get(bucket)
-            if previous is None or row.at >= previous.at:
-                buckets[bucket] = row
-        return list(buckets.values()), fresh
+        return ciq_rules.bucket_latest(fresh.values(), PLACEMENT_BUCKET_S), fresh
 
     def placement_grants(self, job, host, report, also):
         """Identify running jobs even before the next CPU sample."""
@@ -1519,24 +1610,25 @@ class Queue:
         latest = max(readings, key=lambda row: row.at)
         if now - latest.at > self.placement_max_age(host):
             return None
-        measured = min(cores, sum(row.busy for row in readings) / len(readings))
-        if latest.busy >= cores:
-            measured = cores
         grants = self.placement_grants(job, host, report, also)
-        warmup = self.placement_warmup(readings, fresh, grants, now)
+        warm_s = self.placement_setting("warmup_s")
+        # Hand off a grant to measured CPU only when a sample covers the end of its warmup.
+        settled = max((at + warm_s for _, at in grants.values() if at is not None and at + warm_s <= latest.at),
+                      default=-math.inf)
+        readings = [row for row in readings if row.at >= settled]
+        measured = cores if latest.busy >= cores else min(cores, sum(row.busy for row in readings) / len(readings))
+        warmup = self.placement_warmup(readings, fresh, grants, latest.at)
         return CpuRoom(cores - measured - warmup, measured, warmup, bool(grants or latest.jobs))
 
-    def placement_warmup(self, readings, fresh, grants, now):
+    def placement_warmup(self, readings, fresh, grants, sampled_at):
         warmup_s = self.placement_setting("warmup_s")
         warming = sorted(((started, job_id, grant) for job_id, (grant, started) in grants.items()
-                          if grant is not None and started is not None and now - started < warmup_s), reverse=True)
+                          if grant is not None and started is not None and started + warmup_s > sampled_at), reverse=True)
         if not warming:
             return 0.0
         newest_first = sorted(fresh, reverse=True)
-        baselines = {
-            job_id: next((fresh[at] for at in newest_first if at <= started), None)
-            for started, job_id, _ in warming
-        }
+        baselines = {job_id: next((fresh[at] for at in newest_first if at <= started), None)
+                     for started, job_id, _ in warming}
         observed = collections.defaultdict(float)
         for row in readings:
             attributed = {job_id: cpu for job_id, value in row.jobs.items() if (cpu := number(value)) is not None}
@@ -1579,16 +1671,26 @@ class Queue:
                 (room.free, need, room.measured, room.warmup), "cpu", room=False)
         return None
 
-    def placement_shadow(self, job, host, report, now, live):
-        try:
-            sampled = self.placement_sampler_fresh(host, now)
-            readings, _ = self.placement_readings(host, report, now, include_sampler=sampled)
-            for row in ciq_rules.shadow_rows(job, host, self.running_on(host, but=job), report, readings, self.samples, sampled,
-                                             now, self.placement_max_age(host), live, self.placement_need(job), self.cpu_shadow_at):
-                self.log(row)
-        except Exception as error:
-            if ciq_rules.shadow_due(self.cpu_shadow_at, ("cpu_shadow_error", job.id, host), now):
-                self.log({"t": now, "ev": "cpu_shadow_error", "job": job.id, "host": host, "error": repr(error)[:200]})
+    def reserve_refusal(self, job, host, report, now):
+        """Enforce placement.reserve_by_host using live CPU measurements and sample memory."""
+        reserve = ciq_rules.host_reserve(self.policy, host)
+        if job.dry or not any(reserve):
+            return None
+        cores = number(report.get("cores"))
+        room = self.placement_room(job, host, report, now)
+        if not cores or room is None:
+            return None
+        if reserve[0] > 0:
+            refusal = ciq_rules.reserve_cpu_refusal(
+                max(0.0, cores - reserve[0]), room.measured, room.warmup, job.cpu, room.occupied, job.cpu_line_pct)
+            if refusal is not None:
+                return refusal
+        if reserve[1] > 0 and job.mem_gb and self.placement_sampler_fresh(host, now):
+            sample = (self.samples.get(host) or (None, {}))[1]
+            total, free = number(sample.get("mem_gb")), number(sample.get("mem_free_gb"))
+            if total and free is not None:
+                return ciq_rules.reserve_mem_refusal(total, reserve[1], max(0.0, total - free), job.mem_gb, room.occupied)
+        return None
 
     def measured_load(self, host, report, now):
         """Return load1, sample time and source, preferring the queue sample to the client probe."""
@@ -1621,11 +1723,15 @@ class Queue:
                 pending += ask * math.exp(-age / self.LOAD_TAU_S)
         return pending
 
-    def can_fit(self, job, host, now):
+    def can_fit(self, job, host, now, cpu=True):
+        return self.host_fit(job, host, now, cpu) and self.part_cap_refusal(job, host, now) is None
+
+    def host_fit(self, job, host, now, cpu):
         report = job.hosts.get(host)
-        if not job.fits(host, now, self.policy["fresh_s"]) or self.part_cap_refusal(job, host, now) is not None:
+        if not job.fits(host, now, self.policy["fresh_s"]):
             return False
-        if self.placement_report(report) and self.placement_refusal(job, host, report, now) is not None:
+        if self.placement_report(report) and (self.placement_refusal(job, host, report, now) is not None if cpu else
+                                               self.placement_need(job) > (number(report.get("cores")) or 0)):
             return False
         return (reported_memory_guard(report) is None and self.disk_refusal(job, host, now) is None
                 and self.prefer_refusal(job, host, now) is None)
@@ -1634,9 +1740,7 @@ class Queue:
         """An earlier job needs this host only while it can use it and has no turn elsewhere."""
         if not self.backfill_enabled():
             return True
-        if self.is_closed(host, now) or not self.can_fit(earlier, host, now):
-            return False
-        if self.whole_refusal(earlier, host) is not None:
+        if self.is_closed(host, now) or not self.can_fit(earlier, host, now, cpu=False):
             return False
         own_turn = self.turn_live(earlier, host, now)
         if own_turn:
@@ -1648,9 +1752,6 @@ class Queue:
     def blocker(self, job, host, now):
         """The reason why an earlier job goes first on this mini, or None."""
         batch = self.batch_view(now)
-        for other in self.running_on(host, but=job):
-            if other.whole:              # a whole-host job runs alone (I1)
-                return self.refuse("whole_host", "whole-host slot: job %s runs" % other.id, "whole")
         if self.home_work(job, host):
             return None
         best = None
@@ -1661,7 +1762,7 @@ class Queue:
                     or not self.batch_eligible(other, batch)):
                 continue
             fits = (self.can_delay(other, host, now) if backfill else
-                    self.can_fit(other, host, now) and self.whole_refusal(other, host) is None)
+                    self.can_fit(other, host, now, cpu=False))
             if not fits:
                 continue
             if best is None or self.order_key(other) < self.order_key(best):
@@ -1677,13 +1778,13 @@ class Queue:
 
     def turn_refusal(self, job, host, now):
         """One open turn per host (rule one_turn): even an earlier job waits until the holder starts or loses the turn
-        (turn to start: p50 0.3 s, p90 2.6 s), so two jobs never race for the last room of a host; a job that let its
-        short turn lapse cools down."""
+        (turn to start: p50 0.3 s, p90 2.6 s), so two jobs never race for the last room of a host.
+        A job in cooldown cannot take a turn on this host until the cooldown ends."""
         holder = None if self.home_work(job, host) else self.turn_holder(host, now, but=job)
         if holder is not None:
             return ciq_rules.refuse("one_turn", "turn on %s given to %s %.0fs ago" % (
                 host, holder.id, now - holder.turn[host]), "turn", job=holder.id)
-        if self.short_turn_ttl(host) and job.cool.get(host, 0) > now and not self.home_work(job, host):
+        if job.cool.get(host, 0) > now:
             return ciq_rules.refuse("one_turn", "previous turn not taken; host cooling down", "turn")
         return None
 
@@ -1708,7 +1809,7 @@ class Queue:
             best.id, best.lane, job.lane, best.lane), "order", job=best.id)
 
     def room_for_both(self, job, earlier, host):
-        """The CI admin, STRICT-RULES-ROOT rule 11: an earlier job blocks a host only while the host cannot start both.
+        """An earlier job blocks a host only while the host cannot start both.
         True when the host's measured idle CPU covers both asks."""
         report = job.hosts.get(host)
         if self.placement_report(report):
@@ -1734,25 +1835,26 @@ class Queue:
 
     def offer_holds(self, job, now):
         """A local or lease offer holds the turn until resolved; with take_refusal, for grant_s from the batch's first."""
-        return not job.take_refusal or now - self.offers.setdefault(job.batch_key, now) <= self.policy["grant_s"]
+        return not job.take_refusal or ciq_rules.clamp_offer(self.offers, job.batch_key, now, self.policy["grant_s"])
 
     def expire_turns(self, now, reporting=None):
-        for job in self.jobs.values():
-            if job.state != "waiting":
-                continue
+        for job, offered in [(job, self.offers.get(job.batch_key)) for job in self.jobs.values() if job.state == "waiting"]:
             if None in job.batch_grant and not self.offer_holds(job, now):
                 job.batch_grant.discard(None)
                 self.changed += 1
-                self.log({"t": now, "ev": "offer_expired", "job": job.id, "age_s": round(now - self.offers[job.batch_key], 1)})
+                self.log({"t": now, "ev": "offer_expired", "job": job.id, "age_s": None if offered is None else round(now - offered, 1)})
             for host, since in list(job.turn.items()):
-                short = self.short_turn_ttl(host)
+                short, live = self.short_turn_ttl(host), self.turn_live(job, host, now)
                 # a Mac grant ends with its turn, also for a caller that hangs: heavy takes it with take_turn
-                if (job is not reporting and not short and host not in job.batch_grant) or self.turn_live(job, host, now):
+                if live or (job is not reporting and not short and host not in job.batch_grant):
+                    job.turn[host] = min(since, now) if live else None    # min: after a clock step back it ends grant_s from now
                     continue
                 del job.turn[host]
                 if host in job.batch_grant:
                     job.batch_grant.discard(host)
                     self.changed += 1
+                if self.home_work(job, host) or job.cool.get(host, 0) > now:
+                    continue
                 job.failed[host] = job.failed.get(host, 0) + 1
                 if short or job.failed[host] >= self.policy["failed_grants"]:
                     job.cool[host] = now + self.policy["cooldown_s"]
@@ -1761,7 +1863,7 @@ class Queue:
                 if short:
                     self.changed += 1
                     self.log({"t": now, "ev": "turn_expired", "job": job.id, "host": host,
-                              "age_s": round(now - since, 1)})
+                              "age_s": None if since is None else round(now - since, 1)})
 
     def turn_holder(self, host, now, but=None):
         """The waiting job that holds an open turn on host (one turn per host, policy turns), or None."""
@@ -1791,7 +1893,7 @@ class Queue:
             return None
         return max(0.0, cores - cpu)
 
-    # ---- the owner's counters (policy room) ------------------------------------------------------
+    # ---- activity counters (policy room) ------------------------------------------------------
     def scoreboard_waiting(self):
         return (job for job in self.jobs.values() if job.state == "waiting" and not job.dry)
 
@@ -1826,8 +1928,6 @@ class Queue:
         managed = MAC_WORK_HOSTS | {AGENT_HOME_HOST} | set(self.policy.get("minis") or ())
         sampled = set(self.policy.get("minis") or ()) if self.policy.get("sampler") else set()
         readings, need = {}, {}
-        occupied = {job.host for job in self.jobs.values() if job.state == "running" and not job.dry}
-        whole = {job.host for job in self.jobs.values() if job.state == "running" and job.whole and not job.dry}
         batch = self.batch_view(now)
         valid = {host: min(PLACEMENT_WINDOW_S, max(15, self.sample_max_age(host))) for host in managed}
         probe_hosts = set()
@@ -1858,14 +1958,12 @@ class Queue:
                     if cores and busy is not None:
                         readings[host] = (at, cores, busy, load)
                 if (job.state == "waiting" and self.batch_eligible(job, batch)
-                        and (not job.pin or host == job.pin) and host not in whole
+                        and (not job.pin or host == job.pin)
                         and host not in job.mem_denied and not self.is_closed(host, now)
                         and (report.get("fit") or report.get("why") in ("cpu",) + POLICY_WHY)
                         and (job.denials.get(host) or {}).get("kind") not in ROOM_RESOURCE_DENIALS
-                        and reported_disk_guard(report) is None and reported_memory_guard(report) is None
-                        and not (job.whole and host in occupied)):
-                    key = (host, job.whole)
-                    need[key] = min(need.get(key, math.inf), self.placement_need(job))
+                        and reported_disk_guard(report) is None and reported_memory_guard(report) is None):
+                    need[host] = min(need.get(host, math.inf), self.placement_need(job))
         return readings, need
 
     def scoreboard_tick(self, now):
@@ -1881,9 +1979,7 @@ class Queue:
             if cores is None or cores <= 0 or busy is None:
                 continue
             idle = max(0.0, cores - busy)
-            threshold = need.get((host, False), math.inf)
-            if busy <= float(self.policy.get("whole_max_busy", 2.0)):
-                threshold = min(threshold, need.get((host, True), math.inf))
+            threshold = need.get(host, math.inf)
             hour.observe(host, elapsed, idle if idle >= threshold else 0.0, cores, busy, load)
 
     def room_hosts(self, job):
@@ -1895,8 +1991,6 @@ class Queue:
                     or (job.denials.get(host) or {}).get("kind") in ROOM_RESOURCE_DENIALS
                     or reported_disk_guard(report) is not None or reported_memory_guard(report) is not None):
                 continue
-            if job.whole and self.whole_refusal(job, host) is not None:
-                continue                   # a host with other jobs on it has no room for a whole-host job
             if self.placement_report(report):
                 if self.placement_refusal(job, host, report, self.clock) is None:
                     out.append(host)
@@ -1962,7 +2056,7 @@ class Queue:
 
     def room_cause(self, job, host, turn, deny):
         """Why a job with room on `host` did not start at this pass: turn (a start is due: heavy's final
-        check or its copy-in slot), a queue rule (order, whole, mem), or the client's CPU model:
+        check or its copy-in slot), a queue rule (order, mem), or the client's CPU model:
         startup (CPU grants newer than the sample close it), suite_idle, idle_need,
         cpu_target (the model's charges of running jobs are above their measure), idle_floor,
         linux1_rule, rule (a lane or job rule), other."""
@@ -2046,15 +2140,15 @@ class Queue:
                 "waiting_with_room_now": len(waiting_room), "waiting_with_room_jobs": waiting_room[:20],
                 "_doc": "wait_room_s[_lane]: "
                         "seconds that waiting jobs waited while a host that may run them had room; cause_last_60m / cause_by_hour: "
-                        "the same seconds by lane and cause (Queue.room_cause: turn, order, whole, "
+                        "the same seconds by lane and cause (Queue.room_cause: turn, order, "
                         "startup, suite_idle, idle_need, cpu_target, idle_floor, " + HOME_RULE + ", rule, other); capacity_last_60m / capacity_by_hour: disk waits that count separately."}
 
     def expire(self, now):
         self.clock = now
         self.expire_turns(now)
         live = {job.batch_key for job in self.jobs.values()}     # an offer outlives its batch for grant_s: a reconnect renews none
-        self.offers = {key: at for key, at in self.offers.items() if key in live or 0 <= now - at <= self.policy["grant_s"]}
-        self.restored_check(now)
+        self.offers = {k: at if k in live else min(at, now) for k, at in self.offers.items() if k in live or (at is not None and now - at <= self.policy["grant_s"])}
+        return self.restored_check(now)
 
     def take_turn(self, job, host, now):
         """Consume a reservation before the client starts its remote work."""
@@ -2062,7 +2156,13 @@ class Queue:
             return True
         if job.dry or job.state != "waiting" or not isinstance(host, str):
             return False
-        if not self.turn_live(job, host, now) or self.is_closed(host, now) or self.part_cap_refusal(job, host, now):
+        if not self.turn_live(job, host, now) or self.is_closed(host, now):
+            return False
+        if refusal := self.part_cap_refusal(job, host, now):
+            if refusal.get("job"):
+                job.turn.pop(host, None)
+                job.batch_grant.discard(host)
+                self.changed += 1
             return False
         return self.take(job, host, now)
 
@@ -2086,22 +2186,27 @@ class Queue:
             others = {other.batch_key for other in self.jobs.values()
                       if self.batch_member(other) and not other.dry and other.state != "waiting"} - {job.batch_key}
             view = self.batch_view(now)
-            if not batch_admits(job.batch_key, others, view.max_projects) or job.take_refusal and not batch_admits(
-                    job.batch_key, view.holders - {job.batch_key}, view.max_projects):
+            co_streams = self.batch_co_streams()
+            if not batch_admits(job.batch_key, others, view.max_projects, co_streams, self.turn_streams) or job.take_refusal and not batch_admits(
+                    job.batch_key, view.holders - {job.batch_key}, view.max_projects, co_streams, self.turn_streams, view.confirmed - {job.batch_key}):
                 return False      # take_refusal: a late take (a slow lease claim) starts if no other batch holds
             if not job.take_refusal and not job.batch_grant and not (isinstance(host, str) and self.turn_live(job, host, now)):
                 return False
+        self.clock = now
+        blocker = None if provider else (self.part_cap_refusal(job, host, now)
+                                         or self.blocker(job, host, now) or self.turn_refusal(job, host, now))
+        if blocker and managed and job.take_refusal and host == ciq_site.get("hosts.local_alias"):
+            return False
         scoreboard = self.scheduler_hour(now)
         scoreboard.late_s += scoreboard.late_seconds(job, now, self.placement_setting("late_after_s"))
         scoreboard.started(job.lane, round(now - job.submitted, 1))
-        self.clock = now
         policy = self.policy
         if job.rule_since is not None:
             job.rule_wait += now - job.rule_since
             job.rule_since = None
         lease = bool(provider)
         if lease:
-            # self-check of the overflow rule (I3): the job had the go at its last pass and no mini turn
+            # self-check of the overflow rule: the job had the go at its last pass and no mini turn
             fits, go_age = list(job.last_turn), None if job.go_at is None else round(now - job.go_at, 1)
             if go_age is None or go_age > overflow.HOLD_S or fits:
                 self.counts["spill_breaks"] += 1
@@ -2112,12 +2217,10 @@ class Queue:
             if receipt is not None and not logged:     # the lease exists: record a receipt that no free check holds
                 self.log({"t": now, "ev": "receipt_break", "job": job.id, "provider": provider, "receipt": repr(receipt)[:300]})
         else:
-            # self-check of the order (I5): no earlier job could use this mini
+            # self-check of the order: no earlier job could use this mini
             # A job that took the mini with a valid turn is in order: an earlier job that reported after the grant
             # does not make the grant wrong. That case is logged as a race, not as a break.
-            # A plain take reports a start that heavy made already: CIQ records it and logs the rule it breaks.
-            blocker = (self.part_cap_refusal(job, host, now) or self.whole_refusal(job, host)
-                       or self.blocker(job, host, now) or self.turn_refusal(job, host, now))
+            # Older clients can report a start they have already made.
             if blocker is not None:
                 kind = "order_race" if host in job.turn else "order_break"
                 self.counts[kind + "s"] = self.counts.get(kind + "s", 0) + 1
@@ -2128,6 +2231,8 @@ class Queue:
         job.started = now
         job.batch_grant.clear()
         self.offers.pop(job.batch_key, None)
+        if managed:
+            self.record_turn_stream(job.batch_key)
         job.granted_at = None if lease else job.turn.get(host)
         job.turn = {}
         self.changed += 1
@@ -2157,7 +2262,7 @@ class Queue:
         if isinstance(job.hosts.get(host), dict):
             job.hosts[host] = {"fit": False, "why": "lost", "msg": str(why)[:120]}
         # the fresh check under heavy's lock found no room: the time until the next pass is not a wait
-        # with room (it was counted as `turn`: 1,040 s on one host in one hour), and the reason is logged
+        # with room, and the reason is logged
         job.room_cause = None
         self.room_add(now, "lost_" + str(host))
         last = self.lost_logged.get((job.id, host), 0.0)
@@ -2167,10 +2272,11 @@ class Queue:
             if len(self.lost_logged) > 5000:
                 self.lost_logged.clear()
             self.log({"t": now, "ev": "lost", "job": job.id, "host": host, "lane": job.lane, "why": str(why or "")[:160]})
-        job.failed[host] = job.failed.get(host, 0) + 1
-        if job.failed[host] >= self.policy["failed_grants"]:
-            job.cool[host] = now + self.policy["cooldown_s"]
-            job.failed[host] = 0
+        if job.cool.get(host, 0) <= now:
+            job.failed[host] = job.failed.get(host, 0) + 1
+            if job.failed[host] >= self.policy["failed_grants"]:
+                job.cool[host] = now + self.policy["cooldown_s"]
+                job.failed[host] = 0
         self.changed += 1
 
     def requeue(self, job, now, why):
@@ -2188,8 +2294,14 @@ class Queue:
         self.changed += 1
 
     def gone(self, job, now):
-        """The connection closed: the job ended, or its client died. Either way its place is free."""
+        """Keep a disconnected local worker in the same accounting as a restored job."""
         if self.jobs.get(job.id) is not job:
+            return
+        if (job.worker_identity and job.state == "running" and job.host in MAC_WORK_HOSTS
+                and self.policy.get("sampler") and job.host in self.policy["minis"]):
+            job.restored, job.cancel_after = now, now + RECONNECT_S
+            self.changed += 1
+            self.log({"t": now, "ev": "worker_disconnected", "job": job.id, "host": job.host})
             return
         if job.state == "waiting" and not job.dry:
             scoreboard = self.scheduler_hour(now)
@@ -2248,39 +2360,36 @@ class Queue:
             every = number(((self.policy.get("sampler_limits") or {}).get(host) or {}).get("every_s"))
         return max(limit, 2 * every) if every else limit
 
-    # ---- host close -----------------------------------
-    def is_closed(self, host, now=None):
+    # ---- host close (an operator's `ciq close`, or a host reservation from ciq_rules.hold_state) --------
+    def op_closed(self, host, now):
         row = self.closed.get(host)
-        if not isinstance(row, dict):
-            return False
+        return isinstance(row, dict) and float(row.get("until") or 0) > now
+
+    def is_closed(self, host, now=None):
         now = time.time() if now is None else now
-        return float(row.get("until") or 0) > now
+        return self.op_closed(host, now) or ciq_rules.held(self.policy, host, self.samples, self.placement_sampler_fresh, now)
 
     def closed_refusal(self, host, now):
         if not self.is_closed(host, now):
             return None
-        row = self.closed[host]
-        return self.refuse("host_closed", "%s closed for new starts: %s (until %s)" % (
-            host, row.get("reason") or "no reason", time.strftime("%H:%M", time.localtime(float(row["until"])))), "closed")
+        row, state = self.closed.get(host), ciq_rules.hold_state(self.policy, host, self.samples, self.placement_sampler_fresh, now)
+        why = ciq_rules.HOLD_WHY[state] if not self.op_closed(host, now) else "%s (until %s)" % (
+            row.get("reason") or "no reason", time.strftime("%H:%M", time.localtime(float(row["until"]))))
+        return self.refuse("host_closed", "%s closed for new starts: %s" % (host, why), "closed")
 
     def closed_load(self, path, now):
-        """Read CLOSED when it changed (ciq close/open write it); log each close and open, also the end by time."""
+        """Read CLOSED when it changed (ciq close/open write it); log each close and open, also the end by time, and each host reservation and release."""
         try:
             stamp = os.stat(path).st_mtime_ns
         except OSError:
             stamp = None
-        before = {h for h in self.closed if self.is_closed(h, now)}
+        before = {h for h in self.closed if self.op_closed(h, now)}
         if stamp != self.closed_stamp:
             self.closed_stamp = stamp
-            data = {}
-            if stamp is not None:
-                try:
-                    with open(path) as stream:
-                        data = json.load(stream)
-                except (OSError, ValueError):
-                    data = self.closed
-            self.closed = {h: dict(r) for h, r in (data or {}).items() if isinstance(r, dict)}
-        after = {h for h in self.closed if self.is_closed(h, now)}
+            self.closed, bad = ({}, None) if stamp is None else ciq_rules.load_closed(path, self.closed)
+            if bad:
+                self.log({"t": now, "ev": "closed_error", "path": path, "error": bad, "kept": sorted(self.closed)})
+        after = {h for h in self.closed if self.op_closed(h, now)}
         for host in sorted(after - before):
             row = self.closed[host]
             self.log({"t": now, "ev": "close", "host": host, "reason": row.get("reason"), "until": row.get("until"),
@@ -2288,7 +2397,10 @@ class Queue:
         for host in sorted(before - after):
             self.log({"t": now, "ev": "open", "host": host, "why": "ciq open" if host not in self.closed or
                       float(self.closed[host].get("until") or 0) > now else "its --for time ended"})
-        if before != after:
+        self.owner_held, rows = ciq_rules.hold_rows(self.policy, self.samples, self.placement_sampler_fresh, self.owner_held, now)
+        for row in rows:
+            self.log(row)
+        if before != after or rows:
             self.changed += 1
 
     LATE_KEEP_S = 3600
@@ -2348,8 +2460,7 @@ class Queue:
                 "slow_ops": self.late["slow_ops"], "loop_lag": self.late["loop_lag"]}
 
     def host_watch(self, now):
-        """{host: {fseventsd_gb, warn}} from fresh samples (fseventsd grew to 10-13 GB on mini2 and mini3, and the
-        memory guard closed them); warn at policy host_watch_fseventsd_gb (default 3)."""
+        """Report file system event memory use and warn at host_watch_fseventsd_gb."""
         limit = float(self.policy.get("host_watch_fseventsd_gb", 3.0))
         out = {}
         for host, (at, data) in self.samples.items():
@@ -2361,11 +2472,11 @@ class Queue:
 
     def closed_status(self, now):
         return {h: dict(r, running_queue_jobs=len(self.running_on(h)), left_s=round(float(r["until"]) - now))
-                for h, r in sorted(self.closed.items()) if self.is_closed(h, now)}
+                for h, r in sorted(self.closed.items()) if self.op_closed(h, now)}
 
-    STATE_FIELDS = ("id", "pid", "project", "lane", "cls", "kind", "cpu", "cpu_family_p90", "cpu_early", "cpu_early_by_host", "granted_at", "mem_gb", "whole", "short", "timing", "cmd",
+    STATE_FIELDS = ("id", "pid", "project", "lane", "cls", "kind", "cpu", "cpu_family_p90", "cpu_early", "cpu_early_by_host", "granted_at", "mem_gb", "short", "cmd",
                     "shape", "pin", "submitted", "due", "host", "started", "room_wait", "admission_class",
-                    "cpu_line_pct", "merge_batch", "rerun", "part", "cpu_mean", "cpu_shown")
+                    "cpu_line_pct", "merge_batch", "rerun", "part", "client_id", "worker_identity")
 
     def state_dump(self, path, now, every_s=5.0):
         """Save running jobs and counters, provider batch jobs in every mode so their project slot survives restart.
@@ -2373,11 +2484,15 @@ class Queue:
         start, requeue or end saves at once, and a clock step back never skips a save."""
         jobs = [job for job in self.jobs.values() if not job.dry and job.host is not None
                 and (job.state == "running" or (job.batch_key and job.state != "waiting"))]
-        held = {(job.id, job.state, job.host, job.started) for job in jobs}
+        closed = {h: dict(r) for h, r in self.closed.items() if self.op_closed(h, now)}
+        streams = ciq_rules.dump_turn_streams(self.turn_streams, {j.batch_key[0] for j in jobs if self.batch_member(j)})
+        held = ({(j.id, j.state, j.host, j.started, j.worker_identity) for j in jobs}, ciq_rules.turn_streams_key(streams),
+                tuple(sorted((h, r.get("until")) for h, r in closed.items())))
         if not path or (held == self.state_held and 0 <= now - self.state_saved < every_s):
             return None
         running = [dict({key: getattr(job, key) for key in self.STATE_FIELDS}, state=job.state) for job in jobs]
-        data = {"at": now, "running": running, "room": {str(m): row for m, row in self.room.items()}}
+        data = {"at": now, "running": running, "room": {str(m): row for m, row in self.room.items()},
+                **({"closed": closed} if closed else {}), **({"turn_streams": streams} if streams else {})}
         try:
             tmp = path + ".tmp"
             with open(tmp, "w") as stream:
@@ -2394,12 +2509,10 @@ class Queue:
         rule = self.policy.get("restore") or {}
         if not path or rule.get("enabled") is False:
             return 0
-        try:
-            with open(path) as stream:
-                data = json.load(stream)
-        except (OSError, ValueError):
+        data = ciq_move.read_json(path)
+        if not isinstance(data, dict):
             return 0
-        data = data if isinstance(data, dict) else {}
+        self.closed = ciq_rules.close_rows(data.get("closed"), self.closed)
         keep_h = float((self.policy.get("room") or {}).get("keep_h", 24))
         room = data.get("room") if isinstance(data.get("room"), dict) else {}
         for minute, row in room.items():
@@ -2429,50 +2542,78 @@ class Queue:
             if now - started > float(rule.get("max_s", 1800)) * 8:
                 continue                     # a record far older than any run: not loaded
             job = Job({"id": row["id"], "pid": row.get("pid"), "project": row.get("project"), "lane": row.get("lane"),
-                       "class": row.get("cls"), "kind": row.get("kind"), "cpu": row.get("cpu"), "cpu_mean": row.get("cpu_mean"),
+                       "class": row.get("cls"), "kind": row.get("kind"), "cpu": row.get("cpu"),
                        "cpu_family_p90": row.get("cpu_family_p90"), "cpu_early": row.get("cpu_early"),
                        "cpu_line_pct": row.get("cpu_line_pct"),
                        "cpu_early_by_host": row.get("cpu_early_by_host"),
                        "mem_gb": row.get("mem_gb"),
-                       "whole": row.get("whole"), "short": row.get("short"), "timing": row.get("timing"),
+                       "short": row.get("short"),
                        "cmd": row.get("cmd"), "shape": row.get("shape"), "pin": row.get("pin"),
                        "submitted_at": row.get("submitted"), "admission_class": row.get("admission_class"),
                        "merge_batch": row.get("merge_batch"), "rerun": row.get("rerun"), "part": row.get("part")}, now, self.policy["lanes"])
-            self.admission_apply(job)
+            job.admission_rank = self.lane_rank(job)
             job.state, job.host = row.get("state") or "running", row.get("host")
             job.started = started
             job.granted_at = number(row.get("granted_at"))
-            job.restored, job.cpu_shown = now, row.get("cpu_shown") is True
+            job.restored, job.client_id = now, (row["client_id"] if isinstance(row.get("client_id"), str) and row["client_id"] else job.id)[:64]
+            identity = row.get("worker_identity")
+            if (BOOT_ID and isinstance(identity, list) and len(identity) == 2 and identity[0] == BOOT_ID
+                    and type(identity[1]) is int and identity[1] > 0 and job.pid and job.pid > 0
+                    and job.host in MAC_WORK_HOSTS and job.lane == "work" and job.state == "running"
+                    and job.id == job.client_id and WORKER_JOB.fullmatch(job.id)):
+                job.worker_identity, job.cancel_after = tuple(identity), now + RECONNECT_S
             if self.batch_member(job):
                 since = self.batch_since(job.batch_key)
                 job.batch_since = job.started if since is None else since
+                self.record_turn_stream(job.batch_key)
             self.jobs[job.id] = job
             count += 1
+        active_projects = {self.batch_member(j)[0] for j in self.jobs.values()
+                           if self.batch_member(j) and not j.dry and j.state != "waiting"}
+        ciq_rules.load_turn_streams(self.turn_streams, data.get("turn_streams"), active_projects)
         self.log({"t": now, "ev": "restored", "running": count, "room_minutes": len(room),
                   "saved_at": data.get("at")})
         return count
 
     def restored_check(self, now):
-        """A restored job (no client after a restart) leaves when a fresh sample of its mini does not list it for
-        restore.gone_after_s, or after restore.max_s on a mini without samples."""
+        """Retire restored jobs by sample or timeout. Return worker jobs due for cancellation."""
         rule = self.policy.get("restore") or {}
         gone_after, max_s = float(rule.get("gone_after_s", 30)), float(rule.get("max_s", 1800))
         sampled = set(self.policy.get("minis") or ()) if self.policy.get("sampler") else set()
+        cancel = []
         for job in [j for j in self.jobs.values() if j.restored is not None]:
             if job.host in sampled:
                 got = self.samples.get(job.host)
-                if (got is None or now - got[0] > self.sample_max_age(job.host) or got[0] < job.restored
-                        or got[1].get("sample_mode") == "lightweight"):
+                fresh = (got and now - got[0] <= self.sample_max_age(job.host) and got[0] >= job.restored
+                         and got[1].get("sample_mode") != "lightweight")
+                if job.worker_identity:
+                    dead = worker_dead(job)
+                    # A restart can fall between take and registration on the host.
+                    if dead is False:
+                        job.restored = now
+                        continue
+                    if dead is None and now - job.restored < max_s:
+                        continue
+                    if (dead and now >= job.cancel_after and self.policy["mode"] == "order"
+                            and not any(other is not job and other.client_id == job.id for other in self.jobs.values())):
+                        cancel.append(job)
+                        job.cancel_after = now + 15
+                    if fresh and not isinstance(got[1].get("jobs"), list):
+                        fresh = False
+                if not fresh:
                     if now - job.restored > max_s:
                         self.restored_drop(job, now, "no fresh job sample of %s for %ds" % (job.host, max_s))
                     continue
-                listed = any(isinstance(row, dict) and str(row.get("id")) == job.id for row in got[1].get("jobs") or [])
+                rows = [row for row in got[1].get("jobs") or [] if isinstance(row, dict) and str(row.get("id")) == job.client_id]
+                listed = ciq_rules.restored_listed(job, [o for o in self.running_on(job.host, but=job) if o.client_id == job.client_id], rows, got[0] - (number(got[1].get("t")) or got[0]))
                 if listed:
                     job.restored = now                # still runs: the clock starts again
                 elif now - job.restored > gone_after:
                     self.restored_drop(job, now, "not in the sample of %s" % job.host)
             elif now - job.restored > max_s:
                 self.restored_drop(job, now, "no sample of %s; after %ds" % (job.host, max_s))
+
+        return [job for job in cancel if self.jobs.get(job.id) is job]
 
     def restored_drop(self, job, now, why):
         if self.jobs.get(job.id) is job:
@@ -2486,13 +2627,9 @@ class Queue:
 
     def caps_load(self, path):
         self.caps_path = path
-        try:
-            with open(path) as stream:
-                data = json.load(stream)
-            self.caps = {h: {c: dict(v) for c, v in row.items() if isinstance(v, dict)}
-                         for h, row in data.items() if isinstance(row, dict)}
-        except (OSError, ValueError, AttributeError):
-            self.caps = {}
+        data = ciq_move.read_json(path)
+        self.caps = {h: {c: dict(v) for c, v in row.items() if isinstance(v, dict)}
+                     for h, row in (data if isinstance(data, dict) else {}).items() if isinstance(row, dict)}
 
     def caps_track(self, now):
         """Fold the capability verdicts of fresh samples (cr_remote.sample_caps: heavy's probes' last verdicts) into
@@ -2520,10 +2657,7 @@ class Queue:
                 state.update(seen=now, error=verdict.get("error"))
         if self.caps_path and (changed or now - self.caps_saved >= 300):
             try:
-                tmp = self.caps_path + ".tmp"
-                with open(tmp, "w") as stream:
-                    json.dump(self.caps, stream)
-                os.replace(tmp, self.caps_path)
+                ciq_move.write_json(self.caps_path, self.caps)
                 self.caps_saved = now
             except OSError:
                 pass
@@ -2596,7 +2730,6 @@ class Queue:
                             hosts[host]["load1"] = load
                     if report.get("why") == "mem" and report.get("msg"):
                         # the newest memory-line refusal of this host, with its biggest holders (heavy's
-                        # text: "memory guard: used 100.5% (...) > 85%; biggest: Colima VM 9.7 GB, ...")
                         line = memory_lines.get(host)
                         if line is None or job.report_at > line[0]:
                             memory_lines[host] = (job.report_at, str(report.get("msg"))[:200])
@@ -2713,6 +2846,7 @@ class Server:
         self.queue.trace = self.write_trace
         self.queue.state_load(STATE, time.time())    # running jobs and room counters survive a restart
         self.queue.closed_load(CLOSED, time.time())
+        self.listener = self.sock_id = self.bind_error = None      # the listening server and its socket file (file_id)
         self.sampler = sampler.Sampler(self.queue, self.write_log, on_sample=self.sample_came)
 
     def sample_came(self):
@@ -2787,9 +2921,9 @@ class Server:
             old = self.queue.policy.get("mode")
             self.queue.policy = policy
             for job in self.queue.jobs.values():
-                self.queue.admission_apply(job)
+                job.admission_rank = self.queue.lane_rank(job)
             new = self.queue.policy.get("mode")
-            cap_problems = ciq_rules.placement_cap_problems(self.queue.policy)
+            cap_problems = ciq_rules.placement_problems(self.queue.policy)
             self.write_log({"t": time.time(), "ev": "policy", "mode": new,
                             "placement_cpu_need": ciq_rules.placement_cpu_needs(self.queue.policy),
                             "preland_without_cap": "full_ask",
@@ -2816,7 +2950,7 @@ class Server:
     def write_status(self, force=False):
         now = time.time()
         self.queue.state_dump(STATE, now)
-        if not force and (not self.status_dirty or now - self.status_at < 1):
+        if not force and (not self.status_dirty or 0 <= now - self.status_at < 1):
             return
         self.status_at, self.status_dirty = now, False
         try:
@@ -2834,9 +2968,11 @@ class Server:
             self.queue.late_lag(max(0.0, time.time() - slept - 2))
             self.reload_policy()
             self.sampler.sync(self.queue.policy)
+            self.queue.home = overflow.home_track(self.queue.home, self.queue.policy.get("overflow_providers"), time.time())
             before = self.queue.changed
             self.queue.closed_load(CLOSED, time.time())
-            self.queue.expire(time.time())
+            for job in self.queue.expire(time.time()):
+                self.sampler.cancel(job)
             self.queue.sample_gap_tick(time.time())
             self.queue.scoreboard_tick(time.time())
             if self.queue.changed != before:
@@ -2875,18 +3011,13 @@ class Server:
                 line = await read_line(reader)
                 if not line:
                     break
-                bad = None
-                if line is LINE_TOO_LONG:
-                    bad = "line too long"
-                else:
+                msg, bad = None, "line too long"
+                if line is not LINE_TOO_LONG:
                     try:
-                        msg = json.loads(line)
+                        msg, bad = json.loads(line), "not a json object"
                     except ValueError:
                         bad = "not json"
-                    else:
-                        if not isinstance(msg, dict):
-                            bad = "not a json object"
-                if bad is not None:
+                if not isinstance(msg, dict):
                     # a bad line gets an error answer; the connection and its job stay
                     writer.write((json.dumps({"error": bad}, separators=(",", ":")) + "\n").encode())
                     await writer.drain()
@@ -2894,8 +3025,7 @@ class Server:
                 now = time.time()
                 op = msg.get("op")
                 before = self.queue.changed
-                batch_take = (op == "take" and job is not None and Queue.batch_member(job) is not None
-                              and self.queue.policy["mode"] == "order")
+                batch_take = op == "take" and job is not None and Queue.batch_member(job) is not None    # in every mode
                 if op == "status":
                     reply = self.queue.status(now)
                 elif op == "version":
@@ -2913,13 +3043,18 @@ class Server:
                     if job is not None:
                         self.queue.gone(job, now)
                     msg["submitted_at"] = true_submitted(msg, now)
-                    job, reply = self.queue.hello(msg, now)
+                    job, reply = self.queue.hello(msg, now, writer.get_extra_info("socket"))
+                    resumed = job.state == "running"
                     replay_options = None
                     reply["proto"] = chosen_proto(msg.get("proto"))
                     reply["rerun"] = 1          # this queue orders reruns (Job.rerun); heavy starts none without it
                 elif job is None:
                     reply = {"error": "hello first"}
                 elif op == "pass":
+                    # The client forgets its previous take on reconnect, so it cannot send requeue before this pass.
+                    if resumed:
+                        self.queue.requeue(job, now, "client resumed admission")
+                        resumed = False
                     if msg.get("missed"):
                         self.queue.late_missed(msg.get("caller"), msg.get("missed"), now, msg.get("limit"))
                     options = {"merge_batch_local": msg.get("merge_batch_local") is True}
@@ -2935,7 +3070,10 @@ class Server:
                         reply = {"ok": self.queue.take(job, msg.get("host"), now, provider=self.queue.take_provider(msg),
                                                        receipt=msg.get("receipt"))}
                 elif op == "disk_finished":
-                    reply = {"ok": True}      # heavy still reports it; CIQ keeps no disk reservation to release
+                    # Heavy sends this only after a command result, before copy-back.
+                    if job.state == "running" and job.host == msg.get("host"):
+                        job.worker_identity = None
+                    reply = {"ok": True}
                 elif op == "lost":
                     self.queue.lost(job, msg.get("host"), msg.get("why"), now)
                     reply = {"ok": True}
@@ -2984,7 +3122,57 @@ class Server:
             except OSError:
                 pass
 
-    def stop(self, signame="SIGTERM"):
+    async def bind(self):
+        """Listen on SOCK in the place of a file that nobody listens on. An older listener ends only after that."""
+        try:
+            os.unlink(SOCK)
+        except OSError:
+            pass
+        umask, old = os.umask(0o077), self.listener
+        try:
+            self.listener = await asyncio.start_unix_server(self.client, path=SOCK, limit=LINE_LIMIT)
+        finally:
+            os.umask(umask)
+        self.sock_id = file_id(SOCK)
+        if old is not None:
+            old.close()          # it only stops to accept: the connected clients stay
+
+    async def keep_socket(self):
+        """Each 2 s: bind again when SOCK is gone or is not the file that this queue made. While another listener has it,
+        the connected clients go on here. Only one that answers as a queue for SECOND_QUEUE_S ends this queue (exit 3)."""
+        lost = rival = None                      # the start of the loss; (file, first answer) of a second queue
+        while True:
+            await asyncio.sleep(2)               # not in tick(): a listener that never answers holds the probe for 10 s
+            found = file_id(SOCK)
+            if found == self.sock_id and lost is None:
+                continue
+            holder = None if found == self.sock_id else await asyncio.to_thread(socket_holder, SOCK)
+            now = time.monotonic()
+            if holder:
+                if lost is None:
+                    lost = now
+                    self.write_log({"ev": "socket_replaced", "pid": os.getpid(), "socket": SOCK, "holder": holder})
+                if not holder.startswith("a queue "):
+                    rival = None
+                elif rival is None or rival[0] != found:
+                    rival = found, now
+                elif now - rival[1] > SECOND_QUEUE_S:
+                    sys.stderr.write("ciq: %s is now held by %s; this queue stops (never two queues)\n" % (SOCK, holder))
+                    self.stop("socket_replaced", 3)
+                continue
+            try:
+                if found != self.sock_id:
+                    await self.bind()
+            except OSError as error:             # the next round tries again; one row per cause
+                if self.bind_error != error.errno:
+                    self.write_log({"ev": "socket_bind_error", "socket": SOCK, "error": repr(error)[:200]})
+                self.bind_error = error.errno
+                continue
+            self.write_log({"ev": "socket_rebound", "pid": os.getpid(), "socket": SOCK, "reason": "replaced" if found else "missing",
+                            "held_s": round(now - (lost or now), 1)})
+            lost = rival = self.bind_error = None
+
+    def stop(self, signame="SIGTERM", code=0):
         """the last act of the service. Save the running jobs and the room counters as they are NOW (the
         5 s save could be older), write the log line, remove the socket, and end at once. No client line is read
         after the save, and no `end` is written for the jobs: they go on, and the next queue (this host after a
@@ -3003,10 +3191,11 @@ class Server:
         except (OSError, ValueError):
             pass
         try:
-            os.unlink(SOCK)
+            if file_id(SOCK) == self.sock_id:        # never the socket of another queue
+                os.unlink(SOCK)
         except OSError:
             pass
-        os._exit(0)
+        os._exit(code)
 
     async def beat(self):
         """systemd's watchdog (ciq.service WatchdogSec): one line each 5 s while the event loop turns."""
@@ -3015,63 +3204,54 @@ class Server:
             await asyncio.sleep(5)
 
     async def serve(self):
+        def refuse(code, text, **facts):
+            self.write_log({"ev": "refused_start", "pid": os.getpid(), **facts})
+            sys.stderr.write("ciq: %s\n" % text)
+            return code
+
         if os.path.exists(MOVED):
             # never a second queue. The queue of this folder runs on another host now (the file names it).
             # A login, a restart of the service manager or a deploy must not start it here again.
-            try:
-                with open(MOVED) as stream:
-                    where = stream.read().strip()[:200]
-            except OSError:
-                where = "?"
-            self.write_log({"t": time.time(), "ev": "refused_start", "pid": os.getpid(), "moved": where})
-            sys.stderr.write("ciq: the queue of %s moved (%s); this service does not start. Way back: remove %s\n" % (BASE, where, MOVED))
-            return 3
-        holder = socket_holder(SOCK)
-        if holder:
+            where = moved_to()
+            return refuse(3, "the queue of %s moved (%s); this service does not start. Way back: remove %s" % (BASE, where, MOVED), moved=where)
+        if (holder := socket_holder(SOCK)):
             # never a second queue. A queue (or the ssh forward to the queue of another host) holds this
             # socket path. To take the path from it would split the callers between two orders.
-            self.write_log({"t": time.time(), "ev": "refused_start", "pid": os.getpid(), "socket": SOCK, "holder": holder})
-            sys.stderr.write("ciq: %s is held by %s; this service does not start (stop that one first)\n" % (SOCK, holder))
-            return 3
-        unsafe = unsafe_socket_dir(os.path.dirname(os.path.abspath(SOCK)))
-        if unsafe:
+            return refuse(3, "%s is held by %s; this service does not start (stop that one first)" % (SOCK, holder), socket=SOCK, holder=holder)
+        if (unsafe := unsafe_socket_dir(os.path.dirname(os.path.abspath(SOCK)))):
             # another user could swap the socket file: refuse (exit 4; a restart cannot cure it)
-            self.write_log({"t": time.time(), "ev": "refused_start", "pid": os.getpid(), "socket": SOCK, "unsafe": unsafe})
-            sys.stderr.write("ciq: the folder of %s is not safe (%s); this service does not start\n" % (SOCK, unsafe))
-            return 4
+            return refuse(4, "the folder of %s is not safe (%s); this service does not start" % (SOCK, unsafe), socket=SOCK, unsafe=unsafe)
         self.lock = ciq_move.base_lock(BASE)      # held while this queue serves: no import writes under it
         if self.lock is None:
-            self.write_log({"t": time.time(), "ev": "refused_start", "pid": os.getpid(), "lock": "held"})
-            sys.stderr.write("ciq: an import or another queue holds %s/lock; this service does not start\n" % BASE)
-            return 3
+            return refuse(3, "an import or another queue holds %s/lock; this service does not start" % BASE, lock="held")
         loop = asyncio.get_event_loop()
         for name in ("SIGTERM", "SIGINT"):
-            try:
-                loop.add_signal_handler(getattr(signal, name), self.stop, name)
-            except (NotImplementedError, RuntimeError, ValueError):
-                pass
-        try:
-            os.unlink(SOCK)
-        except OSError:
-            pass
-        old = os.umask(0o077)
-        try:
-            server = await asyncio.start_unix_server(self.client, path=SOCK, limit=LINE_LIMIT)
-        finally:
-            os.umask(old)
+            loop.add_signal_handler(getattr(signal, name), self.stop, name)
+        await self.bind()
         self.reload_policy()
         self.write_log({"t": time.time(), "ev": "serve", "pid": os.getpid(), "mode": self.queue.policy["mode"],
                         "host": socket.gethostname().split(".")[0]})
         self.sampler.sync(self.queue.policy)
-        loop.create_task(self.tick())
-        loop.create_task(self.beat())
+        tasks = (loop.create_task(self.tick(), name="tick"), loop.create_task(self.keep_socket(), name="keep_socket"),
+                 loop.create_task(self.beat(), name="beat"))
         sd_notify("READY=1")
         try:
-            async with server:
-                await server.serve_forever()
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            task = next(iter(done))
+            error = "cancelled" if task.cancelled() else task.exception()
+            sys.stderr.write("ciq: %s stopped unexpectedly: %s\n" % (task.get_name(), error))
+            self.stop(task.get_name(), 1)
         finally:
             await self.sampler.stop()
-        return 0
+
+
+def file_id(path):
+    """(device, inode) that a client finds at a path, or None. A bound socket keeps its number also after an unlink."""
+    try:
+        info = os.stat(path)
+        return info.st_dev, info.st_ino
+    except OSError:
+        return None
 
 
 def private_dir(path):
@@ -3104,11 +3284,8 @@ def unsafe_socket_dir(path):
 def allowed_uids():
     """The user IDs that may use the socket: this service's own user, root, and the IDs in CIQ_PEER_UIDS
     (comma-separated; default none)."""
-    uids = {os.getuid(), 0}
-    for word in (os.environ.get("CIQ_PEER_UIDS") or "").split(","):
-        if word.strip().isdigit():
-            uids.add(int(word.strip()))
-    return uids
+    words = (os.environ.get("CIQ_PEER_UIDS") or "").split(",")
+    return {os.getuid(), 0} | {int(word) for word in words if word.strip().isdigit()}
 
 
 def peer_uid(sock):
@@ -3118,7 +3295,7 @@ def peer_uid(sock):
         return None
     if hasattr(socket, "SO_PEERCRED"):
         try:
-            _pid, uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+            _pid, uid, _gid = linux_peer(sock)
             return uid
         except OSError:
             return None
@@ -3176,49 +3353,38 @@ def sd_notify(text):
 def socket_holder(path, timeout=10.0):
     """Who listens on a socket path: None (no file, or a file that nobody listens on), "a queue (commit X)", or
     "a listener that does not answer" (an ssh forward whose far side is slow or gone still accepts)."""
-    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    probe.settimeout(timeout)
-    try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(timeout)
         try:
-            if not os.path.exists(path):
-                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
             probe.connect(path)
+        except BlockingIOError:
+            return "a listener with a full backlog"
         except OSError:
             return None
         try:
-            probe.sendall(b'{"op":"version"}\n')
-            data = b""
-            while not data.endswith(b"\n"):
-                chunk = probe.recv(4096)
-                if not chunk:
-                    break
-                data += chunk
+            data = ask_line(probe, {"op": "version"})
             if not data:
                 return "a listener that closes at once (an ssh forward with no queue behind it)"
-            return "a queue (commit %s)" % json.loads(data).get("commit")
+            reply = json.loads(data)
+            return "a queue (commit %s)" % reply.get("commit") if reply.get("proto") else "a listener that gives no queue answer"
         except socket.timeout:
             return "a listener that does not answer"
         except (OSError, ValueError, AttributeError):
             return "a listener that gives no queue answer"
-    finally:
-        probe.close()
+
+
+def ask_line(sock, message):
+    """The answer line of a queue on a connected socket (b"" when it closes)."""
+    sock.sendall((json.dumps(message) + "\n").encode())
+    with sock.makefile("rb") as reader:
+        return reader.readline()
 
 
 def ask(message, timeout=3.0):
-    import socket
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
-        if not os.path.exists(SOCK):
-            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), SOCK)
         sock.connect(SOCK)
-        sock.sendall((json.dumps(message) + "\n").encode())
-        data = b""
-        while not data.endswith(b"\n"):
-            chunk = sock.recv(1 << 16)
-            if not chunk:
-                break
-            data += chunk
-    return json.loads(data)
+        return json.loads(ask_line(sock, message))
 
 
 def print_status(status):
@@ -3253,14 +3419,18 @@ def print_status(status):
         print("  run  %6ds %-7s %-8s %-22s on %s" % (row["ran"], row["lane"], row["class"], row["job"], row["host"]))
 
 
+def moved_to():
+    try:
+        with open(MOVED) as stream:
+            return stream.read().strip()[:200]
+    except OSError:
+        return "?"
+
+
 def moved_refusal(command):
     """after the move no queue reads this folder's CLOSED and POLICY. `close`, `open`
     and `mode` here would say OK and change nothing; they refuse and name the host where the queue runs."""
-    try:
-        with open(MOVED) as stream:
-            where = stream.read().strip()[:200]
-    except OSError:
-        where = "?"
+    where = moved_to()
     host = where.split()[1] if where.startswith("to ") and len(where.split()) > 1 else "the host in %s" % MOVED
     sys.stderr.write(
         "ciq %s: REFUSED. The queue of this folder moved (%s): no queue reads %s or %s here, so this would change "
@@ -3297,25 +3467,23 @@ def close_command(args):
     if command == "close" and not 0 < minutes <= 24 * 60:
         print("--for must be 1 to 1440 minutes", file=sys.stderr)
         return 2
-    try:
-        with open(CLOSED) as stream:
-            data = json.load(stream)
-        if not isinstance(data, dict):
-            data = {}
-    except (OSError, ValueError):
-        data = {}
-    now = time.time()
-    data = {h: r for h, r in data.items() if isinstance(r, dict) and float(r.get("until") or 0) > now}
-    if command == "close":
-        data[host] = {"reason": reason, "since": round(now, 1), "until": round(now + minutes * 60, 1)}
-        text = "closed %s for new starts until %s (%s)" % (host, time.strftime("%H:%M", time.localtime(now + minutes * 60)), reason)
-    else:
-        data.pop(host, None)
-        text = "opened %s" % host
-    tmp = "%s.%d.tmp" % (CLOSED, os.getpid())
-    with open(tmp, "w") as stream:
-        json.dump(data, stream, indent=1)
-    os.replace(tmp, CLOSED)
+    # write_json replaces CLOSED, so concurrent commands need a stable lock beside it.
+    with open(CLOSED + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        now = time.time()
+        data, note, bad = ciq_rules.prepare_closed(command, CLOSED, STATE, now, lambda: ask({"op": "status"}))
+        if bad:
+            print(bad, file=sys.stderr)
+            return 2
+        if command == "close":
+            data[host] = {"reason": reason, "since": round(now, 1), "until": round(now + minutes * 60, 1)}
+            text = "closed %s for new starts until %s (%s)" % (host, time.strftime("%H:%M", time.localtime(now + minutes * 60)), reason)
+        else:
+            data.pop(host, None)
+            text = "opened %s" % host
+        ciq_move.write_json(CLOSED, data, indent=1)
+    if note:
+        print(note, file=sys.stderr)
     print(text)
     return 0
 
@@ -3345,19 +3513,17 @@ def main(argv):
     if command == "scoreboard":
         try:
             import ciq_scoreboard
-        except ImportError:                 # the public export omits the scoreboard of this installation
+        except ImportError:                 # the hourly report requires a separate extension
             return 2
         return ciq_scoreboard.scoreboard_command(argv[2:], LOG)
     if command == "status":
         try:
             status = ask({"op": "status"})
         except (OSError, ValueError) as error:
-            if isinstance(error, FileNotFoundError) and not os.path.isdir(BASE) and "--json" not in argv:
-                print("no ciq queue on this machine yet: nothing is waiting or running")
-                print('next: ciq is optional; to start one, see "Share the fleet between many agents" in README.md')
-                return 0
-            print("ciq is not running (%s)" % type(error).__name__, file=sys.stderr)
-            return 1
+            fresh = "--json" not in argv and not os.path.isdir(BASE)
+            print("no ciq queue on this machine yet: nothing is waiting or running\nnext: ciq is optional; see README.md"
+                  if fresh else "ciq is not running (%s)" % type(error).__name__, file=None if fresh else sys.stderr)
+            return 0 if fresh else 1
         if "--json" in argv:
             json.dump(status, sys.stdout, indent=1)
             print()
@@ -3369,20 +3535,12 @@ def main(argv):
     if command in ("close", "open"):
         return close_command(argv[1:])
     if command == "mode":
-        policy = {}
-        try:
-            with open(POLICY) as stream:
-                policy = json.load(stream)
-        except (OSError, ValueError):
-            pass
+        policy = ciq_move.read_json(POLICY, {})
         if len(argv) > 2 and os.path.islink(POLICY):
             sys.stderr.write(
-                "ciq mode: REFUSED. %s is a link to %s: the policy is deployed from heavy-site-private. Writing here "
-                "would replace the link with a file, and the next deploy would refuse it as a hand edit. Change "
-                "`mode` in ciq/policy.json of heavy-site-private in a PR, then run that release's "
-                "ciq/deploy_policy.sh. In an incident: copy ciq/ of heavy-site-private to any folder, set \"mode\": "
-                "\"off\" in its policy.json, and run /bin/sh <folder>/ciq/deploy_policy.sh. Faster, per caller host: "
-                "touch %s turns the clients there off on their next pass.\n" % (POLICY, os.readlink(POLICY), os.path.join(BASE, "OFF")))
+                "ciq mode: REFUSED. %s links to %s. Writing here would replace the link. "
+                "Change mode in the source policy and deploy it again. "
+                "To turn off queue use on this host, run touch %s\n" % (POLICY, os.readlink(POLICY), os.path.join(BASE, "OFF")))
             return 3
         if len(argv) > 2:
             for word in argv[2:]:
@@ -3391,11 +3549,7 @@ def main(argv):
                 else:
                     print("unknown word: " + word, file=sys.stderr)
                     return 2
-            tmp = POLICY + ".tmp"
-            with open(tmp, "w") as stream:
-                json.dump(policy, stream, indent=1)
-                stream.write("\n")
-            os.replace(tmp, POLICY)
+            ciq_move.write_json(POLICY, policy, indent=1)
         try:
             merged = load_policy()
         except (OSError, ValueError) as error:
@@ -3403,11 +3557,8 @@ def main(argv):
             return 1
         print("mode=%s" % merged["mode"])
         return 0
-    if command in ("-h", "--help", "help"):
-        print(__doc__)
-        return 0
     print(__doc__)
-    return 2
+    return 0 if command in ("-h", "--help", "help") else 2
 
 
 if __name__ == "__main__":

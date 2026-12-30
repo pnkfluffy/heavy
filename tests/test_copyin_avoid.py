@@ -31,7 +31,7 @@ class CopyInAvoid(unittest.TestCase):
         self.assertIn("copyin_avoid_host(host, cfg, e)", text)
         # the check comes before the seedable condition (a seedable job skipped `avoid` before)
         self.assertLess(text.index("avoided = None if hard_pin else copyin_avoided(name)"),
-                        text.index('if reserve is not None and not hard_pin and name != LOCAL_HOST and not _GATE_JOB.get("seedable"):'))
+                        text.index('if reserve is not None and not hard_pin and name != LOCAL_HOST and not _GATE_JOB.seedable:'))
 
 
 

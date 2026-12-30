@@ -26,8 +26,8 @@ OUTCOMES = {
     'status': ['ok', 'unreachable'],
     'ship': ['ok', 'fail_after_read', 'fail_early', 'timeout'],
     'switch': ['ok', 'fail_clean', 'shim5', 'hup_after_flip', 'timeout_switched', 'timeout_unswitched'],
-    'rollback': ['ok', 'fail', 'timeout'],
-    'controller_rollback': ['ok', 'fail'],
+    'rollback': ['ok', 'fail', 'timeout', 'shim5'],
+    'controller_rollback': ['ok', 'fail', 'shim5'],
 }
 SWITCH_EXIT = {'ok': 0, 'fail_clean': 1, 'shim5': 5, 'hup_after_flip': 255}
 BASH_ENV = {'PATH': '/usr/bin:/bin'}
@@ -107,6 +107,8 @@ class Run:
         current = deploy.current_commit()
         deploy.set_pointer('current', target or deploy.previous_commit())
         deploy.set_pointer('previous', current)
+        if outcome == 'shim5':
+            raise deploy.ShimRefreshError('agent shim refresh failed after switch to ' + target)
         return 0
 
     def runner(self, argv, **kwargs):
@@ -142,9 +144,11 @@ class Run:
                 raise subprocess.TimeoutExpired(argv, 600)
             return completed(argv, SWITCH_EXIT[outcome], 'received\n', 'deploy: agent shim refresh failed after switch\n')
         target = command.split()[-1]
-        if outcome != 'ok' or host['current'] == target:
+        if outcome == 'fail' or host['current'] == target:
             return completed(argv, 1, '', 'deploy: rollback refused')
         host['current'] = target
+        if outcome == 'shim5':
+            return completed(argv, 5, '', 'deploy: agent shim refresh failed after switch to ' + target)
         return completed(argv, 0)
 
     def faulted(self, kind, node):
@@ -283,6 +287,16 @@ class OneFault(Sandbox):
         self.assertRegex(str(run.error), 'rolled back: h2 -> aaaaaaaaaaaa.*NOT RESTORED: h1 ')
         self.assertEqual(run.violations(), [])
 
+    def test_controller_rollback_shim_failure_reports_restored_release(self):
+        run = self.run_fleet({('ship', 'h2'): ['fail_early'], ('controller_rollback', 'controller'): ['shim5']})
+        self.assert_restored(run, 'ship on h2 failed.*controller.*aaaaaaaaaaaa.*agent shim refresh failed')
+        self.assertNotIn('NOT RESTORED', str(run.error))
+
+    def test_remote_rollback_shim_failure_reports_restored_release(self):
+        run = self.run_fleet({('ship', 'h2'): ['fail_early'], ('rollback', 'h1'): ['shim5']})
+        self.assert_restored(run, 'ship on h2 failed.*rolled back: h1 -> aaaaaaaaaaaa.*agent shim refresh failed')
+        self.assertNotIn('NOT RESTORED', str(run.error))
+
     def test_failed_controller_rollback_is_named(self):
         run = self.run_fleet({('switch', 'h1'): ['fail_clean'], ('controller_rollback', 'controller'): ['fail']})
         self.assertRegex(str(run.error), 'NOT RESTORED.*controller')
@@ -351,6 +365,39 @@ class RemoteCommands(Sandbox):
             return completed(argv, 0, 'current %s\nprevious \n' % A)
         with mock.patch.object(subprocess, 'Popen', Producer), mock.patch('sys.stdout', io.StringIO()):
             deploy.sync_hosts([self.HOST], B, False, runner=runner, live_hash='0' * 64)
+
+    def test_undo_checks_the_switched_release_under_the_receivers_lock(self):
+        folder = self.home / deploy.BASE_REL / 'releases' / B
+        folder.mkdir(parents=True)
+        (folder / 'deploy.py').write_text("""from contextlib import contextmanager
+from pathlib import Path
+root = Path(__file__).parent
+DeployError = RuntimeError
+@contextmanager
+def writer_lock():
+    (root / 'locked').touch()
+    try:
+        yield
+    finally:
+        (root / 'locked').unlink()
+def current_commit():
+    assert (root / 'locked').exists()
+    return (root / 'current').read_text()
+def rollback(target):
+    assert (root / 'locked').exists()
+    (root / 'current').write_text(target)
+""")
+        command = deploy.FLEET.rollback_command(self.HOST, B, A)[-1]
+        current = folder / 'current'
+        current.write_text(C)
+        reply = self.bash(command)
+        self.assertNotEqual(reply.returncode, 0)
+        self.assertIn(b'current release changed', reply.stderr)
+        self.assertEqual(current.read_text(), C)
+        current.write_text(B)
+        reply = self.bash(command)
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(current.read_text(), A)
 
     def test_cut_ship_leaves_nothing_and_the_retry_ships(self):
         buffer = io.BytesIO()

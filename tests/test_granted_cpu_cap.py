@@ -1,9 +1,4 @@
-"""on linux1 the CPUs granted to running suites, gates and the
-local agent's runner containers (at their container size) plus a new job stay under the granted CPU cap.
-Without the cap the Linux host granted up to 48 CPUs on 28 threads, and test shards hit 15 s test timeouts.
-
-This file is in tests/ and not in router/: deploy.py refuses a new file in a managed section after enrollment.
-"""
+"""Count active suites, gates, containers and the new job against the CPU cap."""
 import os
 import sys
 import tempfile

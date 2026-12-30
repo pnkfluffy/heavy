@@ -43,7 +43,7 @@ class PublishCurrent(unittest.TestCase):
         calls = []
 
         @contextlib.contextmanager
-        def lock():
+        def lock(*, dry_run=False):
             calls.append('lock')
             yield
             calls.append('unlock')

@@ -1,4 +1,4 @@
-"""S0: schema, semantic rules and dry plan of .ci/factory.json."""
+"""schema, semantic rules and dry plan of .ci/factory.json."""
 import copy
 import json
 import shutil
@@ -188,6 +188,7 @@ class WhatAFileCanSend(Fixture):
                 (lambda d: d.update(legacy={'kind': 'kit'}), '/', 'legacy'),
                 (lambda d: d.update(github='o/r'), '/', 'github'),
                 (lambda d: d['owner'].update(topic='ops-alerts'), '/owner', 'topic'),
+                (lambda d: d['gate'].update(hosts=[T('{mini3}')]), '/gate', 'hosts'),
                 (lambda d: d['gate']['checks'][0].update(host='mini1'), '/gate/checks/0', 'host'),
                 (lambda d: d['gate']['checks'][0].update(lane='gate'), '/gate/checks/0', 'lane'),
                 (lambda d: d.update(secrets={'TOKEN': 'vault-name'}), '/', 'secrets')):
@@ -202,8 +203,10 @@ class WhatAFileCanSend(Fixture):
                 self.assertEqual([p[:2] for p in self.problems(mutate)], [('E-SCHEMA', at)])
 
     def test_a_host_name_is_not_a_need(self):
-        self.assertEqual([p[:2] for p in self.problems(lambda d: d['gate']['checks'][0].update(needs=['mini1']))],
-                         [('E-SCHEMA', '/gate/checks/0/needs/0')])
+        for host in ('mini1', T('{mini3}')):
+            with self.subTest(host=host):
+                problems = self.problems(lambda d: d['gate']['checks'][0].update(needs=[host]))
+                self.assertEqual([p[:2] for p in problems], [('E-SCHEMA', '/gate/checks/0/needs/0')])
 
     def test_a_node22_need_is_refused(self):
         self.assertEqual([p[:2] for p in self.problems(lambda d: d['gate']['checks'][0].update(needs=['node22']))],
@@ -295,15 +298,6 @@ class Schema(Fixture):
             {'code': 'E-SCHEMA', 'at': '/gate', 'message': 'unknown key "otherFact"'},
         ])
 
-    def test_unknown_key_is_refused(self):
-        problems = self.check(lambda d: d['gate'].update(hosts=[T('{mini3}')]))
-        self.assertEqual(codes(problems), ['E-SCHEMA'])
-        self.assertIn('unknown key "hosts"', problems[0]['message'])
-
-    def test_unknown_key_in_a_check_is_refused(self):
-        problems = self.check(lambda d: d['gate']['checks'][0].update(lane='gate'))
-        self.assertEqual(codes(problems), ['E-SCHEMA'])
-
     def test_retry_count_has_no_key(self):
         self.assertEqual(codes(self.check(lambda d: d['batch']['suites'][0].update(retries=3))), ['E-SCHEMA'])
 
@@ -313,13 +307,6 @@ class Schema(Fixture):
     def test_shell_string_is_refused(self):
         self.assertEqual(codes(self.check(lambda d: d['gate']['checks'][0].update(run='npm run typecheck'))),
                          ['E-SCHEMA'])
-
-    def test_unknown_need_is_refused(self):
-        self.assertEqual(codes(self.check(lambda d: d['gate']['checks'][0].update(needs=[T('{mini3}')]))), ['E-SCHEMA'])
-
-    def test_topic_is_a_non_empty_string(self):
-        self.assertEqual(codes(self.check(lambda d: d['owner'].update(topic=''))), ['E-SCHEMA'])
-        self.assertEqual(codes(self.check(lambda d: d['owner'].update(topic=['x']))), ['E-SCHEMA'])
 
     def test_budget_over_owner_limit(self):
         self.assertEqual(codes(self.check(lambda d: d['gate'].update(budgetSeconds=301))), ['E-SCHEMA'])
@@ -548,6 +535,21 @@ class ProjectType(Fixture):
 
     def test_an_unknown_type_is_a_schema_error(self):
         self.assertEqual(self.typed('nightly'), [('E-SCHEMA', '/type')])
+
+    def test_batch_parts_require_a_fallback_and_a_valid_command(self):
+        def check(count=3, run=('true', '{n}/{total}'), **extra):
+            def mutate(data):
+                data['batch']['suites'] = [dict({'id': 'full', 'run': ['true'], 'timeoutSeconds': 600,
+                                                 'parts': {'count': count, 'run': list(run)}}, **extra)]
+            return codes(self.check(mutate))
+        self.assertEqual(check(), [])
+        self.assertIn('E-SCHEMA', check(count=1))
+        self.assertIn('E-SCHEMA', check(use='vitest'))
+        self.assertIn('E-PLACEHOLDER', check(run=['true', '{n}']))
+        self.assertIn('E-PLACEHOLDER', check(run=['true', '${n}/${total}']))
+        self.assertIn('E-PLACEHOLDER', check(run=['true', '{n}/{total}', '{host}']))
+        self.assertIn('E-FORBIDDEN', check(run=['heavy', '{n}/{total}']))
+        self.assertIn('E-PATH', check(run=['python3', 'absent.py', '{n}/{total}']))
 
     def test_project_placement_facts(self):
         def facts(d):

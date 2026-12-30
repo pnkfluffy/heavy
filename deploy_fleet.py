@@ -16,16 +16,32 @@ import sys
 import uuid
 from pathlib import Path
 
+REPO = Path(__file__).resolve().parent
 from remote.heavy_home import heavy_home
 
-REPO = Path(__file__).resolve().parent
 HOME = Path(heavy_home())
-BASE_REL = '.local/share/compute-router-repo'
+BASE_REL = '.local/share/compute-router-repo'     # BASE on a receiving host, relative to its passwd home
 TRASH_REL = '.local/share/Trash/files'
 SSH_DESTINATION = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]*')
 COMMIT = re.compile(r'[0-9a-f]{40}')
 STATUS_TIMEOUT, STEP_TIMEOUT = 60, 600
 WAIT_FOR_WRITER = 'import fcntl, sys; fcntl.flock(open(sys.argv[1], "a"), fcntl.LOCK_EX)'
+
+
+# Use the installed release's writer lock and rollback, including versions with no guarded CLI.
+GUARDED_UNDO = """import runpy, subprocess, sys
+from pathlib import Path
+script, _, target = sys.argv[1:]
+deploy = runpy.run_path(script)
+try:
+    with deploy['writer_lock']():
+        if deploy['current_commit']() != Path(script).parent.name:
+            sys.exit('current release changed since the fleet switch, refusing rollback')
+        sys.exit(deploy['rollback'](target))
+except (deploy['DeployError'], OSError, subprocess.SubprocessError) as error:
+    print('deploy: ' + str(error), file=sys.stderr)
+    sys.exit(getattr(error, 'exit_code', 1))
+"""
 
 
 class DeployError(Exception):
@@ -91,8 +107,8 @@ def receive_command(host, folder, commit, live_hash):
 def rollback_command(host, via, target):
     """Roll a host back to `target` with the deploy.py of release `via` (an older release may not know
     COMPUTE_DEPLOY_BASE)."""
-    return ssh_argv(host, 'cd && COMPUTE_DEPLOY_BASE="$HOME"/%s %s "$HOME"/%s/releases/%s/deploy.py --rollback %s' % (
-        shlex.quote(BASE_REL), shlex.quote(host['python']), shlex.quote(BASE_REL), shlex.quote(via),
+    return ssh_argv(host, 'cd && COMPUTE_DEPLOY_BASE="$HOME"/%s %s -c %s "$HOME"/%s/releases/%s/deploy.py --rollback %s' % (
+        shlex.quote(BASE_REL), shlex.quote(host['python']), shlex.quote(GUARDED_UNDO), shlex.quote(BASE_REL), shlex.quote(via),
         shlex.quote(target)))
 
 
@@ -247,5 +263,7 @@ def restore_host(record, commit, runner, switch_timeout=STEP_TIMEOUT):
         return True, '%s -> %s' % (name, before[:12])
     now = current()
     if now == before:
+        if reply.code == ShimRefreshError.exit_code:
+            return True, '%s -> %s (rollback%s)' % (name, before[:12], failure(reply))
         return True, name + ' unchanged'
     return False, '%s on %s (rollback%s)' % (name, now[:12] if now else now, failure(reply))

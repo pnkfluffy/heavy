@@ -1,4 +1,6 @@
-"""D2 storage accounting, output leases and copy lifecycle."""
+"""storage accounting, output leases and copy lifecycle."""
+import contextlib
+import fcntl
 import os
 from pathlib import Path
 import json
@@ -28,6 +30,231 @@ class MacStorageBudget(unittest.TestCase):
             patch = mock.patch.object(remote, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+
+    def idle_copy(self, name, age=92000):
+        path = self.root / "wt" / name
+        marker = path / ".heavy" / "last_used"
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        (marker.parent / "lock").touch()
+        payload = path / "source.txt"
+        payload.write_bytes(b"x" * 8192)
+        for node in (marker, marker.parent / "lock", payload, marker.parent, path):
+            os.utime(node, (time.time() - age,) * 2)
+        return path
+
+    def test_idle_copy_without_pressure_keeps_claims_leases_waiters_and_unknowns(self):
+        old = time.time() - 9 * 86400
+        for name in ("orphan", "reserved", "pending", "expired", "caller", "open", "locked",
+                     "leased", "stale", "live", "supervised", "waiter", "unproven"):
+            self.idle_copy(name)
+        self.idle_copy("young", 24 * 3600 + 120)
+        (self.root / "wt" / "unknown").mkdir()
+        remote.save_storage(dict(job="reserved", wt_name="reserved", state="reserved"))
+        for name in ("pending", "expired", "leased"):
+            remote.save_storage(dict(job=name, wt_name=name, state="finished", copy_outputs_pending=True,
+                                     finished_at=time.time() - 2 * 86400 if name == "pending" else old))
+        for name in ("stale", "live", "supervised", "unproven"):
+            remote.save_storage(dict(job=name, wt_name=name, state="running",
+                                     runner_pid=os.getpid() if name == "live" else 99999999))
+            os.utime(remote.storage_path(name), (old, old))
+        for name in ("stale", "live", "supervised", "leased"):
+            lease = Path(remote.detached_dir(name)) / "lease"
+            lease.parent.mkdir(parents=True)
+            lease.touch()
+            if name != "leased":
+                os.utime(lease, (old, old))
+        with contextlib.ExitStack() as stack:
+            for path in (self.root / "wt/locked/.heavy/lock", self.root / "jobs/supervised.remote/alive"):
+                handle = stack.enter_context(path.open("a"))
+                fcntl.flock(handle, fcntl.LOCK_SH)
+            stack.enter_context(mock.patch.object(remote, "contains_mount", return_value=False))
+            stack.enter_context(mock.patch.object(remote, "copy_has_process", side_effect=lambda p: p.endswith("/open")))
+            for dry in (True, False):
+                result = remote.trim_mac_storage({"warm_gib": 10}, {"busy": ["caller"]}, [{"wt_name": "waiter"}], dry)
+                self.assertEqual(result["errors"], [])
+                self.assertEqual({row["name"] for row in result["deleted"]}, {"wt/orphan", "wt/stale", "wt/expired"})
+                self.assertTrue(all(row["bytes"] > 0 for row in result["deleted"]))
+                self.assertEqual((self.root / "wt/orphan").exists(), dry)
+                self.assertEqual(json.loads(Path(remote.storage_path("stale")).read_text())["state"],
+                                 "running" if dry else "finished")
+        self.assertEqual(len(list((self.root / "wt").iterdir())), 12)
+
+    def test_interrupted_input_needs_job_and_copy_locks_and_untouched_files(self):
+        now = time.time()
+        failures = {}
+        for idx, name in enumerate(("safe", "changed", "busy", "linked", "protected", "newclaim",
+                                    "forged", "lockheld", "open", "absent", "detached", "renamed")):
+            job = "20261221010203-%04x" % idx
+            failures[name] = [job, now - 2 if name != "forged" else now - 900]
+            path = self.root / "wt" / name
+            with remote.copy_reservation_lock(name):
+                if name != "absent":
+                    with remote.storage_lock(job):
+                        pass
+            path.mkdir()
+            (path / "file").write_text("payload")
+        (self.root / "wt/linked/link").symlink_to(self.root / "wt/safe/file")
+        (self.root / "wt/renamed/.heavy").mkdir()
+        Path(remote.detached_dir(failures["detached"][0])).mkdir(parents=True)
+        later = now + 900
+        (self.root / "wt/changed/deep/sub").mkdir(parents=True)
+        nested = self.root / "wt/changed/deep/sub/file"
+        nested.touch()
+        os.utime(nested, (later, later))
+        req = {"failed_copy_inputs": failures, "wt_prerequisites": {"protected": "keep"}, "busy": ["busy"]}
+        def scan(paths, timeout):
+            self.assertNotIn(str(self.root / "wt/absent"), paths)
+            self.assertNotIn(str(self.root / "wt/changed"), paths)
+            remote.save_storage(dict(job="other", wt_name="newclaim", state="reserved"))
+            return {p: 1024 for p in paths}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(remote.storage_lock(failures["lockheld"][0]))
+            stack.enter_context(mock.patch.object(remote, "contains_mount", return_value=False))
+            stack.enter_context(mock.patch.object(remote, "copy_has_process", side_effect=lambda p: p.endswith("/open")))
+            stack.enter_context(mock.patch.object(remote, "mac_storage_sizes", side_effect=scan))
+            stack.enter_context(mock.patch.object(remote, "mac_birth", return_value=now))
+            stack.enter_context(mock.patch.object(remote.time, "time", return_value=now + 86500))
+            for dry in (True, False):
+                result = remote.trim_mac_storage({"warm_gib": 10}, req, [], dry)
+                self.assertEqual(result["errors"], [])
+                self.assertEqual([r["name"] for r in result["deleted"]], ["wt/safe"])
+                self.assertEqual((self.root / "wt/safe").exists(), dry)
+                self.assertFalse(Path(remote.storage_path(failures["absent"][0]) + ".lock").exists())
+        self.assertEqual(len(list((self.root / "wt").iterdir())), len(failures) - 1)
+
+    def test_only_inert_nested_markers_from_the_same_transfer_are_allowed(self):
+        born = time.time() - 1
+        root = self.root / "wt" / "source"
+        markers = root / "fixture" / ".heavy"
+        markers.mkdir(parents=True)
+        for marker in ("source", "last_used"):
+            (markers / marker).touch()
+        job = "20261221010203-abcd"
+        with remote.copy_reservation_lock("source"), remote.storage_lock(job):
+            pass
+        def matches():
+            return remote.failed_input_matches(str(root), (job, born - 2), born + 3900, [])
+        with mock.patch.object(remote, "mac_birth", return_value=born):
+            self.assertTrue(matches())
+            for key in ("lock", "lease", "extra"):
+                (markers / key).touch()
+                self.assertFalse(matches())
+                (markers / key).unlink()
+            markers = markers.rename(markers.with_name(".HeAvY"))
+            (markers / "lock").touch()
+            self.assertFalse(matches())
+            (markers / "lock").unlink()
+            markers.rename(root / ".heavy")
+            self.assertFalse(matches())
+
+    def test_interrupted_copy_with_an_older_name_lock_needs_prior_collection(self):
+        name, job = "reused", "20261221010203-bbbb"
+        root = self.root / "wt" / name
+        root.mkdir()
+        born = time.time()
+        with remote.copy_reservation_lock(name), remote.storage_lock(job):
+            pass
+        key = os.lstat(remote.copy_lock_path(name)).st_ino
+        def creation(info):
+            return born - 10000 if info.st_ino == key else born
+        failure = [job, born - 4]
+        with mock.patch.object(remote, "mac_birth", side_effect=creation):
+            def eligible(records, age=3700):
+                return remote.failed_input_matches(str(root), failure, born + age, records)
+            self.assertFalse(eligible([]))
+            prior = dict(job="earlier", wt_name=name, state="finished", outputs_saved=True, finished_at=born - 300)
+            remote.save_storage(prior)
+            self.assertTrue(eligible([prior]))
+            self.assertFalse(eligible([prior], age=3599))
+            self.assertFalse(eligible([dict(prior, outputs_saved=False)]))
+            self.assertFalse(eligible([dict(prior, finished_at=born + 1)]))
+            self.assertFalse(eligible([prior, dict(job="next", wt_name=name, state="reserved")]))
+            with remote.storage_lock("earlier"):
+                self.assertFalse(eligible([prior]))
+
+    def test_dry_overlay_does_not_create_a_lock(self):
+        job = "20261221010203-affe"
+        name = "ovl-" + job
+        self.idle_copy(name)
+        remote.save_storage(dict(job=job, wt_name=name, state="finished", finished_at=1, outputs_saved=True))
+        with mock.patch.object(remote, "copy_has_process", return_value=False), \
+             mock.patch.object(remote, "contains_mount", return_value=False), \
+             mock.patch.object(remote, "mounts_under", return_value=[]):
+            self.assertTrue(remote.release_idle_overlay(name, "budget", dry=True, ended_only=True))
+        self.assertFalse(Path(remote.storage_path(job) + ".lock").exists())
+        self.assertFalse(Path(remote.copy_lock_path(name)).exists())
+
+    def test_hourly_floor_does_not_shorten_the_daily_copy_window_or_write_tree_locks(self):
+        self.idle_copy("daily", age=24 * 3600)
+        remote.save_storage(dict(job="prior", wt_name="daily", state="finished",
+                                 finished_at=time.time() - 24 * 3600, outputs_saved=True))
+        tree = self.root / "trees" / "org__repo" / ("e" * 40)
+        tree.mkdir(parents=True)
+        os.utime(tree, (1, 1))
+        with mock.patch.object(remote, "available_storage_bytes", return_value=24 * 10**9), \
+             mock.patch.object(remote, "contains_mount", return_value=False), \
+             mock.patch.object(remote, "lower_in_use", return_value=False), \
+             mock.patch.object(remote, "process_copy_paths", return_value=[]):
+            result = remote.trim_mac_storage({"warm_gib": 10}, {"mac_maintenance": True, "min_free_gb": 32}, [], True)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual([r["name"] for r in result["deleted"]], [str(tree.relative_to(self.root))])
+        self.assertEqual(list((self.root / "mirrors").iterdir()), [])
+
+    def test_unassigned_detached_lease_and_supervisor_protect_orphan(self):
+        path = self.idle_copy("orphan")
+        directory = self.root / "jobs/unassigned.remote"
+        directory.mkdir(parents=True)
+        lease = directory / "lease"
+        lease.touch()
+        with mock.patch.object(remote, "copy_has_process", return_value=False), \
+             mock.patch.object(remote, "contains_mount", return_value=False):
+            self.assertTrue(remote.mac_jobs_active([]))
+            self.assertEqual(remote.trim_mac_storage({"warm_gib": 10}, {}, [])["deleted"], [])
+            os.utime(lease, (1, 1))
+            with (directory / "alive").open("a") as handle:
+                fcntl.flock(handle, fcntl.LOCK_SH)
+                self.assertTrue(remote.mac_jobs_active([]))
+                self.assertEqual(remote.trim_mac_storage({"warm_gib": 10}, {}, [])["deleted"], [])
+                self.assertTrue(path.exists())
+            remote.save_storage(dict(job="cancelled", wt_name="orphan", state="cancelled"))
+            os.utime(remote.storage_path("cancelled"), (1, 1))
+            remote.save_storage(dict(job="later", wt_name="orphan", state="finished", finished_at=2, outputs_saved=True))
+            result = remote.trim_mac_storage({"warm_gib": 10}, {}, [])
+            self.assertEqual([row["name"] for row in result["deleted"]], ["wt/orphan"])
+
+    def test_reservation_during_scan_prevents_idle_delete(self):
+        path = self.idle_copy("candidate")
+        def reserve(paths, timeout):
+            remote.save_storage(dict(job="wait", wt_name=path.name, state="reserved"))
+            return {str(path): 100}
+        with mock.patch.object(remote, "mac_storage_sizes", side_effect=reserve), \
+             mock.patch.object(remote, "copy_has_process", return_value=False), \
+             mock.patch.object(remote, "contains_mount", return_value=False):
+            for dry in (True, False):
+                result = remote.trim_mac_storage({"warm_gib": 10}, {}, [], dry)
+                self.assertEqual(result["deleted"], [])
+                self.assertTrue(path.exists())
+                Path(remote.storage_path("wait")).rename(self.root / ("held-" + str(dry)))
+
+    def test_dependency_cap_evicts_least_recently_used_unlocked_cache(self):
+        root = self.root / "nmcache"
+        paths = [root / (letter * 20) for letter in "abcd"]
+        for index, path in enumerate(paths):
+            path.mkdir()
+            (path / ".last_used").touch()
+            os.utime(path, (1, 1))
+            os.utime(path / ".last_used", (1000 - index,)*2)
+        with (root / ("." + paths[-1].name + ".lock")).open("a") as lock, \
+             mock.patch.object(remote, "mac_storage_sizes", return_value={str(p): 10**9 for p in paths}), \
+             mock.patch.object(remote, "copy_has_process", return_value=False), \
+             mock.patch.object(remote, "contains_mount", return_value=False):
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            for dry in (True, False):
+                result = remote.trim_mac_storage({"warm_gib": 10}, {"nm_cap_gb": 3}, [], dry)
+                self.assertEqual([row["name"] for row in result["deleted"]], ["nmcache/" + "c" * 20])
+                self.assertEqual(paths[2].exists(), dry)
+                self.assertTrue(paths[-1].exists())
 
     def test_pressure_removes_88_unsized_ended_copies_in_use_order(self):
         now = time.time()

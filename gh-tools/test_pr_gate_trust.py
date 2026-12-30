@@ -5,7 +5,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import fast_tools
 import test_pr_gate as base
+
+fast_tools.install()
 
 MAIN = base.MAIN
 pr_gate = base.pr_gate

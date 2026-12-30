@@ -35,6 +35,15 @@ class AttemptHealth(unittest.TestCase):
         self.assertEqual(summary["wasted_job_minutes"], 3)
         self.assertEqual(hosts[HOST]["recent"][0]["label"], "Job aabb")
 
+    def test_a_final_end_is_kept_when_another_attempt_re_enters_the_queue(self):
+        red = {"ts": NOW - 30, "job": SECOND, "host": HOST, "exit": 1, "attempt_class": "command"}
+        health = collect(
+            heavy=[{"ts": NOW - 360, "job": FIRST, "pid": 89, "host": HOST, "retrying": True, "attempt_class": "infra",
+                    "attempt_reason": "lost runner or result"}, red],
+            queue=[{"ts": NOW - 360, "pid": 89, "msg": f"admission identity job={FIRST}"},
+                   {"ts": NOW - 40, "pid": 89, "msg": f"admission identity job={SECOND}"}])
+        self.assertEqual(health.end(SECOND), red)
+
     def test_ciq_requeues_count_distinct_attempts_and_timeouts_once(self):
         health = collect(ciq=[
             {"t": NOW - 312, "ev": "start", "job": FIRST, "host": HOST},
@@ -83,20 +92,20 @@ class AttemptHealth(unittest.TestCase):
         self.assertEqual(hosts[HOST]["count"], 1)
         self.assertEqual(summary["wasted_job_minutes"], 1)
 
-    def test_plain_test_failure_is_a_failed_job_without_an_attempt_badge(self):
+    def test_plain_test_failure_is_an_ended_job_without_an_attempt_badge(self):
         red = {"ts": NOW - 90, "finished_at": NOW - 30, "job": FIRST, "host": HOST, "exit": 1}
         self.assertIsNotNone(attempts.source_time("heavy", red))
         self.assertIsNone(attempts.source_time("heavy", dict(red, exit=0)))
         health = collect(heavy=[red, {"ts": NOW - 90, "job": SECOND, "host": HOST, "exit": 0}])
         self.assertIsNone(health.job(FIRST))
-        self.assertTrue(health.failed_job(FIRST))
-        self.assertFalse(health.failed_job(SECOND))
+        self.assertEqual(health.end(FIRST), red)
+        self.assertIsNone(health.end(SECOND))
         retried = collect(heavy=[{"ts": NOW - 90, "job": SECOND, "root_job": FIRST, "host": HOST, "exit": 2}])
-        self.assertFalse(retried.failed_job(FIRST))
-        self.assertTrue(retried.failed_job(SECOND))
+        self.assertIsNone(retried.end(FIRST))
+        self.assertEqual(retried.end(SECOND)["exit"], 2)
         passed_after_retry = collect(heavy=[{"ts": NOW - 90, "job": FIRST, "host": HOST, "exit": 1, "retrying": True},
                                            {"ts": NOW - 20, "job": FIRST, "host": HOST, "exit": 0}])
-        self.assertFalse(passed_after_retry.failed_job(FIRST))
+        self.assertIsNone(passed_after_retry.end(FIRST))
 
     def test_reconnect_alone_is_no_problem_and_cgroup_reason_is_safe(self):
         health = collect(
@@ -112,6 +121,7 @@ class AttemptHealth(unittest.TestCase):
         seed = ("heavy: --remote-ref: reason=cheap_worktree_seed_failed detail=ssh connection timed out for "
                 + HOST)
         health = collect(heavy=[
+            {"ts": NOW - 400, "job": "retry", "host": HOST, "retrying": True, "attempt_reason": "SSH connection reset"},
             {"ts": NOW - 300, "finished_at": NOW - 290, "job": FIRST, "host": HOST, "exit": 75, "attempt_reason": seed},
             {"ts": NOW - 200, "finished_at": NOW - 190, "job": SECOND, "host": HOST, "exit": 255,
              "attempt_reason": f"ssh connection timed out for {HOST}"},
@@ -119,6 +129,7 @@ class AttemptHealth(unittest.TestCase):
         ])
         self.assertEqual(health.job(FIRST), {"retries": 0, "kind": "infra", "reason": "copy seed failed: SSH timed out"})
         self.assertEqual(health.job(SECOND), {"retries": 0, "kind": "infra", "reason": "SSH connect timed out"})
+        self.assertEqual(health.job("retry"), {"retries": 1, "kind": "infra", "reason": "SSH connection interrupted"})
         self.assertEqual(health.job("20260101000002-eeff"),
                          {"retries": 0, "kind": "timeout", "reason": "attempt timed out"})
 

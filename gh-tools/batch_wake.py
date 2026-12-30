@@ -1,37 +1,60 @@
-"""The PR gate's half of the merge-batch trigger: one request file that a systemd path unit watches.
+"""Notify the merge batch of a new landing or settled revert. A wake written during a tick remains for the next tick."""
+from __future__ import annotations
 
-The gate writes the request when the landing branch gets a new tip and when the gate of a merge-batch revert PR
-settles (the batch merges that PR on its next tick). pipeline/merge_batch.py --wake claims the request and drops it
-only after a tick that settled, so a request written while the batch waits for its merge-batch turn is kept.
-"""
 import json
-import os
-import tempfile
+import subprocess
+import sys
+import urllib.parse
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
+from typing import cast, final
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'pipeline'))
+import merge_core  # noqa: E402
 
 REVERT_PREFIX = 'revert/batch-'
 FINAL = ('success', 'failure', 'error')
 
 
+@final
 class Wake:
-    def __init__(self, request):
+    def __init__(self, request: str | Path) -> None:
         self.request = Path(request)
-        self.tip = None
-        self.reverts = set()
+        self.tips: tuple[str, str | None] | None = None
+        self.reverts: set[str] = set()
 
-    def seen(self, tip, prs):
-        """One gate pass: the landing branch tip and the open PRs."""
-        self.reverts = {pr['head']['sha'] for pr in prs if (pr['head'].get('ref') or '').startswith(REVERT_PREFIX)}
-        if tip and tip != self.tip:
+    def seen(self, tip: str | None, prs: Iterable[Mapping[str, object]], queue: str | None = None) -> None:
+        heads = (cast(Mapping[str, str], pr['head']) for pr in prs)
+        self.reverts = {head['sha'] for head in heads if (head.get('ref') or '').startswith(REVERT_PREFIX)}
+        if tip and (tip, queue) != self.tips:
             self.write(tip, 'landing')
-            self.tip = tip
+            self.tips = tip, queue
 
-    def posted(self, sha, state):
+    def posted(self, sha: str, state: str) -> None:
         if sha in self.reverts and state in FINAL:
             self.write(sha, 'revert gate ' + state)
 
-    def write(self, sha, why):
-        self.request.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile('w', dir=self.request.parent, prefix='.batch-request-', delete=False) as out:
-            json.dump({'sha': sha, 'why': why}, out)
-        os.replace(out.name, self.request)
+    def write(self, sha: str, why: str) -> None:
+        merge_core.write_json(self.request, {'sha': sha, 'why': why})
+
+
+@final
+class Watch:
+    probe_pulls = False
+
+    def __init__(self, project: str, row: Mapping[str, object], state_dir: str | Path, gh: str,
+                 run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> None:
+        self.slug, self.row, self.gh, self.run = cast(str, row['github']).lower(), row, gh, run
+        self.state_dir = Path(state_dir) / 'batch' / project
+        self.wake = Wake(self.state_dir / 'batch.request')
+
+    def tick(self) -> None:
+        path = f'repos/{self.slug}/git/ref/heads/' + urllib.parse.quote(cast(str, self.row['branch']), safe='/')
+        response = self.run([self.gh, 'api', path], capture_output=True, text=True, timeout=120, check=True)
+        self.wake.seen(cast(Mapping[str, Mapping[str, str]], json.loads(response.stdout))['object']['sha'], [])
+
+    def flights(self) -> frozenset[object]:
+        return frozenset()
+
+    def busy(self) -> bool:
+        return False

@@ -1,7 +1,7 @@
 {
-  "_doc": "the fixed rules of the shared CI engine. No project config can change them. Each rule names its source and the keys that carry it; pipeline/tests/test_rules.py fails when a key drifts. Change a key only on the owner's or the CI admin's word, and its rule here with it.",
+  "_doc": "Shared CI rules apply to all projects. Update the rule and its tests together when a key changes.",
   "landing_budget": {
-    "owner": "Rule R077",
+    "owner": "the CI admin",
     "rule": "A change lands within ten minutes. The gate runs fast change-local checks; deeper checks run in the post-merge batch, which reverts on red.",
     "keys": {
       "gate.maxBudgetSeconds": 300,
@@ -9,14 +9,14 @@
     }
   },
   "light_gate_only": {
-    "owner": "Rule R078",
+    "owner": "the CI admin",
     "rule": "The light gate is the only required pre-merge check of a project.",
     "keys": {
       "gate.lightOnly": true
     }
   },
   "one_batch_newest_tip": {
-    "owner": "Rule R079",
+    "owner": "the CI admin",
     "rule": "The full suite runs after merge. One batch is in flight per project, at the newest tip; a waiting batch is replaced by a newer one.",
     "keys": {
       "batch.inFlight": 1,
@@ -24,7 +24,7 @@
     }
   },
   "verdict": {
-    "owner": "the CI admin design, the CI admin DESIGN.md section 2.2",
+    "owner": "the CI admin",
     "rule": "A failed test file runs once more before a verdict. An infra verdict never starts a revert.",
     "keys": {
       "verdict.failedFileReruns": 1,
@@ -32,7 +32,7 @@
     }
   },
   "culprit_evidence": {
-    "owner": "the CI admin design, the CI admin DESIGN.md section 2.2",
+    "owner": "the CI admin",
     "rule": "A culprit needs two-sided evidence on the same OS class: red at the culprit, green at its parent.",
     "keys": {
       "bisect.redAtCulprit": 2,
@@ -41,7 +41,7 @@
     }
   },
   "revert_only": {
-    "owner": "Rule R080",
+    "owner": "the CI admin",
     "rule": "A red batch is answered by a revert, never by a fix forward. The ladder is exact revert, then a compound set, then a restored tree; then the CI admin is told with a deadline.",
     "keys": {
       "revert.only": true,
@@ -50,7 +50,7 @@
     }
   },
   "never_across_migration": {
-    "owner": "the CI admin design, the CI admin DESIGN.md section 2.2",
+    "owner": "the CI admin",
     "rule": "A revert never undoes a migration path. A release never rolls back across a migration. A release of a batch project takes only a commit whose batch is green and that contains the live release.",
     "keys": {
       "revert.undoMigrations": false,
@@ -58,22 +58,15 @@
       "release.select": ["green-batch-head", "merge-head"]
     }
   },
-  "project_type": {
-    "owner": "Rule R156",
-    "rule": "A project is batch (a merge batch tests landings after the merge and the release takes the green batch head) or direct (no merge batch; the release takes the merged head). Every enrolled project file names its type.",
-    "keys": {
-      "config.typeRequired": true
-    }
-  },
   "high_bar": {
-    "owner": "Rule R081",
-    "rule": "A new rule or config key needs an owner message. A new schema key carries it in x-owner.",
+    "owner": "the CI admin",
+    "rule": "The CI admin approves new rules and settings. Record responsibility for new schema keys in x-owner.",
     "keys": {
       "schema.newKeyNeedsOwner": true
     }
   },
   "needs_only": {
-    "owner": "Rule R030 and R082",
+    "owner": "the CI admin",
     "rule": "A project declares needs only. Hosts, lanes, runner labels, retry counts and revert modes belong to the factory; agents need to know only heavy.",
     "keys": {
       "config.needs": ["darwin", "linux", "browser", "git", "docker"],
@@ -82,7 +75,7 @@
     }
   },
   "loader_env": {
-    "owner": "CI admin fix order for the CI admin blocker B1 (REVIEW-CUTOVER.md, 2026-01-30)",
+    "owner": "the CI admin",
     "rule": "A step env never sets a variable that chooses which code an interpreter, loader or shell runs. The command can set one with /usr/bin/env in its run.",
     "keys": {
       "config.loaderEnvNames": ["PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "NODE_OPTIONS", "BASH_ENV", "ENV", "IFS"],
@@ -90,7 +83,7 @@
     }
   },
   "notify": {
-    "owner": "the CI admin design, the CI admin DESIGN.md section 1.1 (both engines de-duplicate for 30 minutes)",
+    "owner": "the CI admin",
     "rule": "The same alert goes out once in 30 minutes.",
     "keys": {
       "notify.dedupMinutes": 30

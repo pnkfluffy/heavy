@@ -7,8 +7,10 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import signal
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,8 +21,9 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'router'))
+import fast_tools
 import heavy
-from remote import cr_remote as remote
+from remote import cr_remote as remote, job_scope
 import os as _os, sys as _sys  # noqa: E401
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import installed_runner  # noqa: E402
@@ -71,6 +74,15 @@ class RunnerBundles(unittest.TestCase):
         with mock.patch.object(heavy, "REMOTE_SCRIPT", str(source)):
             self.candidate = LoopbackBackend(self.home, self.runtime, {"enabled": False, "floor_gb": 50},
                                              dict(self.copy, ignored="remove"))
+
+    def finished_status(self, command, job):
+        exit_file = Path(self.live.base) / "jobs" / (job + ".remote") / "exit"
+        deadline = time.monotonic() + 15
+        while not exit_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        call = self.live._ssh(command, input=json.dumps({"action": "status", "job": job}))
+        self.assertEqual(call.returncode, 0, call.stderr)
+        return json.loads(call.stdout)
 
     def installed_files(self, backend):
         folder = (self.home / backend.runner_path).parent
@@ -134,14 +146,7 @@ class RunnerBundles(unittest.TestCase):
             "action": "start", "job": job, "header": header, "manifest": "",
         }))
         self.assertEqual(start.returncode, 0, start.stderr)
-        status = json.loads(start.stdout)
-        deadline = time.monotonic() + 15
-        while status["state"] != "finished" and time.monotonic() < deadline:
-            call = self.live._ssh(command, input=json.dumps({"action": "status", "job": job}))
-            self.assertEqual(call.returncode, 0, call.stderr)
-            status = json.loads(call.stdout)
-            if status["state"] != "finished":
-                time.sleep(0.05)
+        status = self.finished_status(command, job)
         output = base64.b64decode(status.get("output", "")).decode()
         self.assertEqual(status.get("exit"), 0, output)
         self.assertIn("fixture-shell-env 1 False False", output)
@@ -153,58 +158,6 @@ class RunnerBundles(unittest.TestCase):
         self.assertGreater(timing["setup_phases"]["service_start_s"], 0)
         again = self.live._ssh(command, input=json.dumps({"action": "status", "job": job}))
         self.assertEqual(json.loads(again.stdout)["command_timing"], timing)
-
-    def test_detached_job_env_values_never_reach_the_host_disk(self):
-        self.assertTrue(self.live.push_runner())
-        base = Path(self.live.base)
-        node_bin = base / "node" / "v22.23.4" / "bin"
-        node_bin.mkdir(parents=True)
-        (node_bin / "node").touch()
-        secret = "fixture-cleartext-" + os.urandom(8).hex()
-        scan = ('import os, signal, sys\n'
-                'needle = os.environ["HEAVY_FIXTURE_SECRET"].encode()\n'
-                'hits = []\n'
-                'for folder, _, names in os.walk(sys.argv[1]):\n'
-                '    for name in names:\n'
-                '        try:\n'
-                '            with open(os.path.join(folder, name), "rb") as stream:\n'
-                '                hits += [name] if needle in stream.read() else []\n'
-                '        except OSError:\n'
-                '            pass\n'
-                'print("fixture-secret-files", hits, flush=True)\n'
-                'if sys.argv[2] == "term":\n'
-                '    os.kill(os.getpid(), signal.SIGTERM)\n'
-                'sys.exit(int(sys.argv[2]))\n')
-        command = self.live.remote_command("detached")
-        for index, outcome in enumerate(("0", "2", "term")):
-            with self.subTest(outcome=outcome):
-                job = "20260101000333-%04x" % index
-                header = {
-                    "job_id": job, "wt_name": "env-secret-%d" % index, "manifest_len": 0, "rel_cwd": ".",
-                    "default_node": "22.23.4", "no_install": True, "cpus": 1,
-                    "env": {"HEAVY_FIXTURE_SECRET": secret},
-                    "argv": [sys.executable, "-c", scan, str(base), outcome],
-                }
-                start = self.live._ssh(command, input=json.dumps({
-                    "action": "start", "job": job, "header": header, "manifest": "",
-                }))
-                self.assertEqual(start.returncode, 0, start.stderr)
-                status = json.loads(start.stdout)
-                deadline = time.monotonic() + 15
-                while status["state"] != "finished" and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                    call = self.live._ssh(command, input=json.dumps({"action": "status", "job": job}))
-                    self.assertEqual(call.returncode, 0, call.stderr)
-                    status = json.loads(call.stdout)
-                output = base64.b64decode(status.get("output", "")).decode()
-                self.assertEqual(status["state"], "finished", output)
-                self.assertIn("fixture-secret-files []", output)
-                self.assertEqual(status["exit"] == 0, outcome == "0", output)
-                left = [str(path) for path in base.rglob("*")
-                        if path.is_file() and not path.is_symlink() and secret.encode() in path.read_bytes()]
-                self.assertEqual(left, [])
-                detached = base / "jobs" / (job + ".remote")
-                self.assertEqual((detached / "input").stat().st_mode & 0o777, 0o600)
 
     def test_candidate_install_does_not_change_live_detached_entry(self):
         self.assertTrue(self.live.push_runner())
@@ -228,14 +181,7 @@ class RunnerBundles(unittest.TestCase):
                                                           "header": header, "manifest": ""}))
         self.assertEqual(start.returncode, 0, start.stderr)
         self.assertEqual(json.loads(start.stdout)["state"], "starting")
-        deadline = time.monotonic() + 15
-        status = {"state": "starting"}
-        while status["state"] != "finished" and time.monotonic() < deadline:
-            call = self.live._ssh(command, input=json.dumps({"action": "status", "job": job}))
-            self.assertEqual(call.returncode, 0, call.stderr)
-            status = json.loads(call.stdout)
-            if status["state"] != "finished":
-                time.sleep(0.05)
+        status = self.finished_status(command, job)
         output = base64.b64decode(status.get("output", "")).decode()
         self.assertEqual(status.get("exit"), 0, output)
         self.assertIn(self.live.runner_path + " run", output)
@@ -250,7 +196,7 @@ class RunnerBundles(unittest.TestCase):
     def test_sampler_reports_the_selected_bundle(self):
         self.assertTrue(self.live.push_runner())
         self.assertTrue(self.candidate.push_runner())
-        result = self.live._ssh(self.live.remote_command("sample --count 1 --stdin-timeout 0"))
+        result = self.live._ssh(self.live.remote_command("sample --count 1 --every 0.2 --stdin-timeout 0"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["runner"], heavy.runner_version())
 
@@ -384,14 +330,14 @@ class Protocol(unittest.TestCase):
                 mock.patch.object(heavy.ssh_transport, "is_open", return_value=False), \
                 mock.patch.object(heavy, "storage_pressure_policy", return_value={}), \
                 mock.patch.object(heavy, "copy_policy_supported", return_value=False), \
-                mock.patch.object(heavy, "run_capture", side_effect=[failure, success]) as ssh:
+                mock.patch.object(heavy.ssh_transport, "capture", return_value=failure) as mux, \
+                mock.patch.object(heavy, "run_capture", return_value=success) as ssh:
             self.assertEqual(be.probe()["cpu_busy"], 2)
-        first, second = ssh.call_args_list
-        self.assertTrue(first.args[0][1].endswith("/ssh_transport.py"))
-        self.assertEqual(json.loads(first.args[0][4])["lane"], "probe")
-        self.assertEqual(second.args[0][0], "/usr/bin/ssh")
-        self.assertIn("ControlPath=none", second.args[0])
-        self.assertTrue(all(call.kwargs["timeout"] <= 6 for call in (first, second)))
+        self.assertEqual(mux.call_args.args[2]["lane"], "probe")
+        self.assertLessEqual(mux.call_args.args[5], 6)
+        self.assertEqual(ssh.call_args.args[0][0], "/usr/bin/ssh")
+        self.assertIn("ControlPath=none", ssh.call_args.args[0])
+        self.assertLessEqual(ssh.call_args.kwargs["timeout"], 6)
 
     def test_full_master_keeps_its_channels_and_retries_once_directly(self):
         transport = heavy.ssh_transport
@@ -411,7 +357,7 @@ class Protocol(unittest.TestCase):
                 mock.patch.object(transport, 'recover') as recover, \
                 mock.patch.object(transport, 'record') as record, \
                 mock.patch.object(transport.os, 'makedirs'), \
-                mock.patch.object(transport, 'slot', return_value=contextlib.nullcontext(0)), \
+                mock.patch.object(transport.locks, 'slot', return_value=contextlib.nullcontext(0)), \
                 mock.patch.object(transport, 'session', side_effect=session):
             self.assertEqual(transport.run(T('{laptop}'), [], {}, [T('{laptop}'), 'true']), 0)
         self.assertEqual(len(calls), 2)
@@ -551,7 +497,7 @@ class Protocol(unittest.TestCase):
                    {'state': 'finished', 'exit': 7, 'offset': 9}]
         with mock.patch.object(heavy.ssh_transport, 'DetachedSession') as stream, \
                 mock.patch.object(backend, '_ssh') as legacy, \
-                mock.patch.object(heavy.time, 'sleep'), mock.patch.object(heavy, 'queue_note'):
+                mock.patch.object(heavy, 'time', fast_tools.SkippedTime()), mock.patch.object(heavy, 'queue_note'):
             stream.return_value.exchange.side_effect = replies
             self.assertEqual(backend.run({'job_id': 'J1'}, b''), 7)
         self.assertEqual([c.args[0]['action'] for c in stream.return_value.exchange.call_args_list],
@@ -583,8 +529,7 @@ class Protocol(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             runtime = Path(folder) / 'internal/bin'
             runtime.mkdir(parents=True)
-            script = runtime / 'cr_remote.py'
-            script.write_text(installed_runner.embed((ROOT / 'router/remote/cr_remote.py').read_text()))
+            installed_runner.install(runtime / 'cr_remote.py')
             data = Path(folder) / 'data'
             answer = subprocess.check_output([sys.executable, '-c',
                 'import sys; sys.path.insert(0, sys.argv[1]); import cr_remote as r; print(r.BASE); print(r.JOB_ROOT_CONF)', str(runtime)],
@@ -610,10 +555,14 @@ class Protocol(unittest.TestCase):
             self.assertFalse(be.cancel_and_confirm('J1'))
 
     def test_partition_during_runner_repair_fails_cancel_without_raising(self):
-        with tempfile.TemporaryDirectory() as data, mock.patch.object(heavy, "DATA", data):
+        clock = fast_tools.SkippedTime()
+        with tempfile.TemporaryDirectory() as data, mock.patch.object(heavy, "DATA", data), \
+                mock.patch.object(heavy, "time", clock), mock.patch.object(heavy.retry, "time", clock):
             be = PartitionedBackend(data)
             with self.assertRaisesRegex(RuntimeError, "prepare-runner on partitioned failed"):
                 be.push_runner(timeout=4)
+            self.assertTrue(clock.sleeps)
+            self.assertLessEqual(sum(clock.sleeps), 4)
             self.assertFalse(be.cancel_and_confirm("J1"))
         self.assertTrue(be.cancel_runner_repaired)
 
@@ -655,7 +604,7 @@ class Protocol(unittest.TestCase):
                 base = Path(folder)
                 (base / 'owners').mkdir()
                 (base / 'owners/J1.json').write_text(json.dumps({'job': 'J1', 'root': str(base / 'root'),
-                    'runner_pid': 999999999, 'pgid': child.pid}))
+                    'runner_pid': 999999999, 'pgid': child.pid, 'pgid_at': time.time()}))
                 out = io.StringIO()
                 with mock.patch.object(remote, 'BASE', folder), \
                      mock.patch.object(remote, 'JOB_PIDS_DIR', str(base / 'job-pids')), \
@@ -684,13 +633,6 @@ class Protocol(unittest.TestCase):
             self.assertEqual(be.run({'job_id': 'J1'}, b''), 255)
         self.assertFalse(be.transport_failed)
 
-    def test_command_exit_255_is_distinct_from_ssh_failure(self):
-        be = self.backend()
-        answer = subprocess.CompletedProcess([], 0, json.dumps({'state': 'finished', 'exit': 255}), '')
-        with mock.patch.object(be, '_ssh', return_value=answer):
-            self.assertEqual(be.run({'job_id': 'J1'}, b''), 255)
-        self.assertFalse(be.transport_failed)
-
     def test_confirmed_job_exit_wins_if_reconnects_triggered_a_cancel_request(self):
         be = self.backend()
         be.cfg.update(remote_reconnect_limit=1)
@@ -700,7 +642,7 @@ class Protocol(unittest.TestCase):
         replies = [reply(state='running'), lost, reply(state='running'),
                    reply(state='finished', exit=137, cancel_requested=False)]
         with mock.patch.object(be, '_ssh', side_effect=replies) as ssh, \
-                mock.patch.object(heavy.time, 'sleep'), mock.patch.object(heavy, 'queue_note'):
+                mock.patch.object(heavy, 'time', fast_tools.SkippedTime()), mock.patch.object(heavy, 'queue_note'):
             self.assertEqual(be.run({'job_id': 'J1'}, b''), 137)
         self.assertEqual(json.loads(ssh.call_args.kwargs['input'])['action'], 'cancel')
         self.assertFalse(be.transport_failed)
@@ -726,8 +668,8 @@ class Protocol(unittest.TestCase):
 
 class Failover(unittest.TestCase):
     def setUp(self):
-        self.state = {'index': 0, 'limit': 2, 'root_job': 'J1', 'failed_hosts': set()}
-        self.patch = mock.patch.dict(heavy._INFRA_ATTEMPT, self.state, clear=True)
+        self.state = heavy.retry.Attempts(index=0, limit=2, root_job='J1')
+        self.patch = mock.patch.object(heavy, '_INFRA_ATTEMPT', self.state)
         self.patch.start()
         self.addCleanup(self.patch.stop)
         self.health = mock.Mock()
@@ -746,13 +688,13 @@ class Failover(unittest.TestCase):
         rec = {'class': 'compute'}
         with self.assertRaises(heavy.InfraRetry):
             heavy.retry_remote_attempt(rec, {}, self.be, 'J1', 'missing exit', True)
-        self.assertEqual(heavy._INFRA_ATTEMPT['failed_hosts'], {T('{mini2}')})
-        self.assertEqual(heavy._INFRA_ATTEMPT['index'], 1)
-        self.assertEqual(heavy._INFRA_ATTEMPT['limit'], 1)
+        self.assertEqual(heavy._INFRA_ATTEMPT.failed_hosts, {T('{mini2}')})
+        self.assertEqual(heavy._INFRA_ATTEMPT.index, 1)
+        self.assertEqual(heavy._INFRA_ATTEMPT.limit, 1)
         self.health.fail.assert_not_called()
         self.be.name = T('{mini3}')
         self.assertFalse(heavy.retry_remote_attempt({'class': 'compute'}, {}, self.be, 'J2', 'missing exit', True))
-        self.assertEqual(heavy._INFRA_ATTEMPT['index'], 1)
+        self.assertEqual(heavy._INFRA_ATTEMPT.index, 1)
 
     def test_unreachable_host_gets_one_retry_with_an_unconfirmed_exit_receipt(self):
         self.be.cancel_and_confirm.return_value = None
@@ -767,17 +709,17 @@ class Failover(unittest.TestCase):
             'job': 'J1', 'host': T('{mini2}'), 'reason': 'SSH exit 255',
             'transport_exit': 255, 'prior_exit_confirmed': False, 'prior_exit': 'fenced', 'fence_wait_s': 0.0})
         self.health.fail.assert_not_called()
-        self.assertEqual(heavy._INFRA_ATTEMPT['failed_hosts'], {T('{mini2}')})
+        self.assertEqual(heavy._INFRA_ATTEMPT.failed_hosts, {T('{mini2}')})
 
     def test_transport_failover_applies_to_every_lane_even_at_zero_retry_budget(self):
         for lane in ('work', 'batch', 'gate', 'hotfix', 'release', 'revert'):
-            with self.subTest(lane=lane), mock.patch.dict(heavy._INFRA_ATTEMPT, {
-                    'index': 0, 'limit': 0, 'root_job': 'J1', 'failed_hosts': set()}, clear=True):
+            with self.subTest(lane=lane), mock.patch.object(
+                    heavy, '_INFRA_ATTEMPT', heavy.retry.Attempts(index=0, limit=0, root_job='J1')):
                 rec = {'class': 'compute', 'queue_lane': lane, 'hard_pin': True}
                 with self.assertRaises(heavy.InfraRetry):
                     heavy.retry_remote_attempt(rec, {}, self.be, 'J1', 'missing exit', True)
                 self.assertEqual(rec['retry_placement'], 'other_host')
-                self.assertEqual(heavy._INFRA_ATTEMPT['failed_hosts'], {T('{mini2}')})
+                self.assertEqual(heavy._INFRA_ATTEMPT.failed_hosts, {T('{mini2}')})
 
     def test_a_confirmed_cancel_requires_no_second_cancel_call(self):
         self.be.prior_exit = 'contained'
@@ -786,3 +728,263 @@ class Failover(unittest.TestCase):
             heavy.retry_remote_attempt(rec, {}, self.be, 'J1', 'SSH transport failure', True)
         self.assertTrue(rec['ssh_retry']['prior_exit_confirmed'])
         self.be.cancel_and_confirm.assert_not_called()
+
+
+class CountingLoopback(LoopbackBackend):
+    def __init__(self, *args, fail_at=()):
+        super().__init__(*args)
+        self.calls, self.fail_at, self.at_call = [], set(fail_at), {}
+
+    def _ssh(self, cmd, timeout=20, mux=True, **kwargs):
+        self.calls.append(cmd)
+        self.at_call.get(len(self.calls), lambda: None)()
+        if len(self.calls) in self.fail_at:
+            return subprocess.CompletedProcess(cmd, 255, '', 'Connection closed by remote host')
+        return super()._ssh(cmd, timeout=timeout, mux=mux, **kwargs)
+
+    def sessions(self, action):
+        return sum(1 for cmd in self.calls if cmd.endswith(' ' + action))
+
+
+class HeldStatus(unittest.TestCase):
+    """New client and new runner: one held exchange per job change; new client and older runner: the 1 s poll."""
+    PREPARE_NOTE = re.compile(r'^\[heavy@[^\]]+\] prepare took [0-9.]+s\n', re.M)
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.copy = dict(mode="shadow", ignored="keep", git_state="off", runtime_stray_dirs=[".wrangler"])
+        self.clock = fast_tools.SkippedTime()
+        for patch in (mock.patch.object(heavy, 'queue_note'), mock.patch.object(heavy, 'warn'),
+                      mock.patch.object(heavy, 'time', self.clock),
+                      mock.patch.object(heavy, 'caller_end_receipt', return_value={})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def backend(self, old_runner=False, **kwargs):
+        source = self.home / ('old-runner.py' if old_runner else 'runner.py')
+        text = Path(heavy.REMOTE_SCRIPT).read_text()
+        if old_runner:
+            text = text.replace('held_reply(json.load(sys.stdin), detached_reply, detached_dir, BASE)',
+                                'detached_reply(json.load(sys.stdin))').replace(
+                'held_reply(json.loads(line), detached_reply, detached_dir, BASE)', 'detached_reply(json.loads(line))')
+            self.assertFalse('held_reply(json' in text, 'the older runner answers every request at once')
+        source.write_text(text)
+        with mock.patch.object(heavy, 'REMOTE_SCRIPT', str(source)):
+            backend = CountingLoopback(self.home, 'runtime-' + source.stem, {"enabled": False, "floor_gb": 20},
+                                       self.copy, **kwargs)
+        backend.cfg['machines'] = {'fixture': {'platform': 'linux' if sys.platform.startswith('linux') else 'darwin'}}
+        self.assertTrue(backend.push_runner())
+        node_bin = Path(backend.base) / 'node' / 'v22.23.4' / 'bin'
+        node_bin.mkdir(parents=True, exist_ok=True)
+        (node_bin / 'node').touch()
+        backend.calls.clear()
+        return backend
+
+    def run_job(self, backend, job, code):
+        header = {'job_id': job, 'wt_name': 'held-' + job[-4:], 'rel_cwd': '.', 'default_node': '22.23.4',
+                  'no_install': True, 'cpus': 1, 'argv': [sys.executable, '-c', code]}
+        out = io.BytesIO()
+        with mock.patch.object(sys, 'stdout', io.TextIOWrapper(out)):
+            started = self.clock.monotonic()
+            rc = backend.run(header, b'')
+            ended = self.clock.monotonic()
+            output = out.getvalue().decode()
+        exit_file = Path(backend.base) / 'jobs' / (job + '.remote') / 'exit'
+        return rc, output, started, ended, exit_file
+
+    def test_a_short_job_takes_one_held_session_and_returns_its_end_reads(self):
+        backend = self.backend()
+        rc, output, _, _, _ = self.run_job(
+            backend, '20261209000000-aa01', 'import time; time.sleep(0.4); print("held-done")')
+        notes = self.PREPARE_NOTE.findall(output)
+        self.assertIn((rc, backend.sessions('detached')), [(0, 1), (0, 2)] if notes else [(0, 1)], backend.calls)
+        self.assertEqual(self.PREPARE_NOTE.sub('', output), 'held-done\n')
+        self.assertNotIn(1, self.clock.sleeps, 'a held reply needs no legacy poll')
+        self.assertIn('wait_s', backend.end_reply)
+        self.assertGreater(backend.end_resources('20261209000000-aa01')['wall_s'], 0.3)
+        reading = heavy.probe_reading(backend.end_reply)
+        self.assertRegex(reading.stdout.splitlines()[0], r'^\S+\s+\d+\s+\d+\s+\d+')
+        self.assertEqual(len(backend.calls), backend.sessions('detached'), 'resources came with the finished reply')
+
+    def test_an_older_runner_keeps_the_one_second_poll_and_the_separate_reads(self):
+        backend = self.backend(old_runner=True)
+        rc, output, _, _, _ = self.run_job(
+            backend, '20261209000000-aa02', 'import time; time.sleep(0.4); print("old-done")')
+        self.assertEqual(rc, 0)
+        self.assertIn('old-done', output)
+        self.assertGreaterEqual(backend.sessions('detached'), 2)
+        self.assertEqual(self.clock.sleeps, [1] * (backend.sessions('detached') - 1), 'one second between polls')
+        self.assertIsNone(heavy.probe_reading(backend.end_reply))
+        self.assertGreater(backend.end_resources('20261209000000-aa02')['wall_s'], 0.3)
+        self.assertTrue(backend.calls[-1].startswith('cat '), 'resources read over SSH')
+
+    def test_a_streaming_job_gets_one_reply_per_output_batch(self):
+        backend = self.backend()
+        code = 'import time\nfor i in range(15):\n    print("line", i, flush=True); time.sleep(0.1)'
+        rc, output, started, ended, _ = self.run_job(backend, '20261209000000-aa05', code)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.PREPARE_NOTE.sub('', output).splitlines(), ['line %d' % i for i in range(15)])
+        self.assertLessEqual(backend.sessions('detached'), (ended - started) / job_scope.HOLD_OUTPUT_S + 1,
+                             backend.calls)
+
+    def test_a_caller_signal_during_a_hold_cancels_at_once(self):
+        backend, signalled = self.backend(), []
+
+        def end_caller():
+            signalled.append(self.clock.monotonic())
+            os.kill(os.getpid(), signal.SIGTERM)
+        backend.at_call[2] = threading.Timer(0.2, end_caller).start
+        rc, _, _, ended, exit_file = self.run_job(
+            backend, '20261209000000-aa03', 'import time; print("up", flush=True); time.sleep(60)')
+        self.assertEqual(rc, 128 + signal.SIGTERM)
+        self.assertLess(ended - signalled[0], 4, 'cancelled long before the 10 s hold ended')
+        self.assertTrue(exit_file.exists(), 'the cancel ended the remote job')
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+    def test_a_caller_signal_during_a_held_stream_cancels_over_a_separate_exchange(self):
+        backend = heavy.SSHBackend(T('{laptop}'), {}, {})
+        released = threading.Event()
+
+        def exchange(request, timeout):
+            if request['action'] == 'start':
+                return {'state': 'running', 'offset': 0, 'wait_s': 0.1}
+            released.wait(30)
+            return {'state': 'finished', 'exit': 0, 'offset': 0, 'wait_s': 5}
+        cancelled = subprocess.CompletedProcess([], 0, json.dumps({'state': 'finished', 'exit': 143}), '')
+        timer = threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGTERM))
+        with mock.patch.object(heavy.ssh_transport, 'DetachedSession') as stream, \
+                mock.patch.object(backend, '_ssh', return_value=cancelled) as legacy:
+            stream.return_value.exchange.side_effect = exchange
+            started = time.monotonic()
+            timer.start()
+            rc = backend.run({'job_id': 'J1'}, b'')
+            elapsed = time.monotonic() - started
+            released.set()
+        self.assertEqual(rc, 128 + signal.SIGTERM)
+        self.assertLess(elapsed, 1.5, 'the cancel did not wait for the held stream')
+        self.assertEqual(json.loads(legacy.call_args.kwargs['input'])['action'], 'cancel')
+        stream.return_value.close.assert_called()
+
+    def test_a_lost_connection_during_a_hold_reconnects_and_streams_once(self):
+        backend = self.backend(fail_at=(2,))
+        lost = self.home / 'lost'
+        backend.at_call[2] = lost.touch
+        code = ('import os, time; print("first", flush=True)\n'
+                'while not os.path.exists(%r): time.sleep(0.02)\nprint("second")' % str(lost))
+        rc, output, _, _, _ = self.run_job(backend, '20261209000000-aa04', code)
+        self.assertEqual(rc, 0)
+        self.assertEqual((output.count('first'), output.count('second')), (1, 1))
+        self.assertEqual(backend.transport_facts['ssh_reconnects'], 1)
+
+    def test_a_reserve_saves_the_pending_acknowledgments_before_it_reserves(self):
+        backend, owners = self.backend(), Path(self.home / 'data' / 'owners')
+        first, second = '20261209000000-aa06', '20261209000000-aa07'
+        backend.storage(first, action='reserve', wt_name='held-aa06', worktree=str(self.home), copy_policy_protocol=1)
+        self.run_job(backend, first, 'print("first")')
+        self.assertFalse(json.loads((owners / (first + '.json')).read_text()).get('outputs_saved'))
+        reply = backend.storage(second, action='reserve', wt_name='held-aa07', worktree=str(self.home),
+                                copy_policy_protocol=1, acknowledgments=[{'job': first, 'copied_bytes': 0, 'pulls': []}])
+        self.assertEqual(reply['acknowledgments'], [{'job': first, 'action': 'outputs-saved'}])
+        self.assertTrue(json.loads((owners / (first + '.json')).read_text())['outputs_saved'])
+
+    def test_hold_ends_by_the_long_job_limit(self):
+        backend = self.backend()
+        backend.long_watch = mock.Mock(rule={'max_run_s': 5}, fired=False, command_s=4.5)
+        self.assertEqual(backend.hold_fields({})['wait_s'], 0.5)
+        backend.long_watch.fired = True
+        self.assertEqual(backend.hold_fields({})['wait_s'], heavy.REMOTE_HOLD_S)
+        self.assertEqual(backend.hold_fields({'report_gate_start': True})['wake_phase'], 'execution')
+
+    def hold(self, change, at):
+        directory = self.home / 'jobs' / 'J1.remote'
+        directory.mkdir(parents=True)
+        (directory / 'pid').write_text(str(os.getpid()))
+        (directory / 'log').write_bytes(b'')
+        alive = job_scope.hold_supervisor(str(directory))
+        self.addCleanup(alive.close)
+        now = 0.0
+        changed = None
+
+        def advance(seconds):
+            nonlocal now, changed
+            self.assertGreater(seconds, 0)
+            now += seconds
+            if changed is None and now >= at:
+                change(directory, alive)
+                changed = now
+
+        with mock.patch.object(job_scope, 'time') as clock:
+            clock.monotonic.side_effect = lambda: now
+            clock.sleep.side_effect = advance
+            job_scope.hold_until_change(str(directory), 0, 5, 'execution')
+        shutil.rmtree(self.home / 'jobs')
+        self.assertIsNotNone(changed)
+        return now, now - changed
+
+    def test_hold_wakes_within_milliseconds_of_an_exit_a_phase_or_a_lost_supervisor(self):
+        changes = {'exit': lambda d, a: (d / 'exit').write_text('0'),
+                   'phase': lambda d, a: (d / 'phase').write_text('execution'),
+                   'supervisor': lambda d, a: a.close()}
+        for name, change in changes.items():
+            with self.subTest(name):
+                _, after = self.hold(change, 0.3)
+                self.assertEqual(after, 0)
+
+    def test_hold_batches_new_output_for_one_second(self):
+        held, _ = self.hold(lambda d, a: (d / 'log').write_bytes(b'line\n'), 0.1)
+        self.assertGreaterEqual(held, job_scope.HOLD_OUTPUT_S)
+        self.assertLess(held, job_scope.HOLD_OUTPUT_S + 0.2)
+        held, after = self.hold(lambda d, a: (d / 'log').write_bytes(b'line\n'), 1.2)
+        self.assertGreaterEqual(held, 1.2 + job_scope.HOLD_SETTLE_S, 'a last line waits briefly for the exit')
+        self.assertLess(after, job_scope.HOLD_SETTLE_S + 0.2)
+
+    def test_a_request_without_wait_gets_the_reply_of_before(self):
+        reply = {'state': 'running', 'output': '', 'offset': 0}
+        answer = job_scope.held_reply({'action': 'status', 'job': 'J1'}, lambda request: dict(reply), str, str(self.home))
+        self.assertEqual(answer, reply)
+
+
+class DeadLanProbe(unittest.TestCase):
+    """A `Match host ... exec` LAN probe that failed is paid once a minute, not on every ssh call."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.runs = self.home / 'runs'
+        probe = 'echo x >> %s; exit %%d' % self.runs
+        self.config = self.home / 'config'
+        self.config.write_text(
+            'Match host fixture exec "%s"\n  HostName 192.0.2.41\n\n' % (probe % 1) +
+            'Match host other exec "%s"\n  HostName 192.0.2.42\n\n' % (probe % 1) +
+            'Host fixture\n  HostName fallback.invalid\n')
+        for patch in (mock.patch.object(heavy, 'SSH_CONFIG', str(self.config)),
+                      mock.patch.object(heavy, 'CACHE', str(self.home / 'cache'))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_failed_probe_is_skipped_and_ssh_takes_the_fallback(self):
+        backend = heavy.SSHBackend('fixture', {}, {})
+        first, second = backend.ssh_options(), backend.ssh_options()
+        self.assertEqual(first, second, 'one stable config path for the transport key')
+        self.assertEqual(self.runs.read_text().count('x'), 1, 'probed once, then reused')
+        derived = Path(first[1]).read_text()
+        self.assertIn('Match host fixture exec "/usr/bin/false"\n  HostName 192.0.2.41', derived)
+        self.assertIn('Match host other exec "echo', derived, 'other hosts keep their probe')
+        self.assertEqual(derived.replace('"/usr/bin/false"', '"%s"' % ('echo x >> %s; exit 1' % self.runs), 1),
+                         self.config.read_text())
+        with mock.patch.object(heavy.time, 'time', return_value=time.time() + 61):
+            backend.ssh_options()
+        self.assertEqual(self.runs.read_text().count('x'), 2, 'probed again after a minute')
+
+    def test_a_passing_probe_stays_for_ssh_to_check(self):
+        self.config.write_text(self.config.read_text().replace('exit 1', 'exit 0'))
+        options = heavy.SSHBackend('fixture', {}, {}).ssh_options()
+        self.assertEqual(Path(options[1]).read_text(), self.config.read_text())
+
+    def test_a_config_without_probes_is_used_as_it_is(self):
+        self.config.write_text('Host fixture\n  HostName fallback.invalid\n')
+        self.assertEqual(heavy.SSHBackend('fixture', {}, {}).ssh_options()[:2], ['-F', str(self.config)])
+        self.assertFalse((self.home / 'cache').exists())

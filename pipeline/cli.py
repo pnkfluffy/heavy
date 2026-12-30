@@ -20,149 +20,187 @@ No command has an effect on a project (no push, no revert, no deploy, no message
 the kit's verdict record and step outputs, which the kit then publishes. `enroll` writes one row of the site file.
 `batch` sends its handback, and with --apply-revert lands a tested revert on the branch (--push: on the remote).
 """
+from __future__ import annotations
+
 import argparse
+from collections.abc import Callable, Mapping, Sequence
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 
-from engine import config, plans, projects, rules  # noqa: E402
-from engine.tree import FolderTree, GitHubTree, GitTree, TreeError, gh_api  # noqa: E402
+
+def kit_stands(error: BaseException) -> int:
+    detail = 'The optional verdict adapter is not installed.' if (
+        isinstance(error, ModuleNotFoundError) and error.name in ('adapters', 'adapters.kit_verdict')
+    ) else str(error)
+    print('ENGINE VERDICT FAILED (live mode): %s: %s; the kit verdict stands' % (type(error).__name__, detail))
+    return 0
 
 
-def tree_of(args):
-    if getattr(args, 'tree', None):
-        return FolderTree(args.tree)
-    if getattr(args, 'repo', None):
-        return GitTree(args.repo, args.ref or 'HEAD')
+try:
+    from engine import config, object_map, plans, projects, rules
+    from engine.tree import FolderTree, GitHubTree, GitTree, Tree, TreeError, gh_api
+    import recover
+except Exception as error:
+    if __name__ == '__main__' and sys.argv[1:2] == ['verdict']:
+        sys.exit(kit_stands(error))
+    raise
+
+
+def tree_of(tree: str | None, repo: str | None, ref: str | None) -> Tree:
+    if tree:
+        return FolderTree(tree)
+    if repo:
+        return GitTree(repo, ref or 'HEAD')
     raise TreeError('name --tree DIR or --repo REPO')
 
 
-def print_problems(problems, stream=sys.stdout):
-    for p in problems:
-        print('%s %s: %s' % (p['code'], p['at'], p['message']), file=stream)
+def read_config(tree: Tree, file: str | None, project: str | None = None) -> tuple[plans.Config | None, list[config.Problem]]:
+    return config.validate(tree, project, text=Path(file).read_text() if file else None)
 
 
-def cmd_validate(args):
-    tree = tree_of(args)
-    text = Path(args.file).read_text() if args.file else None
-    cfg, problems = config.validate(tree, args.project, text=text)
-    if args.json:
-        print(json.dumps({'tree': tree.label, 'valid': not problems, 'problems': problems}, indent=2))
-    elif problems:
-        print('invalid: ' + tree.label)
-        print_problems(problems)
+def cmd_validate(*, tree: str | None, repo: str | None, ref: str | None, file: str | None,
+                 project: str | None, as_json: bool, invalid_exit: int) -> int:
+    source = tree_of(tree, repo, ref)
+    cfg, problems = read_config(source, file, project)
+    if as_json:
+        print(json.dumps({'tree': source.label, 'valid': not problems, 'problems': problems}, indent=2))
+    elif cfg is None:
+        print('invalid: ' + source.label)
+        print(*config.lines(problems), sep='\n')
     else:
         gate = plans.gate(cfg)
         print('valid: %s (%s); gate plan %d/%d s worst case, %d steps; batch %d suite(s)' % (
-            tree.label, cfg['project'], gate['seconds'], gate['budgetSeconds'], len(gate['steps']),
+            source.label, cfg['project'], gate['seconds'], gate['budgetSeconds'], len(gate['steps']),
             len(cfg['batch']['suites'])))
-    return 0 if not problems else args.invalid_exit
+    return 0 if not problems else invalid_exit
 
 
-def cmd_plan(args):
-    tree = tree_of(args)
-    text = Path(args.file).read_text() if args.file else None
-    cfg, problems = config.validate(tree, text=text)
-    if problems:
-        print_problems(problems, sys.stderr)
+def cmd_plan(*, stage: str, tree: str | None, repo: str | None, ref: str | None,
+             file: str | None, changed: list[str] | None) -> int:
+    cfg, problems = read_config(tree_of(tree, repo, ref), file)
+    if cfg is None:
+        print(*config.lines(problems), sep='\n', file=sys.stderr)
         return 2
-    if args.stage == 'gate':
-        changed = args.changed if args.changed else None
-        plan = plans.gate(cfg, changed)
-    else:
-        plan = plans.batch(cfg)
+    plan = plans.gate(cfg, changed or None) if stage == 'gate' else plans.batch(cfg)
     print(json.dumps(plan, indent=2, sort_keys=True))
     return 0
 
 
-def cmd_verdict(args):
+def verdict_input(source: str | None, default: object) -> object:
+    if source is None:
+        return default
+    path = Path(source)
+    if not path.is_file():
+        raise ValueError(f'expected a verdict input file at {source}')
+    return cast(object, json.loads(path.read_text()))
+
+
+def cmd_verdict(*, project: str, parts: str, plan: str | None, jobs: str | None, record: str, repo: str,
+                github_output: str | None) -> int:
     try:
-        from adapters.kit_verdict import live_verdict
-        plan = json.loads(Path(args.plan).read_text()) if args.plan and Path(args.plan).is_file() else {}
-        jobs = json.loads(Path(args.jobs).read_text()) if args.jobs and Path(args.jobs).is_file() else []
-        side = live_verdict(args.project, args.parts, plan, jobs, args.record, repo=args.repo,
-                            github_output=args.github_output)
-    except Exception as error:  # the batch must not fail because of the engine; the kit's verdict stands
-        print('ENGINE VERDICT FAILED (live mode): %s: %s; the kit verdict stands' % (type(error).__name__, error))
-        return 0
-    if args.github_output:
-        # engineLive: the stages the engine owns in this batch; the workflow skips its own job for each
-        with open(args.github_output, 'a') as out:
-            out.write('engineLive=,verdict,\n')
-    engine, kit = side['engine'], side['kit']
+        from adapters.kit_verdict import prepare_verdict, publish, withdraw
+        raw_plan = verdict_input(plan, {})
+        raw_jobs = verdict_input(jobs, [])
+        if not isinstance(raw_plan, dict):
+            raise ValueError('expected a plan object')
+        plan_data = cast(dict[str, object], raw_plan)
+        if not isinstance(raw_jobs, list):
+            raise ValueError('expected a list of jobs')
+        job_data = cast(list[object], raw_jobs)
+        if not all(isinstance(job, dict) for job in job_data):
+            raise ValueError('expected a job object for each entry')
+        side, files = prepare_verdict(project, parts, plan_data, job_data, record, repo=repo, github_output=github_output)
+    except (Exception, KeyboardInterrupt) as error:
+        return kit_stands(error)
+    receipt = Path(record)
+    try:
+        publish(receipt.parent, files)
+        return report_verdict(project, side)
+    except (Exception, KeyboardInterrupt) as error:
+        withdraw(receipt, github_output)
+        print('ENGINE VERDICT FAILED (live mode): %s: %s' % (type(error).__name__, error), file=sys.stderr)
+        return 1
+
+
+def report_verdict(project: str, side: Mapping[str, object]) -> int:
+    engine, kit = object_map(side['engine']), object_map(side['kit'])
+    differences = cast(list[dict[str, str]], side['differences'])
     print('engine verdict %s (live): %s (red %s, flaky %s); kit: %s; %s' % (
-        args.project, engine['verdict'], engine['red'], engine['flaky'], kit['verdict'],
-        'same' if not side['differences'] else 'DIFFERENT: ' + '; '.join(d['kind'] for d in side['differences'])))
+        project, engine['verdict'], engine['red'], engine['flaky'], kit['verdict'],
+        'DIFFERENT: ' + '; '.join(d['kind'] for d in differences) if differences else 'same'), flush=True)
     return 0
 
 
-def cmd_enroll(args):
-    site = projects.site_config()
-    site_path = Path(os.path.realpath(args.site or site.source()))
-    beside = site.system().sibling(str(site_path))
+def cmd_enroll(*, repo: str, site: str | None, project: str | None, branch: str | None, repo_id: int | None,
+               tree: str | None, checkout: str | None, own_gate: bool, replace: bool) -> int:
+    settings = projects.site_config()
+    site_path = Path(os.path.realpath(site or settings.source()))
+    system = settings.system()
+    beside = system.sibling(str(site_path))
     path, section = (Path(beside), 'projects') if beside else (site_path, 'enrolled')
-    site.system().refuse_release(path)
-    data = site.load(str(site_path))
-    branch = args.branch or gh_api('repos/' + args.repo, '--jq', '.default_branch').strip()
-    tree = FolderTree(args.tree) if args.tree else GitHubTree(args.repo, branch)
+    system.refuse_release(path)
+    data = settings.load(str(site_path))
+    branch = branch or gh_api('repos/' + repo, '--jq', '.default_branch').strip()
+    source = FolderTree(tree) if tree else GitHubTree(repo, branch)
     try:
-        name = projects.read(args.project, branch, tree)['project']
+        name = projects.read(project, branch, source)['project']
     except projects.ProjectError as error:
-        print('not enrolled: %s has no valid project file' % tree.label)
-        print_problems(error.problems, sys.stdout)
+        print('not enrolled: %s has no valid project file' % source.label)
+        print(*config.lines(error.problems), sep='\n')
         return 2
-    row = {'github': args.repo, 'repo_id': args.repo_id or int(gh_api('repos/' + args.repo, '--jq', '.id')),
-           'branch': branch}
-    if args.checkout:
-        row['checkout'] = args.checkout
-    if args.own_gate:
+    row: dict[str, object] = {'github': repo, 'repo_id': repo_id or int(gh_api('repos/' + repo, '--jq', '.id')),
+                               'branch': branch}
+    if checkout:
+        row['checkout'] = checkout
+    if own_gate:
         row['gate'] = 'own'
-    old = data['enrolled'].get(name)
-    # resources, type and notes are the site's own edits of a row: this command cannot set them and does not drop them
+    old = cast(dict[str, dict[str, object]], data['enrolled']).get(name)
     row.update((key, value) for key, value in (old or {}).items() if key in ('resources', 'type') or key.startswith('_'))
-    site.enrolled({**data, 'enrolled': {name: row}})
-    other = [n for n, r in site.table('enrolled', data=data).items()
-             if n != name and r.get('github', '').lower() == args.repo.lower()]
-    if other:
-        raise ValueError('%s is already enrolled as %s' % (args.repo, other[0]))
+    settings.enrolled({**data, 'enrolled': {name: row}})
+    enrolled = cast(dict[str, dict[str, str]], settings.table('enrolled', data=data))
+    duplicates = [n for n, r in enrolled.items() if n != name and r.get('github', '').lower() == repo.lower()]
+    if duplicates:
+        raise ValueError('%s is already enrolled as %s' % (repo, duplicates[0]))
     if old == row:
         print('already enrolled: ' + name)
-    elif old is not None and not args.replace:
+    elif old is not None and not replace:
         raise ValueError('%s is enrolled with another row (%s); --replace writes this one'
                          % (name, json.dumps(old, sort_keys=True)))
     else:
         written = {'repo': row['github'], **{k: v for k, v in row.items() if k != 'github'}} if beside else row
-        site.system().write(str(path), [((section, name), written)], system=bool(beside))
+        system.write(str(path), [((section, name), written)], system=bool(beside))
         print('enrolled %s in %s' % (name, path))
     print(json.dumps({name: row}, indent=2))
     return 0
 
 
-def cmd_rules(args):
+def cmd_rules() -> int:
     print(json.dumps(rules.RULES, indent=2, sort_keys=True))
     return 0
 
 
-def cmd_explain(args):
-    meaning = config.explain(args.name)
+def cmd_explain(*, name: str) -> int:
+    meaning = config.explain(name)
     if meaning is None:
-        print('unknown problem code or config key: ' + args.name, file=sys.stderr)
+        print('unknown problem code or config key: ' + name, file=sys.stderr)
         return 1
     print(meaning)
     return 0
 
 
-def main(argv=None):
-    import recover
-    parser = argparse.ArgumentParser(prog='ci', description=__doc__.split('\n')[0])
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog='ci', description=(__doc__ or '').split('\n')[0])
     sub = parser.add_subparsers(dest='command', required=True)
 
-    def tree_args(p):
+    def tree_args(p: argparse.ArgumentParser) -> None:
         p.add_argument('--tree')
         p.add_argument('--repo')
         p.add_argument('--ref')
@@ -172,7 +210,7 @@ def main(argv=None):
         p = sub.add_parser(name)
         tree_args(p)
         p.add_argument('--project')
-        p.add_argument('--json', action='store_true')
+        p.add_argument('--json', dest='as_json', action='store_true')
         p.set_defaults(func=cmd_validate, invalid_exit=invalid_exit)
     p = sub.add_parser('plan')
     p.add_argument('stage', choices=['gate', 'batch'])
@@ -204,13 +242,17 @@ def main(argv=None):
     p.add_argument('name', metavar='NAME')
     p.set_defaults(func=cmd_explain)
     recover.arguments(sub.add_parser('batch', help='the post-merge batch with bisect, revert and a handback'))
-    args = parser.parse_args(argv)
+    namespace = parser.parse_args(argv)
+    options = dict(cast(Mapping[str, object], vars(namespace)))
+    run = cast(Callable[..., int], options.pop('func'))
     try:
-        return args.func(args)
+        return recover.command(namespace) if options.pop('command') == 'batch' else run(**options)
     except (TreeError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print('error: ' + str(error), file=sys.stderr)
         return 1
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['verdict']:
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
     sys.exit(main())

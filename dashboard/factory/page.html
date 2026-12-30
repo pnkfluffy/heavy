@@ -4,8 +4,9 @@
 <link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-:root{--bg:#0e0f12;--card:#17191e;--line:rgb(38 41 49);--txt:#e9ebef;--dim:#8a909c;--faint:#7d838e;--acc:#ff5e57;--warn:#f5b83d;--ring:#e9ebef}
-/* --acc (red) = late: open wait over 4x its lane's start target; --warn (amber) = slow: running over 2x its usual time */
+:root{--bg:#0e0f12;--card:#17191e;--line:rgb(38 41 49);--txt:#e9ebef;--dim:#8a909c;--faint:#7d838e;--acc:#ff5e57;--warn:#f5b83d;--slow:#c9a04a;--ring:#e9ebef}
+/* --acc (red) = late, --slow (dim amber) = slow: a wait against its lane's start target, a run against its usual time (shape.TIERS has the factors) */
+.late{--tier:var(--acc)}.slow{--tier:var(--slow)}
 html{font-size:min(calc(100vw / 192),calc(100vh / 108));background:var(--bg)}
 *{box-sizing:border-box}
 body{margin:0;height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--txt);font:1.6rem/1.25 -apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,system-ui,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased;overflow:hidden}
@@ -22,7 +23,7 @@ button,select{font:inherit;color:inherit}
 .fleet code{display:inline-block;padding:.1rem .7rem;border:1px solid #2b2e36;border-radius:.6rem;background:var(--card);color:var(--txt);font:1.6rem ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere;user-select:all}
 #empty{flex:none;padding:8rem 3rem 0;max-width:120rem}
 #empty[hidden]{display:none}
-body:has(#empty:not([hidden])) :is(main,#opts,#age,#wasted){display:none!important}
+body:has(#empty:not([hidden])) :is(main,#opts,#tabs,#age,#wasted){display:none!important}
 #empty h2{margin:0;font-size:5.2rem;font-weight:700;letter-spacing:-.1rem;line-height:1.1}
 #empty>p{margin:1.6rem 0 0;font-size:2.4rem;color:var(--dim);max-width:84rem}
 #empty .lab{margin:5rem 0 1.2rem;font-size:2rem;color:var(--dim)}
@@ -55,7 +56,7 @@ body:has(#empty:not([hidden])) :is(main,#opts,#age,#wasted){display:none!importa
 main{flex:1;position:relative;min-height:0}
 .view{display:none;position:absolute;inset:0}
 .view.on{display:flex;flex-direction:column}
-#vM iframe{border:0;width:100%;height:100%;display:block;background:var(--bg)}
+.view iframe{border:0;width:100%;height:100%;display:block;background:var(--bg)}
 .fresh.stale{color:var(--acc);font-weight:700}
 /* ---- summary line: counts, then the bottleneck, then the oldest job wait ---- */
 .sum{flex:none;display:flex;align-items:baseline;gap:1rem 3.2rem;padding:1.2rem 3rem .4rem;flex-wrap:wrap;white-space:nowrap}
@@ -63,11 +64,19 @@ main{flex:1;position:relative;min-height:0}
 .sum .n b{font-size:4.4rem;font-weight:700;color:var(--txt);letter-spacing:-.15rem;margin-right:.6rem;line-height:1}
 .sum .bn{font-size:2.6rem;font-weight:700;color:var(--acc)}
 .sum .bn b{color:var(--acc)}
+.sum .unknown{color:var(--txt);order:-1}
+.sum .unknown::before{content:'▲ ';color:var(--slow,#ffbe55)}
+.sum:has(.fresh.stale) > .n,.sum:has(.fresh.stale) .cn,.sum:has(.fresh.stale) .ow{display:none}
+#vC:has(.fresh.stale) .gh small{display:none}
+/* Keep the count baseline when a failed poll hides the numbers above the cards. */
+@media (min-width:761px){#cSum .fresh.stale::after{content:'';font-size:4.4rem;font-weight:700;line-height:1}}
 .sum .bn.ok{color:var(--dim);font-weight:600;font-size:2.2rem}
 .sum .ow{font-size:1.9rem;color:var(--dim)}
 .sum .ow b{font-size:2.6rem;color:var(--txt);font-weight:700;margin:0 .3rem}
-.sum .ow.acc,.sum .ow.acc b{color:var(--acc)}
+.sum .ow.late,.sum .ow.late b,.sum .ow.slow,.sum .ow.slow b{color:var(--tier)}
 .sum .fresh{display:none}
+.sum .fresh.stale{display:block;font-size:1.8rem;color:var(--dim);font-weight:500}
+#brand:not(.mach) #age{display:none}
 body.nolabels .hint{display:none!important}
 /* ---- view A: factory floor ---- */
 #vA svg{display:block;width:100%;flex:1;min-height:0}
@@ -105,14 +114,18 @@ body.nolabels .hint{display:none!important}
 .leave{animation:leave var(--d,1.3s) cubic-bezier(.45,.05,.55,.95) forwards}
 @keyframes leave{0%{transform:translate(0,0);opacity:1}75%{opacity:1}100%{transform:translate(var(--dx),var(--dy));opacity:0}}
 .fade{animation:fade .5s ease-out forwards}
-@keyframes fade{to{opacity:0}}
-/* rule R108/R109: Labels + details Off hides only the detail lines (.dt: sub-lines under stations, wait
-   reasons, host notes, queue counts, linuxbox's stalled line and sparkline) and the project names (.pn; their colours
+@keyframes fade{to{transform:translateY(-10px);opacity:0}}
+.lift{animation:lift .42s cubic-bezier(.45,0,.55,1) forwards}
+@keyframes lift{to{transform:translateY(-22px);opacity:0}}
+.cr.settle{animation:settle .46s cubic-bezier(.2,.7,.3,1) var(--sd,0s) backwards}
+@keyframes settle{from{transform:translateY(12px);opacity:0}}
+/* Labels + details Off hides only the detail lines (.dt: sub-lines under stations, wait
+   reasons, host notes, queue counts, the home host's stalled line and sparkline) and the project names (.pn; their colours
    stay). Station titles with their number line, the Merge count, CPU, mem and disk bars stay. */
 body.nolabels .lid,body.nolabels .hint,body.nolabels .tsub,body.nolabels .dt{display:none}
 body.nolabels .pn{visibility:hidden}
 body.nolabels .nums .ln{color:transparent}
-/* rule R110: Off keeps only "N running · N waiting" at the Factory top: the red headline and the numbers
+/* Off keeps only "N running · N waiting" at the Factory top: the red headline and the numbers
    table (landed/h, ready→landed, red today, batch, project colour bars) go. */
 body.nolabels #aSum .st,body.nolabels #aSum .nums{display:none}
 .tok{font-size:15px;font-weight:750;fill:#fff;letter-spacing:-.2px}
@@ -148,7 +161,11 @@ body.nolabels #aSum .st,body.nolabels #aSum .nums{display:none}
 .leg i.pl{width:2.6rem;border-radius:1rem;background:#2a3a55;outline:.15rem solid #4f9dff}
 .leg i.cr{background:#8a909c;width:1.1rem;height:1.1rem;border-radius:.15rem}
 .leg i.orb{border-radius:50%;background:#9aa0ab}.leg i.orb.w{background:none;box-shadow:inset 0 0 0 .2rem #9aa0ab}.leg i.orb.rr{outline:.2rem solid var(--acc);outline-offset:.1rem}.leg i.orb.cu{background:var(--acc)}
-.leg .acc{color:var(--acc)}.leg .warn{color:var(--warn)}
+.leg .acc{color:var(--acc)}.leg .warn{color:var(--warn)}.leg .slow{color:var(--slow)}
+.leg i.cr:is(.slow,.late){box-shadow:inset 0 0 .35rem .1rem currentColor}
+@property --tier-breath{syntax:"<number>";inherits:true;initial-value:.5}
+@keyframes tier-breath{0%,100%{--tier-breath:0}50%{--tier-breath:1}}
+@media (prefers-reduced-motion:no-preference){#aSvg{animation:tier-breath 3s cubic-bezier(.45,0,.55,1) infinite}}
 body.nolabels .leg{display:none}
 /* ---- view C: time river ---- */
 #vC .app{flex:1;min-height:0;display:flex;flex-direction:column;padding:.6rem 3rem 1.4rem;gap:1.2rem;overflow-y:auto}
@@ -177,13 +194,13 @@ body.nolabels .leg{display:none}
 .rvh .seg[data-opt="rv"] button{font-size:1.8rem;padding:.7rem 1.8rem;font-weight:650}
 .rvh .seg[data-opt="rv"] button[aria-pressed="true"]{color:var(--txt)}
 .rvh .pan{display:inline-flex;gap:.3rem}
-.rvh .pan button{width:3.8rem;height:3.8rem;border-radius:.9rem;border:1px solid #2b2e36;background:var(--card);color:var(--txt);font-size:2.2rem;line-height:1;cursor:pointer}
-.rvh .pan button:hover:not(:disabled){background:#22252c}
+.rvh .pan button{width:3.8rem;height:3.8rem;border-radius:.7rem;border:1px solid #2b2e36;background:var(--card);color:var(--txt);font-size:2.2rem;line-height:1;cursor:pointer}
+.rvh .pan button:hover:not(:disabled){background:#2c3039}
 .rvh .pan button:disabled{color:var(--faint);opacity:.45;cursor:default}
 .rvh .rvl{font-size:1.5rem;color:var(--dim)}
-.rvh .rvl::before{content:"";display:inline-block;width:.9rem;height:.9rem;margin-right:.7rem;border-radius:50%;background:var(--dim);animation:live 1s ease-in-out infinite alternate}
-.rvh .jn{margin-left:auto;border:0;border-radius:2rem;padding:.8rem 1.8rem;background:#4f9dff;color:#07101f;font-size:1.7rem;font-weight:700;cursor:pointer;box-shadow:0 .3rem 1.2rem #4f9dff40}
-.rvh .jn:hover{background:#78b4ff}
+.rvh .rvl::before{content:"";display:inline-block;width:.8rem;height:.8rem;margin-right:.7rem;border-radius:.2rem;background:var(--dim);animation:live 1s ease-in-out infinite alternate}
+.rvh .jn{margin-left:auto;border:0;border-radius:.8rem;padding:.8rem 1.6rem;background:#2c3039;color:var(--txt);font-size:1.7rem;font-weight:600;cursor:pointer}
+.rvh .jn:hover{background:#383c46}
 .rvh [hidden]{display:none}
 .rvb{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 27rem;grid-template-rows:minmax(0,1fr);gap:1.6rem}
 .rvm{min-height:0;overflow:auto;background:var(--rbg);border:1px solid var(--line);border-radius:1.2rem;overscroll-behavior:contain}
@@ -196,14 +213,14 @@ body.nolabels .leg{display:none}
 .rvx span.e{left:0;transform:none;padding-left:.6rem;color:var(--txt);font-weight:650}
 .rvx span.day{color:var(--txt);font-weight:650}
 .rvx span.nw{left:auto;right:0;transform:translateX(50%);color:var(--txt);font-weight:650}
-.rvx .nd{position:absolute;right:-.45rem;bottom:-.5rem;width:.9rem;height:.9rem;border-radius:50%;background:#fff;box-shadow:0 0 .6rem .15rem #ffffffb0,0 0 1.8rem .3rem #ffffff40;z-index:2}
+.rvx .nd{position:absolute;right:-.4rem;bottom:-.4rem;width:.8rem;height:.8rem;border-radius:.2rem;background:var(--txt);z-index:2}
 .rvg{position:absolute;left:var(--rail);right:var(--nr);top:3.6rem;bottom:0;pointer-events:none}
 .rvg i{position:absolute;top:0;bottom:0;width:1px;background:#ffffff0d}
-.rvg i.nl{left:auto;right:-1px;width:2px;background:linear-gradient(#ffffffe0,#ffffff70 60%,#ffffff30)}
+.rvg i.nl{left:auto;right:-1px;width:1px;background:#e9ebef80}
 .ln{position:relative;display:grid;grid-template-columns:var(--rail) minmax(0,1fr);height:max(var(--lmin),calc(2 * var(--tp) + var(--tn) * var(--th) + (var(--tn) - 1) * var(--tg)));border-bottom:1px solid #ffffff0b}
 .ln:last-child{border-bottom:0}
 .lh{position:relative;display:flex;align-items:center;gap:1rem;padding:0 1.2rem 0 1.4rem;min-width:0;cursor:pointer;background:var(--rbg)}
-.lh:hover{background:#171a20}
+.lh:hover{background:var(--card)}
 .lh .hbar{flex:none;width:.45rem;height:3.6rem;border-radius:.3rem;background:#4a4f5a}
 .lh.agent .hbar{background:#c58ad8}
 .lh.full .hbar{background:var(--warn)}
@@ -216,44 +233,46 @@ body.nolabels .leg{display:none}
 .lh small.acc{color:var(--acc)}.lh small.warn{color:var(--warn)}
 .lh.full small{color:#f0a35e}
 .lh em{font-style:normal;font-weight:750;font-size:1.25rem;letter-spacing:.06rem;color:#16181d;background:var(--warn);border-radius:.4rem;padding:.05rem .5rem;margin-left:.7rem;vertical-align:.1rem}
-.lh .mo{position:absolute;right:.9rem;bottom:.5rem;font-size:1.3rem;font-weight:650;color:var(--txt);background:#2a2e37;border-radius:.8rem;padding:.1rem .65rem;cursor:help}
+.lh .mo{position:absolute;right:.9rem;bottom:.5rem;font-size:1.3rem;font-weight:600;color:var(--dim);background:#2c3039;border-radius:.4rem;padding:.1rem .6rem;cursor:help}
 .lc{position:relative;margin-right:var(--nr);min-width:0}
-.p{position:absolute;height:var(--th);display:flex;align-items:center;gap:.4rem;padding:0 .35rem 0 1.1rem;border-radius:calc(var(--th) / 2);background:linear-gradient(90deg,var(--a),var(--b));color:#0a0c11;font-size:1.6rem;font-weight:680;white-space:nowrap;overflow:clip;cursor:pointer;container-type:inline-size;box-shadow:inset 0 1px 0 #ffffff55,inset 0 -1px 0 #00000030,0 .2rem .7rem #00000070;z-index:1}
+.p{position:absolute;height:var(--th);display:flex;align-items:center;gap:.6rem;padding:0 .9rem 0 1rem;border-radius:.4rem;background:var(--c);color:var(--bg);font-size:1.55rem;font-weight:600;white-space:nowrap;overflow:clip;cursor:pointer;container-type:inline-size;z-index:1}
 .p[hidden]{display:none}
 @container (max-width:4.6rem){.p .pl{display:none}}
-.p .pl{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.p .pl{flex:0 1 auto;min-width:0;max-width:max(0px,calc(((1 - var(--q)) * (100% + 1.9rem) - 4.6rem) * 999));overflow:hidden;text-overflow:ellipsis}
 .p.running .pl,.p.ended .pl{position:sticky;left:calc(var(--rail) + .8rem)}
 .p.cut{border-top-left-radius:0;border-bottom-left-radius:0}
-.p.ok,.p.ended{filter:saturate(.82) brightness(.9)}
-.p.ended{opacity:.85}
-.p.fail{box-shadow:inset 0 0 0 .2rem rgb(255 116 102),0 0 .9rem rgb(255 94 87 / .4);filter:saturate(.82) brightness(.9)}
-.p .ic{flex:none;margin-left:auto;display:grid;place-items:center;width:2.25rem;height:2.25rem;border-radius:50%;font-size:1.4rem;font-weight:900;line-height:1;color:#fff;box-shadow:0 0 0 .18rem #0a0c1155}
-.p .ic.ok{background:#16935b}
-.p .ic.fail{background:rgb(239 82 70)}
-.p.running::after{content:"";position:absolute;right:0;top:0;bottom:0;width:3rem;border-radius:0 calc(var(--th) / 2) calc(var(--th) / 2) 0;background:linear-gradient(90deg,#fff0,#ffffffc0);animation:live 1.6s ease-in-out infinite alternate;pointer-events:none}
+.p:not(.running){background:color-mix(in srgb,var(--c) 24%,var(--card));color:color-mix(in srgb,var(--c) 55%,var(--txt));--hl:color-mix(in srgb,var(--c) 30%,transparent);box-shadow:inset 0 0 0 1px var(--hl)}
+.p.acc{--hl:var(--acc)}.p.warn{--hl:var(--warn)}
+.p .pq{flex:none;align-self:stretch;margin:0 .4rem 0 -1rem;width:min(calc(var(--q) * (100% + 1.9rem)),calc(100% - 2rem));border-right:1px solid var(--hl,transparent);background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--c) 22%,var(--rbg)) 0 .5rem,color-mix(in srgb,var(--c) 8%,var(--rbg)) .5rem 1rem)}
+.p .ic{flex:none;margin-left:auto;font-size:1.3rem;font-weight:700;font-style:normal;line-height:1;color:var(--dim)}
+.p .ic.acc{color:var(--acc)}.p .ic.warn{color:var(--warn)}
+.p .ic svg{display:block;width:1.4rem;height:1.4rem;fill:none;stroke:currentColor;stroke-width:2.4;--sw:2.4;stroke-linecap:round;stroke-linejoin:round}
+.p.running::after{content:"";position:absolute;right:0;top:0;bottom:0;width:.3rem;border-radius:0 .4rem .4rem 0;background:var(--txt);animation:live 1.6s ease-in-out infinite alternate;pointer-events:none}
 @keyframes live{from{opacity:.2}to{opacity:.95}}
-.p.ag{background:repeating-linear-gradient(135deg,#6f5a82 0 .55rem,#4c4260 .55rem 1.1rem);color:#f1eaf7;text-shadow:0 1px 2px #000c;font-weight:620}
-.p.ag.running::after{background:linear-gradient(90deg,#fff0,#e7d4ff90)}
-.p:hover{filter:brightness(1.12)}
+.p.ag{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--c) 34%,var(--card)) 0 .5rem,color-mix(in srgb,var(--c) 16%,var(--card)) .5rem 1rem);color:color-mix(in srgb,var(--c) 45%,var(--txt));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--c) 28%,transparent)}
+.p.ag.running::after{background:var(--c)}
+.p.ag.ended{opacity:.6}
+.p:hover{filter:brightness(1.1)}
+.p:focus,.p.selected,.qi.selected{outline:.2rem solid var(--txt);outline-offset:.15rem;z-index:2}
 .p:focus-visible,.qi:focus-visible,.lh:focus-visible{outline:.25rem solid var(--ring);outline-offset:.1rem}
 .p.nf,.qi.nf{opacity:.2}
-.band{position:absolute;left:0;right:0;top:var(--tp);height:var(--th);display:flex;align-items:center;padding:0 1.4rem;border-radius:calc(var(--th) / 2);font-size:1.55rem;color:var(--dim);white-space:nowrap;overflow:clip}
+.band{position:absolute;left:0;right:0;top:var(--tp);height:var(--th);display:flex;align-items:center;padding:0 1.4rem;border-radius:.4rem;font-size:1.55rem;color:var(--dim);white-space:nowrap;overflow:clip}
 .band span{display:inline-block;position:sticky;left:calc(var(--rail) + 1.4rem)}
-.band.ag{background:repeating-linear-gradient(135deg,#6f5a8238 0 .55rem,#4c426024 .55rem 1.1rem);color:#c9bad8}
-.band.sb{background:#0c0d10;border:1px dashed #3a3f4a;box-shadow:inset 0 .2rem .8rem #000a;color:var(--faint)}
+.band.ag{background:repeating-linear-gradient(135deg,#ffffff0a 0 .5rem,transparent .5rem 1rem);border:1px solid var(--line);color:var(--dim)}
+.band.sb{border:1px dashed #2e323b;color:var(--faint)}
 .ciq{min-height:0;display:flex;flex-direction:column;gap:.8rem;background:var(--rbg);border:1px solid var(--line);border-radius:1.2rem;padding:1rem 1.2rem 1.2rem}
 .ciq .qh{flex:none;display:flex;align-items:baseline;gap:1rem;height:2.6rem}
 .ciq .qh b{font-size:2.4rem;font-weight:700;letter-spacing:-.04rem}
 .ciq .qh span{font-size:1.5rem;color:var(--dim)}
 .ciq .qh em{margin-left:auto;font-style:normal;font-size:1.8rem;font-weight:700}
 .ql{flex:1;min-height:0;display:flex;flex-direction:column;gap:.6rem;overflow:auto;overscroll-behavior:contain}
-.qi{flex:none;display:flex;align-items:center;gap:.8rem;height:3.4rem;padding:0 1rem 0 .7rem;border-radius:.8rem;background:color-mix(in srgb,var(--a) 17%,#15171c);font-size:1.6rem;font-weight:620;color:color-mix(in srgb,var(--b) 45%,#fff);white-space:nowrap;cursor:pointer}
-.qi::before{content:"";flex:none;width:.4rem;height:1.9rem;border-radius:.2rem;background:linear-gradient(var(--b),var(--a))}
+.qi{flex:none;display:flex;align-items:center;gap:.8rem;height:3.4rem;padding:0 1rem 0 .7rem;border-radius:.4rem;background:var(--card);border:1px solid var(--line);font-size:1.55rem;font-weight:600;color:var(--txt);white-space:nowrap;cursor:pointer}
+.qi::before{content:"";flex:none;width:.4rem;height:1.9rem;border-radius:.1rem;background:var(--c)}
 .qi span{min-width:0;overflow:hidden;text-overflow:ellipsis}
-.qi.late{box-shadow:inset 0 0 0 .15rem var(--acc)}
-.qi:hover{background:color-mix(in srgb,var(--a) 26%,#15171c)}
+.qi.late,.qi.slow{border-color:var(--tier)}.p.late,.p.slow{box-shadow:inset 0 0 0 .2rem var(--tier)}.p.slow{--tier:var(--warn)}
+.qi:hover{background:#2c3039}
 .ql .qm{flex:none;font-size:1.45rem;color:var(--dim);padding:.2rem .6rem}
-.ql .qe{flex:none;display:flex;align-items:center;justify-content:center;height:4.4rem;border:1px dashed #2e323b;border-radius:.8rem;color:var(--dim);font-size:1.5rem}
+.ql .qe{flex:none;display:flex;align-items:center;justify-content:center;height:4.4rem;border:1px dashed #2e323b;border-radius:.4rem;color:var(--dim);font-size:1.5rem}
 .r{display:grid;grid-template-columns:var(--lab) 1fr var(--tim);align-items:center;height:var(--rh)}
 .r .lb{display:flex;align-items:center;gap:.7rem;min-width:0;font-size:1.55rem;color:var(--txt);white-space:nowrap}
 .dense .r .lb{font-size:1.45rem}
@@ -262,29 +281,41 @@ body.nolabels .leg{display:none}
 .r .lb a.nm{color:inherit}
 .r .lb .wh{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--dim)}
 .r.identified{min-height:4.2rem;height:auto;padding:.35rem 0}
-.r.identified .lb{display:grid;grid-template-columns:.6rem minmax(0,1fr);gap:0 .7rem;font-size:1.3rem}
+.r.identified .lb{display:grid;grid-template-columns:.6rem minmax(0,max-content) 1fr;gap:0 .7rem;font-size:1.3rem}
 .r.identified .lb i{grid-row:1/3}
 .r .lb i.ip{background:none;box-shadow:inset 0 0 0 2px var(--c)}
-.r.identified .lb .nm{grid-column:2;max-width:100%;white-space:normal;line-height:1.25}
-.r.identified .lb .wh{display:block;grid-column:2;font-size:1.2rem}
+.r .lb .nd{flex:none;display:inline-flex;gap:.4rem;margin-left:.6rem;vertical-align:-.2rem;color:#b4b9c3}
+.r.identified .lb .nd{grid-area:1/3;align-self:center;margin:0}
+.nd svg,.rvk svg,.kc .ks svg.nd{width:1.5rem;height:1.5rem;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.r.identified .lb .nm{grid-area:1/2;max-width:100%;white-space:normal;line-height:1.25}
+.r.identified .lb .wh{display:block;grid-column:2/-1;font-size:1.2rem}
+.r.paused.identified .lb .wh{white-space:normal;line-height:1.25}
+.r.paused .lb .wh .ps{color:#b4b9c3}
+.r .lb .wh .acc{color:var(--acc);font-weight:600}
 .r .lb .chev{flex:none;align-self:stretch;width:1.8rem;margin-left:-.4rem;padding:0;background:none;border:0;color:var(--dim);font-size:1.3rem;line-height:1;cursor:pointer}
 .r .lb .chev:hover,.r .lb .chev:focus-visible{color:var(--txt)}
-.r.identified .lb.lead{grid-template-columns:1.4rem .6rem minmax(0,1fr)}
+.r.identified .lb.lead{grid-template-columns:1.4rem .6rem minmax(0,max-content) 1fr}
 .r.identified .lb.lead .chev,.r.identified .lb.lead i{grid-row:1/3}
-.r.identified .lb.lead .nm,.r.identified .lb.lead .wh{grid-column:3}
+.r.identified .lb.lead .nm{grid-area:1/3}
+.r.identified .lb.lead .nd{grid-area:1/4}
+.r.identified .lb.lead .wh{grid-column:3/-1}
 .r.two .lb .wh{white-space:normal;line-height:1.3}
 .r .bars{position:relative;height:2rem;overflow:hidden;background:linear-gradient(90deg,transparent calc(100% - 1px),rgb(38 41 49) 0) 0 0/var(--tick) 100%}
 .dense .r .bars{height:1.6rem}
 .r .bars .u,.r .bars .wr,.r .bars .w,.r .bars .sw{position:absolute;top:0;bottom:0;left:0;width:100%}
-.r .bars .u{transform-origin:100% 50%;border-radius:.3rem}
+.r .bars .u{transform-origin:100% 50%;transform:scaleX(var(--k));border-radius:.3rem}
+.r.ag .bars .u{overflow:hidden}
+.r.ag .bars .u::after{content:"";position:absolute;inset:0;transform-origin:100% 50%;transform:scaleX(calc(1 / max(var(--k),.008)))}
+.r.ag .bars .u::after,.sw.ag{border-radius:.3rem;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--c) 28%,transparent);background:linear-gradient(var(--c),var(--c)) 100% 0/.3rem 100% no-repeat,repeating-linear-gradient(135deg,color-mix(in srgb,var(--c) 34%,var(--card)) 0 .5rem,color-mix(in srgb,var(--c) 16%,var(--card)) .5rem 1rem)}
+.sw.ag{--c:#8a909c}
 .r.paused .bars .u,.r.paused .bars .wr,.ticks .pa,.sq .pa{opacity:.35}
 .r .bars .wr{overflow:hidden}
 .r .bars .w{border-radius:.3rem}
-.live .r .bars .u,.live .r .bars .wr,.live .r .bars .w{transition:transform 1s linear}
+.live .r .bars .u,.live .r.ag .bars .u::after,.live .r .bars .wr,.live .r .bars .w{transition:transform 1s linear}
 .r .bars .sw{opacity:0;background:linear-gradient(90deg,transparent,var(--c) 45%,#fff 50%,var(--c) 55%,transparent);width:40%}
 .r.swept .bars .sw{animation:sweep .8s ease-out}
 @keyframes sweep{0%{transform:translateX(-100%);opacity:.9}100%{transform:translateX(250%);opacity:.2}}
-/* rule R111: the time column is two fixed columns: the status icons (room for 2, set against the timer), then
+/* the time column is two fixed columns: the status icons (room for 2, set against the timer), then
    the duration, right-aligned at the far right with tabular digits, so every timer lines up whatever the icon count */
 .r .tm{display:grid;grid-template-columns:var(--icw,6.6rem) minmax(0,1fr);align-items:center;font-size:2rem;font-weight:700;white-space:nowrap}
 .r .tm .d{text-align:right;font-variant-numeric:tabular-nums}
@@ -292,14 +323,14 @@ body.nolabels .leg{display:none}
 .r .tm .d.at{font-size:1.6rem;font-weight:600}
 .r .tm small .at{margin-right:.3rem}
 .r .tm small{display:flex;align-items:center;justify-content:flex-end;gap:.2rem;padding-right:.5rem;min-width:0;font-size:1.4rem;color:var(--dim);font-weight:500}
-/* rule R112/R113: one small line icon per row status, in place of the status words; the plain words are in
+/* one small line icon per row status, in place of the status words; the plain words are in
    its tooltip (hover, focus or tap) and in the key. Still states are static; active states loop slowly (transform or
    opacity only, 1.6-2.4 s); reduced motion and the key show the static form */
 .si{display:inline-grid;place-items:center;flex:none;width:2.2rem;height:2.2rem;border-radius:.5rem;vertical-align:middle;cursor:help;line-height:0}
 .si:hover{background:#ffffff12}
 .si:focus-visible{outline:.25rem solid var(--ring);outline-offset:0}
 .si svg,.kc .ks svg.ic,.foot svg.ic{width:1.55rem;height:1.55rem;fill:none;stroke:currentColor;stroke-width:2.1;--sw:2.1;stroke-linecap:round;stroke-linejoin:round;overflow:visible}
-/* rule R114/R115: each active state has its own small SVG motion, adapted from MIT/ISC sources (see
+/* each active state has its own small SVG motion, adapted from MIT/ISC sources (see
    THIRD-PARTY-ICONS.md) and drawn again on one 24 grid, stroke 2.1, page colours. Only transform, opacity and
    stroke-dashoffset move. The rest pose (no animation) is the static form: reduced motion, the key, a still state. */
 .si svg *{transform-box:view-box}
@@ -312,7 +343,7 @@ body.nolabels .leg{display:none}
 svg .op{transform:scale(var(--k));stroke-width:calc(var(--sw,2.1) * 1px / var(--k))}
 .dense .r .tm .si{height:2.2rem}
 .dense .r .tm .si svg{width:1.8rem;height:1.8rem}
-/* Active states, waiting and late animate. Queued, held and result states stay still. test_icons32.py pins it. */
+/* Active states, waiting and late animate. Queued, held and result states stay still. */
 .ia-culprit .bl{animation:ic-bl 4s cubic-bezier(.65,0,.35,1) infinite}@keyframes ic-bl{0%,22%{transform:translateX(0)}32%,92%{transform:translateX(10.2px)}100%{transform:translateX(0)}}
 .ia-culprit .br{animation:ic-br 4s cubic-bezier(.65,0,.35,1) infinite}@keyframes ic-br{0%,45%{transform:translateX(0)}55%,92%{transform:translateX(-5.8px)}100%{transform:translateX(0)}}
 .ia-culprit .d1{animation:ic-d1 4s ease infinite}@keyframes ic-d1{0%,24%{opacity:1}32%,92%{opacity:.22}100%{opacity:1}}
@@ -347,7 +378,7 @@ svg .op{transform:scale(var(--k));stroke-width:calc(var(--sw,2.1) * 1px / var(--
 .ia-merging .ln{animation:ic-zip .9s linear infinite}@keyframes ic-zip{to{stroke-dashoffset:-7}}
 .ia-deploying .rk{animation:ic-shake .22s linear infinite alternate}@keyframes ic-shake{from{transform:translate(-.3px,0)}to{transform:translate(.3px,-.3px)}}
 .ia-deploying .fl{transform-origin:12px 19.4px;animation:ic-flame .22s ease-in-out infinite alternate}@keyframes ic-flame{from{transform:scaleY(.55);opacity:.6}to{transform:scaleY(1.15);opacity:1}}
-/* rule R094: building is the stacking blocks: blocks drop in one by one into a small stack, then clear */
+/* building is the stacking blocks: blocks drop in one by one into a small stack, then clear */
 .ia-building .bk0{animation:ic-bk0 2.8s cubic-bezier(.5,0,.75,0) infinite}@keyframes ic-bk0{0%,0%{transform:translateY(-6px);opacity:0}14%,86%{transform:translateY(0);opacity:1}100%{transform:translateY(0);opacity:0}}.ia-building .bk1{animation:ic-bk1 2.8s cubic-bezier(.5,0,.75,0) infinite}@keyframes ic-bk1{0%,18%{transform:translateY(-6px);opacity:0}32%,86%{transform:translateY(0);opacity:1}100%{transform:translateY(0);opacity:0}}.ia-building .bk2{animation:ic-bk2 2.8s cubic-bezier(.5,0,.75,0) infinite}@keyframes ic-bk2{0%,36%{transform:translateY(-6px);opacity:0}50%,86%{transform:translateY(0);opacity:1}100%{transform:translateY(0);opacity:0}}
 .ia-copying .cp{animation:ic-copy 2.2s cubic-bezier(.4,0,.2,1) infinite}@keyframes ic-copy{0%{transform:translate(-6px,-6px);opacity:0}45%,82%{transform:translate(0,0);opacity:1}100%{transform:translate(0,0);opacity:0}}
 .ia-rwait .dt{animation:ic-dots 1.5s linear infinite}
@@ -360,21 +391,19 @@ svg .op{transform:scale(var(--k));stroke-width:calc(var(--sw,2.1) * 1px / var(--
 #tip{position:fixed;left:0;top:0;z-index:60;max-width:min(40rem,calc(100vw - 1.6rem));background:#2a2d35;border:1px solid #3d414c;color:var(--txt);font-size:1.5rem;line-height:1.35;padding:.6rem .9rem;border-radius:.7rem;box-shadow:0 .6rem 2rem #000b;pointer-events:none;white-space:normal}
 #tip[hidden]{display:none}
 #tip b{font-weight:650}
-.r.late .tm,.r.late .tm small{color:var(--acc)}
-.r.slow .tm,.r.slow .tm small{color:var(--warn)}
+.r.late .tm,.r.late .tm small,.r.slow .tm,.r.slow .tm small{color:var(--tier)}
 .r.qrow .lb{color:var(--dim)}
 .r.qrow .ticks{display:flex;justify-content:flex-end;gap:.2rem;height:100%;align-items:center;overflow:hidden}
 .r.qrow .ticks i{flex:none;width:.5rem;height:70%;border-radius:.1rem;opacity:.7}
-.r.qrow .ticks i.l{outline:.15rem solid var(--acc)}
-.r.qrow .ticks i.s{outline:.15rem solid var(--warn)}
+.r.qrow .ticks i.late,.r.qrow .ticks i.slow{outline:.15rem solid var(--tier)}
 .note{font-size:1.7rem;color:var(--dim);padding:.2rem 0}
 .note b{color:var(--txt);font-size:2.2rem}
 .note .acc{color:var(--acc)}
-.note .warn,.gh .c.warn,.gh .c.warn b{color:var(--warn)}
+.note .warn{color:var(--warn)}.gh .c.slow,.gh .c.slow b{color:var(--slow)}
 .gh .c.acc,.gh .c.acc b{color:var(--acc)}
 .foot{display:flex;gap:2.2rem;color:var(--dim);font-size:1.5rem;align-items:center;flex-wrap:wrap;flex:none}
 .foot i{display:inline-block;width:2.4rem;height:1.2rem;border-radius:.2rem;margin-right:.5rem;vertical-align:-.1rem}
-.foot .acc{color:var(--acc)}.foot .warn{color:var(--warn)}
+.foot .acc{color:var(--acc)}.foot .slow{color:var(--slow)}
 .hostrow{display:grid;grid-template-columns:repeat(var(--hn,6),1fr);gap:1.2rem;flex:none}
 .hc{background:var(--card);border:1px solid var(--line);border-radius:1rem;padding:.7rem 1.1rem;cursor:pointer;min-width:0}
 .hc .t{display:flex;justify-content:space-between;align-items:baseline;gap:.8rem}
@@ -391,6 +420,8 @@ svg .op{transform:scale(var(--k));stroke-width:calc(var(--sw,2.1) * 1px / var(--
 #ghosts .r{position:fixed;margin:0}
 /* ---- panel ---- */
 .host-job-link{color:inherit;min-width:0;text-decoration:underline;text-underline-offset:.2em}
+.rvk{display:inline-flex;vertical-align:-.25rem;color:var(--dim)}
+.rvk:hover,.rvk:focus-visible{color:var(--txt)}
 #pBody .job-target{outline:2px solid var(--c);outline-offset:-2px;background:rgb(255 255 255 / 0.06)}
 #panel{position:fixed;top:0;right:0;bottom:0;width:min(52vw,100rem);background:rgb(18 19 24);border-left:1px solid #2b2e36;z-index:30;display:none;flex-direction:column;box-shadow:-2rem 0 6rem #0009;--lab:34rem;--tim:calc(var(--icw) + 7rem);--icw:7.6rem;--tick:25%;--rh:2.9rem}
 #panel.on{display:flex}
@@ -398,11 +429,11 @@ svg .op{transform:scale(var(--k));stroke-width:calc(var(--sw,2.1) * 1px / var(--
 #panel .ph h2{margin:0;font-size:3rem;font-weight:700;margin-right:auto}
 #panel .ph .c{font-size:1.8rem;color:var(--dim)}
 #panel .ph .c b{font-size:3.2rem;color:var(--txt);margin-right:.4rem}
-#panel .ph .c.acc,#panel .ph .c.acc b{color:var(--acc)}#panel .ph .c.warn,#panel .ph .c.warn b{color:var(--warn)}
+#panel .ph .c.acc,#panel .ph .c.acc b{color:var(--acc)}#panel .ph .c.slow,#panel .ph .c.slow b{color:var(--slow)}
 #panel .x{background:#2c3039;border:0;border-radius:.8rem;padding:.8rem 1.6rem;font-size:1.8rem;font-weight:600;cursor:pointer}
 #panel .pb{overflow:auto;padding:.4rem 2.4rem 8rem;flex:1}
-/* rule R118: the key. A small key button at the bottom right; a click opens a compact card; a second click or
-   Esc closes it. Closed by default. rule R119: three groups, one short plain line each: colours, marks, sections. */
+/* the key. A small key button at the bottom right; a click opens a compact card; a second click or
+   Esc closes it. Closed by default. Three groups, one short plain line each: colours, marks, sections. */
 #pKey{position:absolute;right:2rem;bottom:2rem;display:flex;flex-direction:column;align-items:flex-end;gap:1rem;z-index:3;pointer-events:none}
 #pKey>*{pointer-events:auto}
 .kb{width:5rem;height:5rem;border-radius:50%;border:1px solid #3a3e48;background:#1d2027;color:var(--dim);display:grid;place-items:center;cursor:pointer;box-shadow:0 .6rem 2rem #0009;padding:0}
@@ -445,12 +476,14 @@ button.mo:hover{color:var(--txt)}
 .foot .sg{display:inline-block;width:2.4rem;height:.8rem;border-radius:.2rem;margin-right:.5rem;vertical-align:.1rem}
 .rd{font-size:1.6rem;color:var(--dim);margin:.2rem 0 1rem;line-height:1.5}
 .rd b{color:var(--txt);font-weight:600}
-.rd .acc,.rt .acc{color:var(--acc)}.rd .warn,.rt .warn{color:var(--warn)}
+.rd .acc,.rt .acc{color:var(--acc)}.rd .warn,.rt .warn{color:var(--warn)}.rt .late,.rt .slow{color:var(--tier)}
 .rtw{overflow-x:auto}
 .rt{width:100%;border-collapse:collapse;font-size:1.5rem;margin:.4rem 0 1.2rem}
 .rt th,.rt td{padding:.35rem .7rem;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
 .rt th{color:var(--dim);font-weight:500}
 .rt td.n{text-align:right;font-variant-numeric:tabular-nums}
+.rt td.w{width:100%;white-space:normal;overflow-wrap:anywhere;color:var(--txt)}
+.rt code{font:1.4rem ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 /* paused (tab hidden) and reduced motion */
 body.paused *,body.paused *::after{animation-play-state:paused!important}
 @media (prefers-reduced-motion:reduce){*,*::after{animation:none!important;transition:none!important}.orb .wa{display:none}.orb .wg{opacity:.24}}
@@ -461,7 +494,6 @@ body.paused *,body.paused *::after{animation-play-state:paused!important}
   #bar{position:sticky;top:0;padding:.6rem;gap:.6rem 1.2rem}
   #brand{width:auto;max-width:100%;order:3;margin-left:auto;text-align:right}
   #brand h1{font-size:1.8rem}
-  #brand:not(.mach) #age{display:none}
   #tabs{order:1;width:100%;display:flex}
   #tabs button{flex:1;padding:1rem .4rem;font-size:1.9rem}
   #tabs button kbd{display:none}
@@ -478,11 +510,11 @@ body.paused *,body.paused *::after{animation-play-state:paused!important}
   .axis span[data-seconds="60"],.axis span[data-seconds="10800"]{display:none}
   main{position:static}
   .view{position:static}
-  #vM{height:calc(100vh - 12.6rem)}
+  #vM,#vG{height:calc(100vh - 12.6rem)}
   .sum{padding:1.4rem 1.4rem .4rem;gap:.6rem 2rem;white-space:normal}
   .sum .n b{font-size:3.6rem}
   .sum .bn{font-size:2.2rem}
-  .sum .fresh{display:block;width:100%;font-size:1.6rem;color:var(--dim)}
+  .sum .fresh.stale{width:100%;font-size:1.7rem}
   #vC .app{padding:1rem 1.4rem;overflow:visible}
   .stn{max-height:none}
   .rv{height:auto;min-height:0}
@@ -507,6 +539,8 @@ body.paused *,body.paused *::after{animation-play-state:paused!important}
   .ql .qm,.ql .qe{grid-column:1/-1}
   .r .lb{font-size:1.65rem}
   .r .lb .wh{display:none}
+  .r.paused.identified .lb .wh{display:block;white-space:normal;line-height:1.25}
+  .r.paused .lb .wh .psince,.r.paused .lb .wh .pmeta{display:none}
   .hostrow{grid-template-columns:1fr 1fr}
   #vA svg{display:none}
   .leg{display:none}
@@ -537,8 +571,8 @@ body.paused *,body.paused *::after{animation-play-state:paused!important}
   .vs .sq{display:flex;flex-wrap:wrap;gap:.3rem;margin-top:.6rem}
   .vs .sq i{width:1.1rem;height:1.1rem;border-radius:.2rem}
   .vs .sq i.w{opacity:.45}
-  .vs .sq i.l{opacity:.8;outline:.2rem solid var(--acc);outline-offset:-.2rem}
-  .vs .sq i.s{outline:.2rem solid var(--warn);outline-offset:-.2rem}
+  .vs .sq i.late,.vs .sq i.slow{outline:.2rem solid var(--tier);outline-offset:-.2rem}
+  .vs .sq i.w.late,.vs .sq i.w.slow{opacity:.8}
   .vs .sq i[title="Hotfix"]{text-align:center;color:#b9f469;font:700 1rem/1.1rem system-ui;text-shadow:0 0 2px rgb(17 17 17)}
   .vs .pls{display:flex;flex-wrap:wrap;gap:.4rem;margin:.6rem 0 .2rem}
   .vs .pls em{font-style:normal;font-size:1.5rem;font-weight:700;color:#fff;border:.2rem solid var(--c);border-radius:1.2rem;padding:.1rem .7rem}
@@ -571,6 +605,7 @@ body.paused *,body.paused *::after{animation-play-state:paused!important}
     <button role="tab" data-tab="machines"><kbd>1</kbd><span>Machines</span></button>
     <button role="tab" data-tab="factory"><kbd>2</kbd><span>Factory</span></button>
     <button role="tab" data-tab="river"><kbd>3</kbd><span>Time river</span></button>
+    <button role="tab" data-tab="gate" title="PR gate checks, pass rate, time to verdict and unstable tests"><kbd>4</kbd><span>Gate</span></button>
   </nav>
   <div id="opts">
     <div class="og" data-for="machines" id="ogMode"><span>View</span><div class="seg" role="group" aria-label="Machines view" data-opt="mode"><button data-v="min">Minimal</button><button data-v="max">Detailed</button></div></div>
@@ -585,6 +620,7 @@ body.paused *,body.paused *::after{animation-play-state:paused!important}
 <section class="view" id="vM"></section>
 <section class="view" id="vA"><div class="sum" id="aSum"></div><svg id="aSvg" viewBox="0 0 1920 900" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Factory floor"></svg><div class="leg" id="aLeg"></div><div id="aList"></div></section>
 <section class="view" id="vC"><div class="sum" id="cSum"></div><div class="app" id="cApp"></div></section>
+<section class="view" id="vG"></section>
 </main>
 <div id="ghosts" aria-hidden="true"></div>
 <aside id="panel" role="dialog" aria-modal="true" aria-labelledby="pTitle"><div class="ph" id="pHead"></div><div class="pb" id="pBody"></div><div id="pKey"><div id="pKeyCard" class="kc" role="region" aria-label="Key: how to read this panel" hidden></div><button id="pKeyBtn" class="kb" type="button" aria-expanded="false" aria-controls="pKeyCard" aria-label="Key: how to read this panel" title="Key"></button></div></aside>
@@ -604,8 +640,11 @@ const CLOCK = /*@CLOCK*/{"zone":"UTC","label":"UTC"};
 const LC = { other: '#8a909c' };
 const LN = { other: 'Other' };
 for (const {id, name, color} of PROJECTS) { LN[id] = name; LC[id] = color; }
-const ACC = '#ff5e57', WARN = '#f5b83d';   // late = red, slow = amber
-const MAXMOVE = 60;                       // moving elements at one time; above that, plain transitions
+const ACC = '#ff5e57', WARN = '#f5b83d';
+const TIER_GLOW = { slow: { body: '#f7b84a', core: '#ffe1a6', strength: .9 },
+  late: { body: '#ff6f5e', core: '#ffc0b0', strength: 1 } };
+const CRATE_DEPTH = .85;
+const MAXMOVE = 60;                       // moving elements at one time; above that, a big correction
 const PHONE = () => matchMedia('(max-width:760px)').matches;
 const RM = matchMedia('(prefers-reduced-motion: reduce)');
 const motion = () => !RM.matches && !document.hidden;
@@ -627,9 +666,6 @@ function fmtMS(s) {
   if (s < 120) return s + ' s';
   return Math.floor(s / 60) + ' m' + (s % 60 ? ' ' + (s % 60) + ' s' : '');
 }
-function lateDetail(wait, due) {
-  return `waited ${fmtMS(wait)} of open time, over ${LATE().factor}× its ${fmtMS(due)} start target`;
-}
 function fmtS(s) {
   if (s == null) return '—';
   s = Math.max(0, Math.round(s));
@@ -641,11 +677,44 @@ function fmtS(s) {
   if (d >= 10000) return '10k+d';
   return d < 100 ? d + 'd' + String(h % 24).padStart(2, '0') : d + 'd';
 }
-const isLate = j => j.state === 'waiting' && j.late === true;
-const LATE = () => F.late_rule || { factor: 4, min_s: 300 };   // the server's own late rule (shape.LATE_FACTOR, LATE_MIN_S)
-const isSlow = (j, ran = j.ran_s) =>
-  j.state === 'running' && !j.paused && !j.pseudo && j.usual_s > 0 && ran - (j.paused_s || 0) > 2 * j.usual_s;
-const PAUSE_TIP = 'paused (owner hotfix window)';
+const tier = (t, base) => ((F.tiers || []).find(([, k, min]) => t > k * base && t >= min) || [''])[0];
+const tierOf = (j, ran = j.ran_s + (j.paused ? 0 : dataAge() || 0)) => {
+  if (j.state === 'waiting') return j.late === true ? 'late' : j.slow === true ? 'slow' : '';
+  if (j.state !== 'running' || j.paused || j.pseudo) return '';
+  if (j.idle_s >= 600) return 'late';
+  const active = Math.max(0, ran - (j.paused_s || 0));
+  if (j.limit_s > 0 && active > j.limit_s) return 'late';
+  return j.usual_s > 0 ? tier(active, j.usual_s) : '';
+};
+const tierCount = (jobs, name) => jobs.filter(j => tierOf(j) === name).length;
+const tierCounts = (late, slow) => (late ? `<span class="c acc"><b>${late}</b>late</span>` : '') + (slow ? `<span class="c slow"><b>${slow}</b>slow</span>` : '');
+const tierRow = name => (F.tiers || []).find(([n]) => n === name) || [];
+const tierWords = name => { const [, k, min] = tierRow(name); return `over ${k}× the usual time` + (min ? ` and at least ${fmt(min)}` : ''); };
+const tierHelp = name => `${name} = ${tierWords(name)} · usual time: the lane's start target for a wait (time with all eligible hosts closed does not count), the usual time of the same command or the run's own limit for a run`;
+const tierDetail = (j, name) => {
+  if (j.state === 'waiting') return `waited ${fmtMS((j.active_wait_s ?? j.waited_s) + (dataAge() || 0))} of open time, over ${tierRow(name)[1]}× its ${fmtMS(j.due_s)} start target`;
+  if (j.idle_s >= 600) return `idle ${fmtS(j.idle_s)} (almost no CPU)`;
+  const active = Math.max(0, (j.ran_s || 0) + (j.paused ? 0 : dataAge() || 0) - (j.paused_s || 0));
+  if (j.limit_s > 0 && active > j.limit_s) return `running past its ${fmtMS(j.limit_s)} limit`;
+  return `running over ${tierRow(name)[1]}× its usual ~${fmtS(j.usual_s)}`;
+};
+const PAUSE_TIP = 'Paused';
+function pauseInfo(j) {
+  if (j.wait_paused) return 'all eligible hosts are closed';
+  if (!j.paused) return '';
+  if (j.paused_since == null && !j.pause_reason && j.pause_until == null) return PAUSE_TIP;
+  return ['paused' + (j.paused_since != null ? ' since\u00a0' + hm(j.paused_since) : ''),
+    j.pause_reason, j.pause_until != null ? 'until\u00a0' + hm(j.pause_until) : ''].filter(Boolean).join(' · ');
+}
+function pauseRowHtml(j) {
+  if (!j.paused || (j.paused_since == null && !j.pause_reason && j.pause_until == null)) return '';
+  if (j.pause_until != null) {
+    const since = j.paused_since != null ? `<span class="psince"> since\u00a0${hm(j.paused_since)} ·</span>` : '';
+    const parts = [`paused${since} until\u00a0${hm(j.pause_until)}`, j.pause_reason ? esc(j.pause_reason) : ''].filter(Boolean);
+    return `<span class="ps">${parts.join(' · ')}</span>`;
+  }
+  return `<span class="ps">${esc(pauseInfo(j))}</span>`;
+}
 const ST = () => Object.fromEntries(F.stations.map(s => [s.id, s]));
 const PROJECT_PREFS = 'cif-projects';
 function projectSelection() {
@@ -754,11 +823,11 @@ function stationJobs(st) {
   let wait = all.filter(j => j.state === 'waiting');
   let held = [];
   if (st === 'landing') { const l = landJobs(); run = [...nowJobs(), ...l.act, ...run]; wait = [...l.wait, ...wait]; held = l.held; }
-  if (st === 'work') run = [...ipJobs(), ...run];
+  if (st === 'work') { const ip = ipJobs(); run = [...ip.filter(j => j.state === 'running'), ...run]; wait = [...ip.filter(j => j.state === 'waiting'), ...wait]; }
   run.sort(jobOrder); wait.sort(jobOrder); held.sort(jobOrder);   // longest in the phase on top
   if (st === 'batch') wait = batchQueueOrder(wait, F.merge_batch);
-  const paused = run.filter(j => j.paused).length;
-  return { run, running: run.length - paused, paused, wait, held, late: wait.filter(isLate).length, slow: run.filter(j => isSlow(j)).length };
+  const paused = run.filter(j => j.paused).length, timed = [...run, ...wait];
+  return { run, running: run.length - paused, paused, wait, held, late: tierCount(timed, 'late'), slow: tierCount(timed, 'slow') };
 }
 // "run" is "in gate" at the landing station (the land tool's active requests)
 const runWord = st => st === 'landing' ? 'in gate' : 'run';
@@ -767,7 +836,7 @@ const runWord = st => st === 'landing' ? 'in gate' : 'run';
 const RLINES = () => (F.reds && F.reds.lines) || {};
 const redsOpen = () => batchProjects().flatMap(({id}) => RLINES()[id]?.open || []);
 // the server's clock now: its serve time plus the time since the fetch, so a snapshot the build loop could not replace
-// keeps ageing (audit F1); a fixture without served_at was served when it was built
+// keeps ageing; a fixture without served_at was served when it was built
 const nowS = () => (F.served_at ?? F.built_at) + (Date.now() - gotAt) / 1000;
 const DATE_FORMAT = new Intl.DateTimeFormat('en-GB', { timeZone: CLOCK.zone, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const dateTime = t => t ? DATE_FORMAT.format(new Date(t * 1000)) : '—';
@@ -776,7 +845,7 @@ function bisectText(r, short) {
   if (b.state == null) return 'bisect: no data';
   if (b.state === 'none') return 'no bisect';
   if (b.state === 'queued') return 'bisect queued';
-  if (b.state === 'running') return `bisect running ${fmt(b.ran_s)}` + (!short && b.window ? ` · ${b.window} commits to search` : '') + (r.slow ? ' · slow !' : '');
+  if (b.state === 'running') return `bisect running ${fmt(b.ran_s)}` + (!short && b.window ? ` · ${b.window} commits to search` : '') + (r.slow ? ' · slow' : '');
   return 'bisect done: ' + (b.outcome || 'no data');
 }
 function culpritText(r) {
@@ -791,7 +860,7 @@ function revertText(r) {
   if (v.state === 'already green') return 'no revert: main already green';
   return 'revert ' + (v.ref ? v.ref + ' ' : '') + v.state;
 }
-// rule R139: WHO and WHAT of a red (server: reds.story): the culprit and its title, where it is on the return path in
+// WHO and WHAT of a red (server: reds.story): the culprit and its title, where it is on the return path in
 // plain words, and the failing test files (the first 3, then +N)
 const cut = (s, n) => s && s.length > n ? s.slice(0, n - 1) + '…' : s;
 const redPath = r => (r.story || {}).path || (r.age_s != null ? `red ${fmt(r.age_s)} · ` : '') + bisectText(r, 1);
@@ -799,7 +868,7 @@ const redWho = (r, n = 90) => { const s = r.story || {}; return `${LN[r.line]} $
 const redWhat = r => [redPath(r), (r.story || {}).tests].filter(Boolean).join(' · ');
 const redOpen = r => r.open !== false;
 const redFixed = r => !redOpen(r) && /green again|fix landed|reverted/.test(redPath(r));
-// rule R140: under Revert, one line per open red and nothing else:
+// under Revert, one line per open red and nothing else:
 // "<Project> red <time> · <what happens now>", the second part one of: bisecting, culprit #N · reverting,
 // culprit #N · revert stopped: <why> (accent: a person decides), culprit #N · fix landing. Details go to the drawers.
 function floorRed(r) {   // -> {text, stop, tip}
@@ -827,11 +896,10 @@ function groupsNote() {  // land groups gate together: their member lists
 // word in the right column (green = passed or landed, red = red or refused, amber = slow or flaky, stripes = waiting).
 // Steps inside a phase (a revert case) are small marks, counted back from the bar's end like the bar itself.
 const GOOD = '#4cc38a';
-const RUNURL = /*@RUN_URL*/{};
-const INFRA = '#9aa0ab';   // rule R120: a red the kit or land tool calls not a code fault
-// rule R118: every explanation of a panel goes into its key (the key button at the bottom right); the panel
+const INFRA = '#9aa0ab';   // a red the kit or land tool calls not a code fault
+// every explanation of a panel goes into its key (the key button at the bottom right); the panel
 // itself shows the title, the counter, the bars and one short status per row.
-// rule R119: the key is for a reader who does not know the tool. One short plain line per item, in three
+// the key is for a reader who does not know the tool. One short plain line per item, in three
 // groups: colours {c, t}, then marks {m, t}, then the panel's sections {s, t}. Panel code adds an item only when the panel
 // shows that colour, mark or section (phaseRow and row add their own colours and marks). No data sources or ages here.
 let PK = [], PKP = [];
@@ -841,19 +909,20 @@ const KC = {   // colours, in key order
   bar: () => ({ r: 1, c: swB('#8a909c', 'bar'), t: 'Bar: time in this step. It grows until the step ends.' }),
   line: () => ({ r: 2, c: legendLines().map(l => swB(LC[l], 'dot')).join(' '), t: 'Bar colour: ' + legendLines().map(l => LN[l]).join(', ') }),
   wait: () => ({ r: 3, c: swB(stripe('#8a909c'), 'bar'), t: 'Stripes: waiting.' }),
+  ag: () => ({ r: 3, c: swB('', 'bar ag'), t: 'Tinted stripes with an end cap: an agent runs it in place.' }),
   good: () => ({ r: 4, c: swB(GOOD, 'cap'), t: 'Green end: passed or landed.' }),
   red: () => ({ r: 5, c: swB(ACC, 'cap'), t: 'Red end: tests failed or the PR was refused.' }),
-  warn: () => ({ r: 6, c: swB(WARN, 'cap'), t: 'Amber end: slow, held, or a flaky test.' }),
+  warn: () => ({ r: 6, c: swB(WARN, 'cap'), t: 'Amber end: held or a flaky test.' }),
   infra: () => ({ r: 7, c: swB(INFRA, 'cap'), t: 'Grey end: a test machine problem, not a code fault.' }) };
 const KM = {   // marks, in key order
   red: () => ({ r: 4, m: swB(ACC, 'mk'), t: 'Red tick: tests failed on main.' }),
   bisect: () => ({ r: 5, m: swB('#e9ebef', 'mk'), t: 'White tick: search for the cause started.' }),
   revert_landed: () => ({ r: 6, m: swB(WARN, 'mk'), t: 'Amber tick: the change was undone.' }),
   sent_back: () => ({ r: 7, m: swB('#9aa0ab', 'mk'), t: 'Grey tick: sent back to its agent.' }) };
-// rule R112/R113: status icons. id -> {w: plain words (tooltip and key), c: colour, p: 24 x 24 line drawing,
+// status icons. id -> {w: plain words (tooltip and key), c: colour, p: 24 x 24 line drawing,
 // t: key meaning, a: loop class of an active state (none: a still state, static)}. The row shows the icon only.
-// rule R088: the owner's picks from the icon showcase; drawings from Lucide (ISC, (c) Lucide Icons and
-// Contributors), SVG Spinners (MIT, (c) Utkarsh Verma; rwait dots) or drawn for this page. test_icons32.py pins the motion rule.
+// Drawings from Lucide (ISC, (c) Lucide Icons and
+// Contributors), SVG Spinners (MIT, (c) Utkarsh Verma; rwait dots) or drawn for this page.
 // Sources, changes and the full notices: THIRD-PARTY-ICONS.md next to this page.
 const TXTC = '#e9ebef', DIMC = '#8a909c';
 const SI = {
@@ -871,9 +940,9 @@ const SI = {
   copying: { w: 'Copying', c: TXTC, a: 'ia-copying', t: 'files or caches are copied now.', p: '<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/><rect class="cp" x="8" y="8" width="14" height="14" rx="2"/>' },
   gate: { w: 'In gate', c: TXTC, a: 'ia-gate', t: 'its landing check runs now.', p: '<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path class="sl" d="M7 12h10"/>' },
   waiting: { w: 'Waiting', c: DIMC, a: 'ia-waiting', t: 'waits to start.', p: '<g class="hg"><path d="M5 22h14M5 2h14"/><path d="M17 22v-4.17a2 2 0 0 0-.59-1.42L12 12l-4.41 4.41A2 2 0 0 0 7 17.83V22M7 2v4.17a2 2 0 0 0 .59 1.42L12 12l4.41-4.41A2 2 0 0 0 17 6.17V2"/><path class="st" d="M8.2 4.2h7.6v1.9L12 9.9 8.2 6.1z" fill="currentColor" stroke="none" fill-opacity=".75"/><path class="ss" d="M12 11.2V19.6" stroke-width="1.3" stroke-dasharray="1.2 1.6"/><path class="sb" d="M8.2 19.8h7.6v-1.9L12 14.1l-3.8 3.8z" fill="currentColor" stroke="none" fill-opacity=".75"/></g>' },
-  late: { w: 'Late', c: ACC, a: 'ia-late', t: 'waits much longer than usual to start.', p: '<g class="ck"><circle cx="12" cy="13" r="8"/><path d="M12 9v4.5M12 17h.01M4.5 3.5 2 6M19.5 3.5 22 6"/></g><path class="rl" d="M1 11.5h1.6M21.4 11.5H23M1.6 16.5l1.4-.6M22.4 16.5l-1.4-.6" stroke-width="1.6"/>' },
-  slow: { w: 'Slow', c: WARN, a: 'ia-slow', t: 'runs much longer than usual.', p: '<circle cx="12" cy="12" r="10"/><path class="hh" d="M12 12 15.5 14"/><path class="mh" d="M12 12V5.2"/><circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none"/>' },
-  paused: { w: 'Paused', c: DIMC, t: 'owner hotfix window.', p: '<path d="M5 4h4v16H5zM15 4h4v16h-4z" fill="currentColor" stroke="none"/>' },
+  late: { w: 'Late', c: ACC, a: 'ia-late', get t() { return tierWords('late') + '. A red: no search or no owner in time.'; }, p: '<g class="ck"><circle cx="12" cy="13" r="8"/><path d="M12 9v4.5M12 17h.01M4.5 3.5 2 6M19.5 3.5 22 6"/></g><path class="rl" d="M1 11.5h1.6M21.4 11.5H23M1.6 16.5l1.4-.6M22.4 16.5l-1.4-.6" stroke-width="1.6"/>' },
+  slow: { w: 'Slow', c: 'var(--slow)', a: 'ia-slow', get t() { return tierWords('slow') + '.'; }, p: '<circle cx="12" cy="12" r="10"/><path class="hh" d="M12 12 15.5 14"/><path class="mh" d="M12 12V5.2"/><circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none"/>' },
+  paused: { w: 'Paused', c: DIMC, t: 'The job is on hold.', p: '<path d="M5 4h4v16H5zM15 4h4v16h-4z" fill="currentColor" stroke="none"/>' },
   held: { w: 'Held', c: WARN, t: 'the landing tool holds it back for now.', p: '<path d="M9 5v14M15 5v14"/>' },
   landed: { w: 'Landed', c: GOOD, t: 'merged into main.', p: '<circle cx="6" cy="5" r="2.4"/><circle cx="6" cy="19" r="2.4"/><circle cx="18" cy="12" r="2.4"/><path d="M6 7.4v9.2M6 8.5c0 3.5 3.5 3.5 9.6 3.5"/>' },
   green: { w: 'Passed', c: GOOD, t: 'the tests passed.', p: '<circle cx="12" cy="12" r="9"/><path d="m8 12.4 2.8 2.8L16.2 9.4"/>' },
@@ -893,9 +962,22 @@ const SI = {
   probe: { w: 'Probe failing', c: WARN, t: 'online; a probe fails or its stats agent is silent.', p: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>' },
   offline: { w: 'Offline', c: ACC, t: 'no report from the machine.', p: '<path d="m3 3 18 18"/><path d="M8.7 16.3a4.8 4.8 0 0 1 6.6 0M5.2 12.8a9.8 9.8 0 0 1 4.6-2.5M18.8 12.8a9.8 9.8 0 0 0-2.1-1.6M2 9.3a14.6 14.6 0 0 1 4-2.6M22 9.3A14.6 14.6 0 0 0 10.6 5.6M12 20h.01"/>' } };
 const SIK = Object.keys(SI);
+const NEED = {
+  mac: { w: 'needs macOS', p: '<path d="M12 6.5V3a1 1 0 0 1 1-1"/><path d="M18.24 21A15 15 0 0 0 22 11a6 6 0 0 0-10-4.47A6 6 0 0 0 2 11a15.1 15.1 0 0 0 3.76 10 3 3 0 0 0 3.65.65 5.5 5.5 0 0 1 5.18 0 3 3 0 0 0 3.65-.65"/>' },
+  docker: { w: 'needs Docker/services', p: '<path d="M22 7.7c0-.6-.4-1.2-.8-1.5l-6.3-3.9a1.72 1.72 0 0 0-1.7 0l-10.3 6c-.5.2-.9.8-.9 1.4v6.6c0 .5.4 1.2.8 1.5l6.3 3.9a1.72 1.72 0 0 0 1.7 0l10.3-6c.5-.3.9-1 .9-1.5Z"/><path d="M10 21.9V14L2.1 9.1M10 14l11.9-6.9M14 19.8v-8.1M18 17.5V9.4"/>' },
+  browser: { w: 'needs browser', p: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20M6 4v5M10 4v5"/>' },
+  heavy: { w: 'offloaded: heavy CPU/duration', p: '<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>' },
+  spill: { w: 'spilled: hosts busy, sent to overflow', p: '<path d="M21 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h6"/><path d="m21 3-9 9M15 3h6v6"/>' },
+  inplace: { w: 'in place on agent host', p: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><circle cx="12" cy="12" r="2"/><path d="M12 14v3"/>' } };
+const NEEDK = Object.keys(NEED);
+const needsOf = j => (j.needs || []).filter(n => NEED[n]);
+const needSvg = n => `<svg class="nd" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${NEED[n].p}</svg>`;
+const needIcons = (j, more = '') => { const ns = needsOf(j);
+  ns.forEach(n => kAdd({ r: 90 + NEEDK.indexOf(n), i: `<span style="color:#b4b9c3">${needSvg(n)}</span>`, t: `<b>${NEED[n].w}</b>` }));
+  return ns.length || more ? `<span class="nd">${ns.map(n => `<span role="img" aria-label="${NEED[n].w}" title="${NEED[n].w}">${needSvg(n)}</span>`).join('')}${more}</span>` : ''; };
 const IAD = { 'ia-culprit': 4, 'ia-running': 1.2, 'ia-slow': 19.2, 'ia-waiting': 6, 'ia-late': 2.4, 'ia-gate': 2, 'ia-back': 2.2, 'ia-rwait': 1.5,
   'ia-batch': 3, 'ia-merging': .9, 'ia-deploying': .22, 'ia-building': 2.8, 'ia-copying': 2.2 };   // loop length (s), as in the CSS
-// rule R093: every status icon has the same optical size as late and building (the owner's reference).
+// every status icon has the same optical size as late and building.
 // Measured on the drawn ink, at rest and across the loop: the ink's RMS spread from its centre (round shapes count 6 %
 // bigger, so they come out a little smaller), matched to the mean of late and building; k within 0.8-1.15 and the
 // loop's ink kept inside the grid. [k, centre x, centre y]; icons within 3 % are not listed.
@@ -917,7 +999,7 @@ function sIc(id, detail, fk, color, word) {
 }
 // row words -> icon ids (a word with no icon stays a word)
 const WIC = { testing: 'running', running: 'running', waiting: 'waiting', green: 'green', passed: 'green', red: 'red', flaky: 'flaky', infra: 'infra', infrastructure: 'infra',
-  skipped: 'skipped', inherited: 'inherited', landed: 'landed', refused: 'refused', conflict: 'conflict', held: 'held', 'late !': 'late', 'slow !': 'slow',
+  skipped: 'skipped', inherited: 'inherited', landed: 'landed', refused: 'refused', conflict: 'conflict', held: 'held', late: 'late', slow: 'slow',
   reverted: 'back', 'lane retired': 'retired', shipped: 'shipped', fixed: 'fixed' };
 const wordIc = w => WIC[String(w || '').split(' ')[0]] || WIC[w] || null;
 const kCap = cap => { const k = { [GOOD]: 'good', [ACC]: 'red', [WARN]: 'warn', [INFRA]: 'infra' }[cap]; if (k) kAdd(KC[k]()); };
@@ -970,7 +1052,7 @@ function phaseRow(o) {
     `<div class="bars">${bar}</div><div class="tm">${icH ? `<small>${o.at && d != null ? `<span class="at">${hm(o.at)}</span>` : ''}${icH}</small>` : wordH}` +
     `<span class="d${o.at && d == null ? ' at' : ''}">${d != null ? fmtS(d) : o.at ? hm(o.at) : '—'}</span></div></div>`;
 }
-// rule R141: a long list opens 50 rows at a time. A click adds the next 50 below the rows on screen; after that,
+// a long list opens 50 rows at a time. A click adds the next 50 below the rows on screen; after that,
 // scrolling near the end adds the next 50 (the button is the sentinel). The count per list key survives the 5 s refresh.
 const PAGE_ROWS = 50;
 const SHOWN = new Map();   // list key -> rows opened beyond the first n: 50, 100, ...
@@ -995,10 +1077,10 @@ function watchMore(body) {   // after a render: the next 50 come in when an open
   }, { root: body, rootMargin: '0px 0px 600px 0px' });
   auto.forEach(b => moreSeen.observe(b));
 }
-// rule R121: ONE order in every list of bars: the longest time in the current phase on top, the newest at the
+// ONE order in every list of bars: the longest time in the current phase on top, the newest at the
 // bottom. Rows still in their phase come first as one block, finished rows after them, the same rule inside each block;
 // "+ N more" folds the bottom (newest) rows. Lists sort when they are drawn (each 5 s data refresh, or a click), never on the
-// 1 s bar tick, so rows do not jump while the owner reads.
+// 1 s bar tick, so rows do not jump while you read.
 const phDur = o => o.t0 ? Math.max(0, (o.t1 || nowS()) - o.t0) : -1;
 const phLive = o => o.t0 && !o.t1 ? 1 : 0;
 const phOrder = (p, q) => phLive(q) - phLive(p) || phDur(q) - phDur(p) || (p.t0 || 0) - (q.t0 || 0) || String(p.k || '').localeCompare(String(q.k || ''));
@@ -1009,19 +1091,19 @@ const jobOrder = (a, b) => jobPh(b) - jobPh(a) || String(keyOf(a)).localeCompare
 const byPhase = js => js.slice().sort(jobOrder);
 const phList = (key, rows, n = 8) => rows.length ? `<div class="rows">${axis()}${folded(key, rows, n)}</div>` : '';
 const runLink = (line, run) => {
-  const url = (F.run_urls || RUNURL)[line];
+  const url = (F.run_urls || {})[line];
   return url && /^\d+$/.test(String(run || '')) ? ` <a class="gl" href="${url}${run}" target="_blank" rel="noopener" title="GitHub run ${esc(run)}">run ↗</a>` : '';
 };
 const CAPC = { green: GOOD, red: ACC, flaky: WARN, infra: INFRA, infrastructure: INFRA, skipped: '#5d636e' };
 const WCAP = w => CAPC[w] || null;
-// rule R120: a red batch that is not a code fault shows as "infra" (grey), never as red. only the
+// a red batch that is not a code fault shows as "infra" (grey), never as red. only the
 // tool's own infra result decides it (server: reds.kit_not_code, reds.web_not_code); a red whose bisect could not
 // confirm a culprit (host-mismatch, ...) stays red with a small "unconfirmed" note (reds.unconfirmed) and stays open
 const NC = () => (F.reds && F.reds.not_code) || {};
 const ucWhy = (line, id, st) => st === 'red' && id ? (((F.reds && F.reds.unconfirmed) || {})[line] || {})[String(id)] || null : null;
 const ncWhy = (line, id) => id ? (NC()[line] || {})[String(id)] || null : null;
 const ncState = (line, id, st) => st === 'red' && ncWhy(line, id) ? 'infra' : st;
-// rule R120: a phase panel lists only what is in its phase now; finished rows go to its History fold below
+// a phase panel lists only what is in its phase now; finished rows go to its History fold below
 // the bars (closed by default, opened with a click, kept open across refreshes)
 function histFold(key, what, os, n = 20) {
   if (!os.length) return '';
@@ -1038,7 +1120,7 @@ function mergeHistoryX(seconds) {
 function mergeRows() {
   return (F.merge_history || []).filter(row => lineOK(row.line)).sort((a, b) => b.merged_at - a.merged_at);
 }
-// rule R141: a Merge row runs from the PR opened to the merge. Dim: before the land request (the author's time);
+// a Merge row runs from the PR opened to the merge. Dim: before the land request (the author's time);
 // solid: the time in Landing (request -> merged), the number on the right. No request time known: all dim, the total.
 function mergeRow({line, repo, pr, title, merged_at, opened_at, landing_at}) {
   const color = LC[line] || LC.other;
@@ -1129,7 +1211,7 @@ function backOpt(t, word) {
     tip: t.tip || [name, word + ' ' + hm(t.at), t.note].filter(Boolean).join(' · ') };
 }
 
-// rule R142: one list for Landing. One row per PR (its tests running or waiting), or per branch-head gate run; a test
+// one list for Landing. One row per PR (its tests running or waiting), or per branch-head gate run; a test
 // with neither keeps its own row. Longest in Landing on top.
 function landingEntries(jobs) {
   const entries = new Map();
@@ -1172,7 +1254,7 @@ function landingNow(run, wait, held) {
   kSec('In Landing now', 'one row per PR; stripes while its tests wait.');
   return `<div class="sec">In Landing now</div><div class="rows">${axis()}${entries.map(landingEntryRows).join('')}</div>`;
 }
-// rule R142: the landing requests that ended in the last hour, for every project with landing records
+// the landing requests that ended in the last hour, for every project with landing records
 const FINISHED_S = 3600;
 function finishedOpts() {
   const since = F.built_at - FINISHED_S, out = [];
@@ -1207,7 +1289,7 @@ function landingPanel() {
   const finished = finishedOpts(), shown = new Set(finished.map(o => o.k));
   let h = finishedPanel(finished);
   const back = (FL().tokens || []).filter(t => t.station === 'returned' && lineOK(t.line));
-  // rule R098: a revert that stood down (main already green, or a clash) is a return to its author,
+  // a revert that stood down (main already green, or a clash) is a return to its author,
   // not a refusal; only real refusals stay in their own section
   const down = t => t.tone && t.tone !== 'red';
   // a refusal already in Finished (red there, with its reason) gets no second row
@@ -1244,7 +1326,7 @@ function releasePanel() {
   kSec('Not shipped', 'landings after the live release.');
   return `<div class="sec">Not shipped</div>` + phList('rel', phRows(rows));
 }
-// the Revert station "back to author" (rule R123): both returns, apart. A batch culprit merged, so an undo
+// the Revert station "back to author": both returns, apart. A batch culprit merged, so an undo
 // commit landed; a Landing answer RED or CONFLICT never merged, so it has no undo commit.
 function backPanel() {
   const lb = (FL().tokens || []).filter(t => t.station === 'returned' && AGENT_BACK.includes(t.word) && lineOK(t.line));
@@ -1292,27 +1374,35 @@ function redOpt(r) {
   if (r.late) ics.push(['late', r.late_why || 'the search started late']); else if (r.slow) ics.push(['slow', 'the search runs much longer than usual']);
   return ({ k: 'red:' + r.line + r.batch, line: r.line, name: redWho(r), fullName: redWho(r, Infinity), where: redWhat(r), two: true, t0: r.red_at,
     t1: redOpen(r) ? null : r.closed_at || null, cap: redFixed(r) ? GOOD : null,
-    word: !redOpen(r) ? (redFixed(r) ? 'fixed' : 'closed') : r.late ? 'late !' : r.slow ? 'slow !' : 'still red', ics: redOpen(r) ? ics : null, un: redOpen(r) && r.unconfirmed || false,
+    word: !redOpen(r) ? (redFixed(r) ? 'fixed' : 'closed') : r.late ? 'late' : r.slow ? 'slow' : 'still red', ics: redOpen(r) ? ics : null, un: redOpen(r) && r.unconfirmed || false,
     marks: [{ id: 'bisect', at: b.started_at }, { id: 'revert_landed', at: v.landed_at }], tip: `${LN[r.line]} ${r.batch} · ${r.head || ''}${spec ? ' · ' + (r.failures || []).map(f => f[0]).join(', ') : ''} · ${bisectText(r)} · ${culpritText(r)} · ${revertText(r)}${(r.revert || {}).reason ? ' · ' + r.revert.reason : ''}${r.late_why ? ' · late: ' + r.late_why : ''}${r.unconfirmed ? ' · ' + r.unconfirmed : ''}` });
 }
 const redsNoCase = () => redsOpen().filter(r => !r.not_code && !EPS().some(e => r.culprit && e.culprit && e.culprit.sha === r.culprit.sha));
-const stillRed = () => [...redsNoCase().map(redOpt), ...casesOpen().map(caseOpt)];
-// why the page may not say a batch line's main is green although nothing is still red: its red source failed or has
-// not answered (null; a line with no red source has no key), or its newest verdict is red (audit F2, F3)
+function pendingOpt(f) {
+  const name = (LN[f.project] || f.project) + ' ' + (f.pr ? '#' + f.pr : String(f.culprit).slice(0, 7));
+  const where = f.revert ? 'revert #' + f.revert : 'manual review';
+  return { k: 'pending:' + f.project + f.culprit, line: f.project, name, where, two: true,
+    t0: Date.parse(f.at) / 1000 || null, word: 'unresolved', wordC: ACC, tip: name + ' unresolved · ' + where };
+}
+const stillRed = () => [...redsNoCase().map(redOpt), ...casesOpen().map(caseOpt),
+  ...(F.reds?.unresolved || []).filter(f => lineOK(f.project)).map(pendingOpt)];
+const retried = () => batchProjects().some(({id}) => F.verdicts?.[id]?.last?.result === 'flaky');
 function redDoubts() {
   const red = new Set(stillRed().map(r => r.line));
   return batchProjects().flatMap(({id}) => {
     const err = F.reds?.err?.[id];
     if (err || RLINES()[id] === null) return [`${esc(LN[id])}: red source ${err ? 'failed' : 'not read'}`];
-    return F.verdicts?.[id]?.last?.result === 'red' && !red.has(id) ? [`${esc(LN[id])}: last verdict red`] : [];
+    const verdict = F.verdicts?.[id];
+    if (verdict?.last?.result === 'red') return red.has(id) ? [] : [`${esc(LN[id])}: last verdict red`];
+    return verdict?.err ? [`${esc(LN[id])}: verdict unavailable`] : [];
   });
 }
 function redsBox() {
   const rows = stillRed(), n = rows.length, late = redsNoCase().filter(r => r.late).length;
   const err = Object.entries((F.reds && F.reds.err) || {}).filter(([l]) => lineOK(l)).map(([l, e]) => `${LN[l]}: ${esc(e)}`).join(' · ');
-  const head = `<div class="gh"><span class="n">Bisect and revert${n ? '' : '<small>quiet</small>'}</span><span class="c"><b class="${n ? '' : 'z'}">${n}</b>still red</span>` + (late ? `<span class="c acc"><b>${late}</b>late !</span>` : '') + `</div>`;
+  const head = `<div class="gh"><span class="n">Bisect and revert${n ? '' : '<small>quiet</small>'}</span><span class="c"><b class="${n ? '' : 'z'}">${n}</b>still red</span>` + tierCounts(late) + `</div>`;
   const doubts = n ? [] : redDoubts();
-  const body = n ? `<div class="rows">${phRows(rows).join('')}</div>` : `<div class="note">${!batchProjects().length ? '—' : doubts.length ? 'nothing still red that the page can see' : 'main is green: nothing still red'}</div>`;
+  const body = n ? `<div class="rows">${phRows(rows).join('')}</div>` : `<div class="note">${!batchProjects().length ? '—' : doubts.length ? 'nothing still red that the page can see' : retried() ? 'Passed on retry' : 'main is green: nothing still red'}</div>`;
   return `<div class="g" data-st="reds" tabindex="0" role="button" aria-label="${esc(`Bisect and revert: ${n} still red. Open the cases`)}">${head}${body}${err ? `<div class="note hint">${err}</div>` : ''}</div>`;
 }
 const handbacks = () => (F.reds?.handback || []).filter(f => lineOK(f.project));
@@ -1320,12 +1410,12 @@ const handbackRow = f => `<div class="rd"><span class="acc">▲ ${esc(f.label)}<
   `${f.pr ? '#' + esc(f.pr) : esc(String(f.culprit || '').slice(0, 7))} · batch ${esc(String(f.tip || '').slice(0, 7))}${f.error ? ' · ' + esc(f.error) : ''}</div>`;
 function redsPanel() {
   const rows = stillRed(), n = rows.length, late = redsNoCase().filter(r => r.late).length;
-  const head = `<h2 id="pTitle">Bisect and revert</h2><span class="c"><b>${n}</b>still red</span>` + (late ? `<span class="c acc"><b>${late}</b>late !</span>` : '') + FDOT;
+  const head = `<h2 id="pTitle">Bisect and revert</h2><span class="c"><b>${n}</b>still red</span>` + tierCounts(late) + FDOT;
   const errs = Object.entries(F.reds?.err || {}).filter(([l]) => lineOK(l)).map(([l, err]) => `<span class="acc">${esc(LN[l])}: ${esc(err)}</span>`);
   if (n) kSec('Still red', 'main fails because of this change. Bar: time since it landed.');
   let body = errs.length ? `<div class="note">${errs.join(' · ')}</div>` : '';
   body += handbacks().map(handbackRow).join('');
-  body += n ? phList('cases', phRows(rows), 12) : `<div class="note">${!batchProjects().length ? '—' : redDoubts().length ? redDoubts().join(' · ') : 'Main is green'}</div>`;
+  body += n ? phList('cases', phRows(rows), 12) : `<div class="note">${!batchProjects().length ? '—' : redDoubts().length ? redDoubts().join(' · ') : retried() ? 'Passed on retry' : 'Main is green'}</div>`;
   body += histFold('cases', 'cases that are fixed now', EPS().filter(e => !caseOpen(e)).map(caseOpt));
   body += backPanel();
   return { head, body };
@@ -1337,10 +1427,10 @@ function allKeys() {  // every job in the data now, shown or not (a job folded i
   [...l.wait, ...l.act, ...l.held, ...g.run, ...g.wait, ...nowJobs()].forEach(j => s.add(keyOf(j)));
   return s;
 }
-// bottleneck: station with the most late jobs (tie: more late seconds); none when nothing is late (same rule as the server)
+// bottleneck: station with the most late waiting jobs (tie: more late seconds); none when no waiting job is late
 function bottleneck() {
   const n = {}, s = {};
-  for (const j of jobsF()) if (isLate(j)) {
+  for (const j of jobsF()) if (j.state === 'waiting' && tierOf(j) === 'late') {
     const id = jobStation(j);
     n[id] = (n[id] || 0) + 1; s[id] = (s[id] || 0) + j.waited_s;
   }
@@ -1354,9 +1444,10 @@ function verdictText(line, html) {
   const v = F.verdicts[line];
   if (!v || !v.last) return html ? `<span>${esc((v && v.err) || 'no data yet')}</span>` : ((v && v.err) || 'no data yet');
   const l = v.last;
-  const word = l.result === 'green' ? '✓ green' : l.result === 'red' ? '✗ red' : esc(l.result);
+  const word = l.result === 'green' ? '✓ green' : l.result === 'red' ? '✗ red' : l.result === 'flaky' ? 'flaky · passed on retry' : esc(l.result);
   const at = l.ago_s != null && l.ago_s > 20 * 3600 ? dateTime(F.built_at - l.ago_s) : l.at;   // an old verdict shows its date
-  return html ? `<b class="${l.result === 'red' ? 'acc' : ''}">${word}</b> ${esc(at)}` : `${word} ${at}`;
+  const prefix = v.err ? 'last known ' : '';
+  return html ? `${prefix}<b class="${l.result === 'red' ? 'acc' : l.result === 'flaky' ? 'warn' : ''}">${word}</b> ${esc(at)}` : `${prefix}${word} ${at}`;
 }
 function verifiedText(line) {
   const v = F.verified?.[line];
@@ -1366,16 +1457,32 @@ function verifiedText(line) {
   return ` · <span title="${esc(tip)}">${v.n ? `verified ${v.n} behind${v.since ? ' · ' + fmtS(nowS() - v.since) : ''}` : 'verified = head'}</span>`;
 }
 function dataAge() { return F?.queue?.at ? nowS() - F.queue.at : null; }
-let machSummary = '';
+let machSummary = '', pollFailed = false;
+function queueCurrent() {
+  const a = dataAge();
+  return !pollFailed && !F?.build_err && F?.queue?.ok && !F.queue.err && !F.queue.bad_rows && Number.isFinite(a) && a >= 0 && a <= 30;
+}
 function freshText() {
   if (tab === 'machines' && machSummary) return { t: machSummary, stale: false };
   const a = dataAge();
-  if (a == null) return { t: 'queue data: no answer yet' + (F?.queue?.err ? ' (' + F.queue.err + ')' : ''), stale: true };
+  if (!Number.isFinite(a)) return { t: 'queue data: no answer yet' + (F?.queue?.err ? ' (' + F.queue.err + ')' : ''), stale: true };
+  if (a < 0) return { t: 'queue data: invalid time', stale: true };
   const s = Math.round(a);
-  return s > 30 ? { t: `queue data from ${F.queue.at_hms} (${s} s old) !`, stale: true } : { t: '', stale: false };
+  if (queueCurrent()) return { t: '', stale: false };
+  const from = F.queue.at_hms ? ' from ' + F.queue.at_hms : '';
+  return { t: `queue data${from} (${s} s old)`, stale: true };
 }
 function paintFresh() {
   const f = freshText();
+  // The last snapshot can expire while the next fetch is still pending.
+  if (f.stale) {
+    document.querySelectorAll('.queue-clear').forEach(e => {
+      e.classList.remove('ok', 'queue-clear');
+      e.classList.add('unknown');
+      e.textContent = 'Queue status unknown';
+    });
+    document.querySelectorAll('.queue-empty').forEach(e => e.remove());
+  }
   document.querySelectorAll('.fresh').forEach(e => { if (e.textContent !== f.t) e.textContent = f.t; e.classList.toggle('stale', f.stale); });
   const a = dataAge(), d = a == null ? 'queue data: no answer yet' : `queue data from ${F.queue.at_hms} (${Math.round(a)} s old)`;
   document.querySelectorAll('.fdot').forEach(e => { if (e.title !== d) { e.title = d; e.setAttribute('aria-label', d); } e.classList.toggle('stale', f.stale); });
@@ -1435,15 +1542,17 @@ function summary() {
   const all = jobsF(), run = all.filter(j => j.state === 'running'), wait = all.filter(j => j.state === 'waiting');
   const S_ = ST();
   let h = '';
-  if (!F.queue.ok) h += `<div class="bn">No queue answer yet</div>`;
+  const current = queueCurrent();
   const paused = run.filter(j => j.paused).length;
   h += `<div class="n"><b>${run.length - paused}</b>running</div><div class="n"><b>${wait.length}</b>waiting</div>${paused ? `<div class="n"><b>${paused}</b> paused</div>` : ''}`;
-  if (F.queue.ok) h += BOT ? `<div class="bn">▲ Bottleneck: <b>${esc(S_[BOT.id].name)}</b> · ${BOT.n} late !</div>` : `<div class="bn ok">No bottleneck · no job is late</div>`;
+  if (!current) h += '<div class="bn unknown">Queue status unknown</div>';
+  else h += BOT ? `<div class="bn">▲ Bottleneck: <b>${esc(S_[BOT.id].name)}</b> · ${BOT.n} late</div>` : `<div class="bn ok queue-clear">No bottleneck · no waiting job is late</div>`;
   if (wait.length) {
-    const o = wait.reduce((a, b) => b.waited_s > a.waited_s ? b : a);
-    h += `<div class="ow ${isLate(o) ? 'acc' : ''}">oldest job wait<b>${fmt(o.waited_s)}</b>· ${esc(S_[o.station].name)}${isLate(o) ? ' · late !' : ''}</div>`;
-  } else if (F.queue.ok) h += `<div class="ow">no job waiting</div>`;
-  return h + `<span class="fresh"></span>`;
+    const o = wait.reduce((a, b) => b.waited_s > a.waited_s ? b : a), mark = tierOf(o);
+    h += `<div class="ow ${mark}">oldest job wait<b>${fmt(o.waited_s)}</b>· ${esc(S_[o.station].name)}${mark ? ' · ' + mark : ''}</div>`;
+  } else if (current) h += `<div class="ow queue-empty">no job waiting</div>`;
+  // Apply the stale layout before animateRows measures the cards.
+  return h + `<span class="fresh${current ? '' : ' stale'}">${esc(freshText().t)}</span>`;
 }
 
 // ================= view C: time river =================
@@ -1466,62 +1575,69 @@ const axis = () => `<div class="axis">${ticks.map(([s, t]) => `<span data-second
 function barT(state, ran, wait) {
   if (state === 'running') {
     const xr = X(ran), xt = X(ran + (wait || 0));
-    return { u: `scaleX(${Math.max(.008, xr / 100).toFixed(3)})`, wr: `translateX(${(-xr).toFixed(1)}%)`, w: `translateX(${(100 - (wait ? xt - xr : 0)).toFixed(1)}%)` };
+    return { u: Math.max(.008, xr / 100).toFixed(3), wr: `translateX(${(-xr).toFixed(1)}%)`, w: `translateX(${(100 - (wait ? xt - xr : 0)).toFixed(1)}%)` };
   }
-  return { u: 'scaleX(0)', wr: 'translateX(0%)', w: `translateX(${(100 - X(wait)).toFixed(1)}%)` };
+  return { u: '0', wr: 'translateX(0%)', w: `translateX(${(100 - X(wait)).toFixed(1)}%)` };
 }
 function tmText(j, ran, wait) {
-  if (j.state === 'running') {
-    if (j.paused) return [fmtS(ran), 'paused', false];
-    if (isSlow(j, ran)) return [fmtS(ran), 'slow !', 'slow'];
-    return [fmtS(ran), j.inGate ? 'in gate' : 'run', ''];
-  }
+  const mark = tierOf(j, ran), active = Math.max(0, ran - (j.paused_s || 0));
+  if (j.state === 'running') return j.paused ? [fmtS(active), 'paused', false] : [fmtS(active), mark || (j.inGate ? 'in gate' : 'run'), mark];
   if (j.state === 'held') return [fmtS(wait), 'held', false];
   if (j.wait_paused) return [fmtS(wait), 'paused', false];
-  return [fmtS(wait), isLate(j) ? 'late !' : 'wait', isLate(j) ? 'late' : ''];
+  return [fmtS(wait), mark || 'wait', mark];
 }
-// rule R127: a waiting row says the queue first, then the one real limit if there is one
+// a waiting row says the queue first, then the one real limit if there is one
 function queuePlace(j) {
   const t = waitReason([j]), lim = t && t.text !== 'in queue' ? t.text : '';
   const at = j.qpos ? `in queue · #${j.qpos} of ${j.qn} in its lane` : 'in queue';
   return lim === 'starting now' ? 'starting now' : at + (lim ? ' · ' + lim : '');
 }
 const jobHash = (st, key, t = 'factory') => `#${t}:${st}?job=${encodeURIComponent(key)}`;
+const runHash = (k, host, at) => '#river?' + [host != null && 'host=' + encodeURIComponent(host), at != null && 'at=' + Math.round(at), 'job=' + encodeURIComponent(k)].filter(Boolean).join('&');
+const riverLink = (k, host, at) => `<a class="rvk" href="${esc(runHash(k, host, at))}" aria-label="Show in Time river" title="Show in Time river"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 6h9M8 12h13M5 18h8"/></svg></a>`;
 function row(j, where2, linkToStage, lead = '', showUsual = false) {
   const c = LC[j.line] || LC.other, a = dataAge() || 0;
-  const ran = j.state === 'running' ? j.ran_s + a : 0, waitBase = j.active_wait_s ?? j.waited_s ?? 0;
+  const ranBase = Math.max(0, (j.ran_s || 0) - (j.paused_s || 0));
+  const ranRaw = j.state === 'running' ? (j.paused ? j.ran_s : j.ran_s + a) : 0;
+  const ran = j.state === 'running' ? Math.max(0, ranRaw - (j.paused_s || 0)) : 0;
+  const waitBase = j.active_wait_s ?? j.waited_s ?? 0;
   const wait = j.state === 'running' || j.wait_paused ? waitBase : waitBase + a;
-  const T = barT(j.state, ran, wait), [tm, sm, mark] = tmText(j, ran, wait);
-  kAdd(...K_BAR()); if (j.state !== 'running') kAdd(KC.wait());
-  const cls = j.paused || j.wait_paused ? 'paused' : mark || '';
+  const T = barT(j.state, ran, wait), [tm, sm, mark] = tmText(j, ranRaw, wait);
+  kAdd(...K_BAR()); if (j.state !== 'running') kAdd(KC.wait()); if (j.ip) kAdd(KC.ag());
+  const cls = (j.paused || j.wait_paused ? 'paused' : mark || '') + (j.ip ? ' ag' : '');
   const location = where2 || (j.state === 'running' ? j.host : queuePlace(j));
   const where = [j.caller, location].filter(Boolean).join(' · ');
+  const pauseHtml = pauseRowHtml(j);
+  const idleLine = !j.paused && j.idle_s >= 600 ? 'idle ' + fmtS(j.idle_s) : '';
   const usual = j.usual_s > 0 ? 'usual ~' + fmtS(j.usual_s) : '';
-  const detail = [showUsual && usual, where].filter(Boolean).join(' · ');
+  const limit = !usual && j.limit_s > 0 ? 'limit ' + fmtS(j.limit_s) : '';
+  const whereHtml = where ? (pauseHtml ? `<span class="pmeta"> · ${esc(where)}</span>` : esc(where)) : '';
+  const detailParts = [pauseHtml, idleLine ? `<span class="acc">${esc(idleLine)}</span>` : '', !j.paused && showUsual && (usual || limit) ? esc(usual || limit) : '', pauseHtml ? '' : whereHtml].filter(Boolean);
+  const detailHtml = detailParts.join(' · ') + (pauseHtml ? whereHtml : '');
   const stage = linkToStage && jobStation(j), key = keyOf(j);
   const name = `<span class="nm">${esc(j.label)}</span>`;
   const label = stage && key && Object.hasOwn(ST(), stage)
     ? `<a class="host-job-link" href="${jobHash(stage, key)}">${name}</a>` : name;
-  const tip = esc((j.other_name ? `Other · ${j.other_name} · ` : '') + j.label + (j.cmd ? ' · ' + j.cmd : '') + (where ? ' · ' + where : '') + (j.paused ? ' · ' + PAUSE_TIP : '') + (j.state !== 'running' && j.why_r ? ' — ' + whyAll(j) : '') + (usual ? ' · ' + usual : '') + (j.usual_src ? ' (' + j.usual_src + ')' : ''));
-  return `<div class="r ${cls}${j.caller || j.sub || (showUsual && usual) ? ' identified' : ''}" data-k="${esc(keyOf(j))}" data-s="${j.state}" data-ran="${j.ran_s || 0}" data-wait="${waitBase}" data-wait-paused="${j.wait_paused ? 1 : ''}" data-us="${j.usual_s || ''}" data-late="${isLate(j) ? 1 : ''}" data-js="${esc(j.station || '')}" title="${tip}" style="--c:${c}">` +
-    `<div class="lb${lead ? ' lead' : ''}">${lead}<i${j.ip ? ' class="ip"' : ` style="background:${c}"`}></i>${label}${j.lane === 'hotfix' ? `<span role="img" aria-label="Hotfix" title="Hotfix" style="color:#b9f469">ϟ</span>` : ''}${detail ? `<span class="wh">· ${esc(detail)}</span>` : ''}</div>` +
-    `<div class="bars"><i class="wr" style="transform:${T.wr}"><b class="w" style="transform:${T.w};background:${isLate(j) ? stripeLate(c) : stripe(c)}"></b></i><b class="u" style="transform:${T.u};background:${c}"></b><b class="sw"></b></div>` +
+  const tip = esc((j.other_name ? `Other · ${j.other_name} · ` : '') + j.label + (j.cmd ? ' · ' + j.cmd : '') + (where ? ' · ' + where : '') + needsOf(j).map(n => ' · ' + NEED[n].w).join('') + (j.paused ? ' · ' + pauseInfo(j) : '') + (idleLine ? ' · ' + idleLine + ' (almost no CPU)' : '') + (j.state !== 'running' && j.why_r ? ' — ' + whyAll(j) : '') + (usual ? ' · ' + usual : limit ? ' · ' + limit : '') + (j.usual_src ? ' (' + j.usual_src + ')' : ''));
+  return `<div class="r ${cls}${j.caller || j.sub || pauseHtml || idleLine || (showUsual && (usual || limit)) ? ' identified' : ''}" data-k="${esc(keyOf(j))}" data-s="${j.state}" data-ran="${ranBase}" data-paused="${j.paused ? 1 : ''}" data-wait="${waitBase}" data-wait-paused="${j.wait_paused ? 1 : ''}" data-us="${j.usual_s || ''}" data-js="${esc(j.station || '')}" title="${tip}" style="--c:${c}">` +
+    `<div class="lb${lead ? ' lead' : ''}">${lead}<i${j.ip ? ' class="ip"' : ` style="background:${c}"`}></i>${label}${j.lane === 'hotfix' ? `<span role="img" aria-label="Hotfix" title="Hotfix" style="color:#b9f469">ϟ</span>` : ''}${needIcons(j, mark ? riverLink(j.ip ? 'agent:' + key.slice(3) : j.k ?? key) : '')}${detailHtml ? `<span class="wh">· ${detailHtml}</span>` : ''}</div>` +
+    `<div class="bars"><i class="wr" style="transform:${T.wr}"><b class="w" style="transform:${T.w};background:${j.state === 'waiting' && mark === 'late' ? stripeLate(c) : stripe(c)}"></b></i><b class="u" style="--k:${T.u}${j.ip ? '' : `;background:${c}`}"></b><b class="sw"></b></div>` +
     `<div class="tm"><small>${attemptIcons(j.health, keyOf(j))}${jobIc(j, sm)}</small><span class="d">${tm}</span></div></div>`;
 }
-// the status word of a job row -> its icon (run, in gate, wait, held, late !, slow !) with one short detail
-// rule R088: a running job shows what it does: batch, merging, deploying, building, copying, else running
-// rule R094: copying is the real copy-in (server: copy_until, from placement to the command start on the host);
+// the status word of a job row -> its icon (run, in gate, wait, held, late, slow) with one short detail
+// a running job shows what it does: batch, merging, deploying, building, copying, else running
+// copying is the real copy-in (server: copy_until, from placement to the command start on the host);
 // the label words upload/download named tests, not copies, so only copy and rsync stay
 const runIc = j => { const t = j.label || '';
   return j.copy_until && nowS() < j.copy_until ? 'copying' : j.station === 'batch' ? 'batch' : j.station === 'merge' ? 'merging' : j.station === 'release' ? 'deploying' :
     /\b(build|bundle|compile)\b/i.test(t) ? 'building' : /\b(copy|rsync)\b/i.test(t) ? 'copying' : 'running'; };
 function jobIc(j, sm) {
-  if (sm === 'paused') return sIc('paused', '', 'j:' + keyOf(j) + ':paused', null, j.wait_paused ? 'eligible hosts closed by owner' : PAUSE_TIP);
-  const id = sm === 'run' ? (j.ip ? 'running' : runIc(j)) : { 'in gate': 'gate', wait: 'waiting', held: 'held', 'late !': 'late', 'slow !': 'slow' }[sm];
+  if (sm === 'paused') return sIc('paused', '', 'j:' + keyOf(j) + ':paused', null, pauseInfo(j));
+  const id = sm === 'run' ? (j.ip ? 'running' : runIc(j)) : { 'in gate': 'gate', wait: 'waiting', held: 'held', late: 'late', slow: 'slow' }[sm];
   if (!id) return esc(sm);
   const why = (j.why_k ? waitReason([j]).text : j.why || '') + (j.why_r && j.why_r.length > 1 ? ' — ' + whyAll(j) : '');
-  const dt = id === 'slow' ? `running over 2× its usual ~${fmtS(j.usual_s)}` : id === 'late' ? lateDetail((j.active_wait_s ?? j.waited_s) + (dataAge() || 0), j.due_s) + (why ? ' · ' + why : '') :
-    SI[id] && SI[id].a && id !== 'waiting' && id !== 'late' ? (j.usual_s ? 'usual ~' + fmtS(j.usual_s) : '') : why || '';
+  const dt = id === 'slow' || id === 'late' ? tierDetail(j, id) + (why ? ' · ' + why : '') :
+    SI[id] && SI[id].a && id !== 'waiting' ? (j.usual_s ? 'usual ~' + fmtS(j.usual_s) : '') : why || '';
   return sIc(id, dt, 'j:' + keyOf(j) + ':' + id);
 }
 function stationNote(st) {
@@ -1566,9 +1682,9 @@ function stationNote(st) {
 }
 function qrow(hidden, kind) {
   const old = hidden.reduce((m, j) => Math.max(m, kind === 'waiting' ? j.waited_s : j.ran_s), 0);
-  const late = hidden.filter(isLate).length, slow = hidden.filter(j => isSlow(j)).length, paused = hidden.filter(j => j.paused).length;
-  return `<div class="r qrow" data-more="1" data-key="fold:${kind}"><div class="lb"><span class="nm">+ ${hidden.length} more ${kind === 'running' && paused ? 'jobs' : kind}${paused ? ` · ${paused} paused` : ''}${late ? ` · <span style="color:var(--acc)">${late} late !</span>` : ''}${slow ? ` · <span style="color:var(--warn)">${slow} slow !</span>` : ''}</span></div>` +
-    `<div class="bars"><div class="ticks">${hidden.slice(0, 80).map(j => `<i class="${isLate(j) ? 'l' : j.paused ? 'pa' : isSlow(j) ? 's' : ''}" style="background:${LC[j.line] || LC.other}"></i>`).join('')}</div></div>` +
+  const late = tierCount(hidden, 'late'), slow = tierCount(hidden, 'slow'), paused = hidden.filter(j => j.paused).length;
+  return `<div class="r qrow" data-more="1" data-key="fold:${kind}"><div class="lb"><span class="nm">+ ${hidden.length} more ${kind === 'running' && paused ? 'jobs' : kind}${paused ? ` · ${paused} paused` : ''}${late ? ` · <span style="color:var(--acc)">${late} late</span>` : ''}${slow ? ` · <span style="color:var(--slow)">${slow} slow</span>` : ''}</span></div>` +
+    `<div class="bars"><div class="ticks">${hidden.slice(0, 80).map(j => `<i class="${j.paused ? 'pa' : tierOf(j)}" style="background:${LC[j.line] || LC.other}"></i>`).join('')}</div></div>` +
     `<div class="tm"><small>${kind === 'waiting' ? 'oldest' : 'longest'}</small><span class="d">${fmtS(old)}</span></div></div>`;
 }
 function group(st, fold) {
@@ -1587,7 +1703,7 @@ function group(st, fold) {
   const head = `<div class="gh"><span class="n">${esc(name)}${bott ? '<em>▲ bottleneck</em>' : ''}${empty ? '<small>idle</small>' : ''}</span>` +
     (noCounts ? '' : `<span class="c"><b class="${running ? '' : 'z'}">${running}</b>${rw}</span>${paused ? `<span class="c"><b>${paused}</b>paused</span>` : ''}<span class="c"><b class="${wait.length ? '' : 'z'}">${wait.length}</b>wait</span>` +
       (held.length ? `<span class="c"><b>${held.length}</b>held</span>` : '') +
-      (st === 'batch' && late ? `<span class="c acc"><b>${late}</b>late</span>` : '')) + `</div>`;
+      tierCounts(late, slow)) + `</div>`;
   const detail = st === 'batch' ? batchNotes(run) : stationNote(st);
   const list = noCounts || empty ? '' : `<div class="rows">${rows}</div>`;
   const body = st === 'batch' ? detail + list : list + detail;
@@ -1611,11 +1727,24 @@ const COLS = [['work'], ['landing', 'merge'], ['batch', 'reds', 'verdict', 'rele
 const WINS = { 300: [240, 180, 120, 60], 900: [600, 300], 3600: [2700, 1800, 900] };
 const winS = () => Object.hasOwn(WINS, OPT.win) ? +OPT.win : 900;
 const winText = s => s >= 3600 ? s / 3600 + ' h' : s / 60 + ' m';
-const RLANE = { gate: ['#5c7ff2', '#a6bfff'], batch: ['#8a6af0', '#cdb9ff'], work: ['#159cae', '#7be2e8'], release: ['#1fa671', '#93edc3'],
-  hotfix: ['#8abd27', '#dcf56e'], revert: ['rgb(216 135 42)', '#f8cb75'], other: ['#58627a', '#97a2b6'] };
-const laneC = l => RLANE[l] || RLANE.other;
 const FULL_WHY = new Set(['cpu', 'mem', 'slot', 'whole']);
-const RUN_WORD = { running: 'running', ok: 'passed', fail: 'failed', ended: 'ended, result not known yet' };
+const RUN = {
+  waiting: { word: 'waiting' },
+  running: { word: 'running' },
+  ended: { word: 'ended', open: 'result not known yet' },
+  ok: { word: 'passed', mark: '✓', plain: true },
+  cancelled: { word: 'cancelled', mark: icSvg('refused') },
+  infra: { word: 'infra', mark: icSvg('infra'), tone: 'warn', why: { 'command failed': 'command exited with the infra code' } },
+  fail: { word: 'failed', mark: '✕', tone: 'acc' } };
+function runOutcome(r) {
+  const o = RUN[r.status] || { word: r.status };
+  if (o.plain) return [o.word];
+  const why = o.why?.[r.attempt_reason] || r.attempt_reason || (r.exit == null && o.open) || '';
+  return [o.word, why, r.exit != null && 'exit ' + r.exit, r.signal != null && !why.includes(r.signal) && 'signal ' + r.signal].filter(Boolean);
+}
+const runWait = r => r.waited_s ?? r.started_at - r.queued_at;
+const waitText = r => runWait(r) >= 2 ? `${r.started_at == null ? 'waiting' : 'waited'} ${fmtMS(runWait(r))} in the queue` : '';
+const runTook = (r, n) => r.finished_at == null ? n - r.started_at : r.duration_s ?? r.wall_s ?? r.finished_at - r.started_at;
 const runText = (r, pr = true) => r.lane === 'agent' ? `${r.label} · reserved` :
   `${r.lane || 'job'} · ${r.line && r.line !== 'other' ? LN[r.line] || r.line : r.label}${pr && r.pr != null ? ' #' + r.pr : ''}`;
 function riverRuns() {
@@ -1629,9 +1758,9 @@ function riverRuns() {
   return [...live, ...jobs, ...agents, ...past];
 }
 const PILL_MIN = 1.2, PILL_GAP = .5;
-function pillBox(s0, s1, e, W) {
-  const a = e - W, l = Math.min(100 - PILL_MIN, Math.max(0, (s0 - a) / W * 100)), r = Math.min(100, (s1 - a) / W * 100);
-  return { l, w: Math.max(PILL_MIN, r - l), cut: s0 < a, gone: s1 <= a || s0 >= e };
+function pillBox(q0, s0, s1, e, W) {
+  const a = e - W, x = t => Math.min(100, (t - a) / W * 100), l = Math.min(100 - PILL_MIN, Math.max(0, x(q0))), w = Math.max(PILL_MIN, x(s1) - l);
+  return { l, w, q: Math.max(0, x(s0) - l) / w, cut: q0 < a, gone: s1 <= a || q0 >= e };
 }
 function packLane(items, cap) {
   const tracks = [], hidden = [];
@@ -1657,17 +1786,17 @@ function laneHead(h, live, hidden) {
     `<i class="hbar"></i><div class="hn"><b>${homeStar(h)}${esc(h.name)}</b><small class="${tone}">${esc(sub)}${full && !tone ? '<em>FULL</em>' : ''}</small></div>${more}</div>`;
 }
 function runPill(x, n) {
-  const r = x.r, run = r.status === 'running', ag = r.lane === 'agent', [a, b] = laneC(r.lane);
-  const to = run ? ` data-st="${esc(r.station)}" data-job="${esc(ag ? 'ip:' + r.k.slice(6) : r.k)}"` : ` data-host="${esc(r.host)}"`;
-  const ic = r.status === 'ok' ? '<i class="ic ok" aria-hidden="true">✓</i>' : r.status === 'fail' ? '<i class="ic fail" aria-hidden="true">✕</i>' : '';
-  const took = run ? `running for ${fmtMS(n - r.started_at)}` : `took ${fmtMS(r.finished_at - r.started_at)}`;
-  const tip = [runText(r), r.label, hostName(r.host), RUN_WORD[r.status] || r.status, `started ${hm(r.started_at)}`, took].join(' · ');
-  return `<div class="p ${esc(r.status)}${ag ? ' ag' : ''}${x.cut ? ' cut' : ''}${lineOK(ipLine(r.line)) ? '' : ' nf'}" data-key="run:${esc(r.k)}" data-s0="${r.started_at}" data-s1="${r.finished_at ?? ''}" ` +
-    `style="left:${x.l.toFixed(3)}%;width:${x.w.toFixed(3)}%;top:calc(var(--tp) + ${x.t} * (var(--th) + var(--tg)));--a:${a};--b:${b}" tabindex="0" role="button" aria-label="${esc(tip)}" title="${esc(tip)}"${to}>` +
-    `<span class="pl">${esc(runText(r))}</span>${ic}</div>`;
+  const r = x.r, o = RUN[r.status] || {}, tone = o.tone ? ' ' + o.tone : '', line = ipLine(r.line);
+  const job = r.status === 'running' && (r.lane === 'agent' ? 'ip:' + r.k.slice(6) : r.k), mark = job ? tierOf([...F.jobs, ...ipJobs()].find(j => keyOf(j) === job) || {}) : '';
+  const ic = o.mark ? `<i class="ic ${esc(r.status)}${tone}" aria-hidden="true">${o.mark}</i>` : '';
+  const took = `${r.finished_at == null ? 'running for' : 'took'} ${fmtMS(runTook(r, n))}`;
+  const tip = [runText(r), r.label, hostName(r.host), runOutcome(r).join(' · '), mark, waitText(r), `started ${hm(r.started_at)}`, took].filter(Boolean).join(' · ');
+  return `<div class="p ${esc(r.status)}${tone}${mark ? ' ' + mark : ''}${r.lane === 'agent' ? ' ag' : ''}${x.cut ? ' cut' : ''}${lineOK(line) ? '' : ' nf'}" data-key="run:${esc(r.k)}" data-run="${esc(r.k)}" data-q0="${x.q0}" data-s0="${r.started_at}" data-s1="${r.finished_at ?? ''}" ` +
+    `style="left:${x.l.toFixed(3)}%;width:${x.w.toFixed(3)}%;top:calc(var(--tp) + ${x.t} * (var(--th) + var(--tg)));--c:${LC[line] || LC.other};--q:${x.q.toFixed(4)}" tabindex="0" role="button" aria-label="${esc(tip)}" title="${esc(tip)}">` +
+    `${x.q0 < r.started_at ? '<i class="pq"></i>' : ''}<span class="pl">${esc(runText(r))}</span>${ic}</div>`;
 }
 function hostLane(h, runs, n, e, W) {
-  const items = runs.map(r => ({ r, ...pillBox(r.started_at, r.finished_at ?? n, e, W) })).filter(x => !x.gone);
+  const items = runs.map(r => ({ r, q0: r.started_at - r.queued_at >= 2 ? r.queued_at : r.started_at })).map(x => ({ ...x, ...pillBox(x.q0, x.r.started_at, x.r.finished_at ?? n, e, W) })).filter(x => !x.gone);
   items.sort((p, q) => (q.r.status === 'running') - (p.r.status === 'running') || p.l - q.l || String(p.r.k).localeCompare(String(q.r.k)));
   const live = runs.filter(r => r.status === 'running'), { n: tracks, hidden } = packLane(items, Math.min(6, Math.max(4, live.length)));
   const ci = live.filter(r => r.lane !== 'agent').length;
@@ -1681,8 +1810,8 @@ const QMAX = 40;
 function ciqRail() {
   const wait = F.jobs.filter(j => j.state === 'waiting'), shown = wait.slice(0, PHONE() ? 12 : QMAX);
   const items = shown.map(j => {
-    const [a, b] = laneC(j.lane), tip = [runText(j), j.label, `waiting ${fmtMS(j.active_wait_s ?? j.waited_s ?? 0)}`, queuePlace(j)].join(' · ');
-    return `<div class="qi${isLate(j) ? ' late' : ''}${lineOK(j.line) ? '' : ' nf'}" data-key="q:${esc(keyOf(j))}" data-st="${esc(j.station)}" data-job="${esc(keyOf(j))}" tabindex="0" role="button" aria-label="${esc(tip)}" title="${esc(tip)}" style="--a:${a};--b:${b}"><span>${esc(runText(j, false))}</span></div>`;
+    const tip = [runText(j), j.label, `waiting ${fmtMS(j.active_wait_s ?? j.waited_s ?? 0)}`, ...(tierOf(j) ? [tierOf(j)] : []), queuePlace(j)].join(' · ');
+    return `<div class="qi ${tierOf(j)}${lineOK(j.line) ? '' : ' nf'}" data-key="q:${esc(keyOf(j))}" data-st="${esc(j.station)}" data-job="${esc(keyOf(j))}" tabindex="0" role="button" aria-label="${esc(tip)}" title="${esc(tip)}" style="--c:${LC[j.line] || LC.other}"><span>${esc(runText(j, false))}</span></div>`;
   });
   const more = wait.length - shown.length;
   return `<aside class="ciq" aria-label="Queue"><div class="qh"><b>ciq</b><span>queue · lane</span><em>${wait.length}</em></div>` +
@@ -1706,7 +1835,7 @@ function stationCols() {
   for (const c of COLS) h += `<div class="col">${axis()}${c.map(st => group(st, FOLD)).join('')}</div>`;
   h += `</div>`;
   h += `<div class="foot">${projectLegend()}` +
-    `<span><i style="background:${stripe('#8a909c')}"></i>waiting</span><span><i style="background:#8a909c"></i>running</span><span>bar = time in this phase, fills while it lasts · end cap = result</span><span class="acc" title="${esc(`late = waiting over ${LATE().factor}× its lane's start target (min ${fmt(LATE().min_s)}; owner-closed time does not count)`)}">${icStatic('late')} late</span><span class="warn" title="slow = running over 2× the usual time of the same command">${icStatic('slow')} slow</span><span>${icStatic('running')} running · ${icStatic('paused')} paused · ${icStatic('gate')} in gate · ${icStatic('waiting')} waiting · ${icStatic('held')} held</span><span>~ = usual time</span><span><i class="sg" style="background:#e9ebef"></i>mark: bisect</span><span><i class="sg" style="background:${WARN}"></i>mark: undo landed</span></div>`;
+    `<span><i style="background:${stripe('#8a909c')}"></i>waiting</span><span><i style="background:#8a909c"></i>running</span><span>bar = time in this phase, fills while it lasts · end cap = result</span><span class="acc" title="${esc(tierHelp('late'))}">${icStatic('late')} late</span><span class="slow" title="${esc(tierHelp('slow'))}">${icStatic('slow')} slow</span><span>${icStatic('running')} running · ${icStatic('paused')} paused · ${icStatic('gate')} in gate · ${icStatic('waiting')} waiting · ${icStatic('held')} held</span><span>~ = usual time</span><span><i class="sg" style="background:#e9ebef"></i>mark: bisect</span><span><i class="sg" style="background:${WARN}"></i>mark: undo landed</span></div>`;
   return `<div class="stn">${h}</div>`;
 }
 const DAY_S = 86400, HIST_SPAN = 3600, TICK = { 300: 60, 900: 300, 3600: 900 };
@@ -1768,6 +1897,7 @@ function paintRiver() {
     if (tab !== 'river' || !s || !h) return;
     morphHTML(s, lanesHTML());
     morphHTML(h, riverHead().replace(/^<div[^>]*>|<\/div>$/g, ''));
+    paintSelected();
   });
 }
 function panTo(e) {
@@ -1790,7 +1920,7 @@ function wantHistory() {
       return true;
     })
     .catch(() => { RV.failAt = Date.now(); return false; })
-    .then(ok => { RV.wait = null; showLoading(); paintRiver(); if (ok) wantHistory(); });
+    .then(ok => { RV.wait = null; showLoading(); paintRiver(); if (panel?.run != null) renderPanel(); if (ok) wantHistory(); });
   showLoading();
   paintRiver();
 }
@@ -1880,9 +2010,10 @@ function fitC(app) {
 function tickRiver(n) {
   const W = winS(), e = viewEnd(), app = document.getElementById('cApp');
   app.querySelectorAll('.p[data-s0]').forEach(el => {
-    const b = pillBox(+el.dataset.s0, el.dataset.s1 ? +el.dataset.s1 : n, e, W), l = b.l.toFixed(3) + '%', w = b.w.toFixed(3) + '%';
+    const b = pillBox(+el.dataset.q0, +el.dataset.s0, el.dataset.s1 ? +el.dataset.s1 : n, e, W), l = b.l.toFixed(3) + '%', w = b.w.toFixed(3) + '%', q = b.q.toFixed(4);
     if (el.style.left !== l) el.style.left = l;
     if (el.style.width !== w) el.style.width = w;
+    if (el.style.getPropertyValue('--q') !== q) el.style.setProperty('--q', q);
     if (el.classList.contains('cut') !== b.cut) el.classList.toggle('cut', b.cut);
     if (el.hidden !== b.gone) el.hidden = b.gone;
   });
@@ -1896,15 +2027,21 @@ function shade(hex, k) {
   const n = parseInt(hex.slice(1), 16), c = [n >> 16, n >> 8 & 255, n & 255].map(v => Math.max(0, Math.min(255, Math.round(k > 1 ? v + (255 - v) * (k - 1) : v * k))));
   return '#' + c.map(v => v.toString(16).padStart(2, '0')).join('');
 }
-function providerTile(icon, cx, cy, index) {
-  const {path, viewbox: [x, y, w, h], deck: [u, v]} = icon;
-  const scale = 38 / Math.max(w, h), depth = 14;
-  const dx = cx - scale * (x + w / 2 - y - h / 2), dy = cy - scale * (x + y + (w + h) / 2) / 2;
-  const id = `provider-outline-${index}`;
-  const walls = Array.from({length: depth}, (_, i) =>
-    `<use href="#${id}" y="${depth - i}" fill="url(#provider-sides)"/>`).join('');
-  const svg = `<g class="provider-tile"><defs><path id="${id}" d="${esc(path)}" transform="matrix(${scale} ${scale / 2} ${-scale} ${scale / 2} ${dx} ${dy})" vector-effect="non-scaling-stroke"/></defs>${walls}<use href="#${id}" fill="#373c47" stroke="#484e5a" stroke-width=".6"/></g>`;
-  const deck = [cx + scale * ((u - .5) * w - (v - .5) * h), cy + scale * ((u - .5) * w + (v - .5) * h) / 2];
+function prism(pts, [dx, dy], z0, z1) {
+  const at = ([x, y], z) => [x + dx * z, y + dy * z];
+  const turn = Math.sign(pts.reduce((a, [x, y], i) => { const [x2, y2] = pts[(i + 1) % pts.length]; return a + x * y2 - x2 * y; }, 0));
+  const walls = pts.map((a, i) => {
+    const b = pts[(i + 1) % pts.length], nx = turn * (b[1] - a[1]), ny = turn * (a[0] - b[0]);
+    return nx * dx + ny * dy > 0 ? `<polygon points="${P([at(a, z0), at(b, z0), at(b, z1), at(a, z1)])}" fill="${-ny > Math.abs(nx) * .7 ? '#30343d' : '#272a31'}"/>` : '';
+  });
+  return walls.join('') + `<polygon points="${P(pts.map(p => at(p, z0)))}" fill="#22252b"/>`;
+}
+function providerTile(icon, cx, cy) {
+  const {size: [w, h], parts, deck: [x0, x1, top, z]} = icon;
+  const scale = 66 / w, depth = [16, -8], ox = cx - 33 - depth[0] / 2, oy = cy + 40 - h * scale;
+  const fit = ([x, y]) => [ox + x * scale, oy + y * scale];
+  const svg = `<g class="provider-tile">${parts.map(([z0, z1, pts]) => prism(pts.map(fit), depth, z0, z1)).join('')}</g>`;
+  const deck = {x0: ox + x0 * scale + depth[0] * z, x1: ox + x1 * scale + depth[0] * z, y: oy + top * scale + depth[1] * z};
   return {svg, deck};
 }
 function block(cx, cy, a, d, top, left, right, extra = '') {
@@ -1913,22 +2050,39 @@ function block(cx, cy, a, d, top, left, right, extra = '') {
     `<polygon points="${P([[cx, cy + h], [cx + a, cy], [cx + a, cy + d], [cx, cy + h + d]])}" fill="${right}"/>` +
     `<polygon points="${P([[cx, cy - h], [cx + a, cy], [cx, cy + h], [cx - a, cy]])}" fill="${top}"/></g>`;
 }
-// one crate; opts: dim (waiting), mark (steady outline + "!"), markC (red = late, amber = slow), label (lid text), prog (0..1 of usual)
+function tierGlowDefs() {
+  const stop = (color, low, range) => `<stop offset="0" stop-color="${color}" style="stop-opacity:calc(${low.toFixed(3)} + ${range.toFixed(3)} * var(--tier-breath,.5))"/>`;
+  const gradients = Object.entries(TIER_GLOW).map(([tier, {body, core, strength}]) =>
+    `<linearGradient id="tier-rim-${tier}">${stop(body, .50 * strength, .32 * strength)}</linearGradient>` +
+    `<linearGradient id="tier-seam-${tier}">${stop(core, .25 * strength, .35 * strength)}</linearGradient>` +
+    `<radialGradient id="tier-fill-${tier}" cx=".5" cy=".5" r=".6">${stop(body, .12, .24)}<stop offset="1" stop-color="${body}" stop-opacity="0"/></radialGradient>`).join('');
+  const edge = .5 / (1 + CRATE_DEPTH);
+  return `<clipPath id="tier-hex" clipPathUnits="objectBoundingBox"><polygon points=".5,0 1,${edge} 1,${1 - edge} .5,1 0,${1 - edge} 0,${edge}"/></clipPath>` +
+    `<filter id="tier-soft" primitiveUnits="objectBoundingBox" x="-.2" y="-.2" width="1.4" height="1.4"><feGaussianBlur stdDeviation=".07 .075"/></filter>` + gradients;
+}
+function tierGlow(cx, ty, a, d, tier) {
+  const h = a / 2, hex = P([[cx, ty - h], [cx + a, ty], [cx + a, ty + d], [cx, ty + h + d], [cx - a, ty + d], [cx - a, ty]]);
+  return `<g class="tier-glow" clip-path="url(#tier-hex)"><polygon points="${hex}" fill="url(#tier-fill-${tier})"/>` +
+    `<polygon points="${hex}" fill="none" stroke="url(#tier-rim-${tier})" stroke-width="${(a * .55).toFixed(1)}" stroke-linejoin="round" filter="url(#tier-soft)"/>` +
+    `<path d="M${cx - a} ${ty}L${cx} ${ty + h}L${cx + a} ${ty}M${cx} ${ty + h}V${ty + h + d}" fill="none" stroke="url(#tier-seam-${tier})" stroke-width="${Math.max(.8, a / 9).toFixed(1)}" stroke-linecap="round"/></g>`;
+}
 function crate(cx, cy, a, color, opts = {}) {
-  const d = a * 0.85, ty = cy - d;
-  let s = opts.hollow ? block(cx, ty, a, d, '#23262e', '#1a1c22', '#1f2128', `stroke="${shade(color, 1.18)}" stroke-width="2.5" stroke-linejoin="round"`) : block(cx, ty, a, d, opts.dim ? shade(color, .62) : shade(color, 1.18), shade(color, opts.dim ? .32 : .55), shade(color, opts.dim ? .45 : .78));
-  if (opts.prog != null) s += `<polygon class="pg" points="${P([[cx, ty - a / 2], [cx + a, ty], [cx, ty + a / 2], [cx - a, ty]])}" fill="#ffffff" fill-opacity=".38" style="transform:scale(${opts.prog.toFixed(3)})" data-p1="${opts.prog1.toFixed(3)}"/>`;
-  if (opts.mark) s += `<polygon points="${P([[cx, ty - a / 2], [cx + a, ty], [cx, ty + a / 2], [cx - a, ty]])}" fill="none" stroke="${opts.markC || ACC}" stroke-width="3"/>` +
-    (opts.label ? '' : `<text x="${cx}" y="${ty + 6}" class="lid" style="fill:#fff">!</text>`);
-  if (opts.label) s += `<text x="${cx}" y="${ty + 6}" class="lid"${opts.mark ? ' style="fill:#fff"' : ''}>${esc(opts.label)}${opts.mark ? '!' : ''}</text>`;
+  const d = a * CRATE_DEPTH, ty = cy - d;
+  let s = opts.hollow ? block(cx, ty, a, d, '#23262e', '#1a1c22', '#1f2128', `stroke="${shade(color, opts.dim ? .5 : 1.18)}" stroke-width="2.5" stroke-linejoin="round"`) : block(cx, ty, a, d, shade(color, opts.dim ? .62 : 1.18), shade(color, opts.dim ? .32 : .55), shade(color, opts.dim ? .45 : .78));
+  if (opts.tier) s += tierGlow(cx, ty, a, d, opts.tier);
+  else if (opts.prog != null) s += `<polygon class="pg" points="${P([[cx, ty - a / 2], [cx + a, ty], [cx, ty + a / 2], [cx - a, ty]])}" fill="#ffffff" fill-opacity=".38" style="transform:scale(${opts.prog.toFixed(3)})" data-p1="${opts.prog1.toFixed(3)}"/>`;
+  if (opts.label) s += `<text x="${cx}" y="${ty + 6}" class="lid">${esc(opts.label)}</text>`;
   return s;
 }
 let curA = new Map(), prevA = null;
+const STALE_MS = 15000, FIX = { lag: 60, spread: 200, settle: 460 };
+let staleNext = false, fixUntil = 0, fixWait = 0;
+const bigCorrection = (moved, churn, size, stale) => stale ? moved + churn >= 3 : churn >= Math.max(6, size / 2);
 function crateK(key, x, y, a, j, opts, meta) {
-  const hotfix = j.lane === 'hotfix' ? `<g transform="translate(${x - (opts.mark ? a * .75 : 0)} ${y - a * 1.05}) scale(${Math.max(.7, a / 12)})"><title>Hotfix</title><path d="M1-6-4 1h4l-1 5 5-7H0z" fill="#b9f469" stroke="rgb(24 33 24)" stroke-width=".7"/></g>` : '';
+  const hotfix = j.lane === 'hotfix' ? `<g transform="translate(${x - (opts.tier ? a * .75 : 0)} ${y - a * 1.05}) scale(${Math.max(.7, a / 12)})"><title>Hotfix</title><path d="M1-6-4 1h4l-1 5 5-7H0z" fill="#b9f469" stroke="rgb(24 33 24)" stroke-width=".7"/></g>` : '';
   const inner = crate(x, y, a, LC[j.line] || LC.other, opts) + hotfix;
   curA.set(key, { x, y, html: inner, ...meta });
-  return `<g class="cr${opts.prog != null && !opts.mark ? ' pulse' : ''}" data-k="${esc(key)}">${inner}</g>`;
+  return `<g class="cr${opts.prog != null && !opts.tier ? ' pulse' : ''}"${opts.tier ? ` data-tier="${opts.tier}"` : ''} data-k="${esc(key)}">${inner}</g>`;
 }
 function progOf(j) {
   if (!j.usual_s || j.state !== 'running' || j.paused) return null;
@@ -1941,9 +2095,16 @@ function cratesOnTop(cx, cy, jobs, a, step, cols, labelFn, st) {
   const ou = (cols - 1) / 2, ov = (rows - 1) / 2;
   cells.sort((p, q) => (p.u + p.v) - (q.u + q.v));
   return cells.map(({ j, u, v }) => {
-    const x = cx + ((u - ou) - (v - ov)) * step, y = cy + ((u - ou) + (v - ov)) * step / 2 + a * 0.85 / 2;
+    const x = cx + ((u - ou) - (v - ov)) * step, y = cy + ((u - ou) + (v - ov)) * step / 2 + a * CRATE_DEPTH / 2;
     const o = labelFn(j);
     return crateK((st ? 's:' : 'h:') + keyOf(j), x, y, a, j, o, { st: st || null, run: true });
+  }).join('');
+}
+function cratesOnDeck({x0, x1, y}, jobs, a, labelFn) {
+  const step = a * 2 + 1.5, row = Math.floor((x1 - x0) / step);
+  return jobs.map((j, i) => {
+    const tier = Math.floor(i / row), n = Math.min(row, jobs.length - tier * row);
+    return crateK('h:' + keyOf(j), (x0 + x1) / 2 + (i % row - (n - 1) / 2) * step, y - tier * a * CRATE_DEPTH, a, j, labelFn(j), { st: null, run: true });
   }).join('');
 }
 // waiting jobs stand in single file on the incoming belt (front at the station), up to 4 lanes; the tail has the count
@@ -1963,7 +2124,7 @@ function queueLine(st, from, to, jobs) {
     const x = to[0] - ux * (frontGap + r * sp) + lane[0] * l * lsp, y = to[1] - uy * (frontGap + r * sp) + lane[1] * l * lsp + 27;
     return { j, x, y };
   }).sort((p, q) => p.y - q.y);
-  let s = cells.map(({ j, x, y }) => crateK('s:' + keyOf(j), x, y, a, j, { dim: true, mark: isLate(j), markC: ACC }, { st, run: false, back: [-ux, -uy] })).join('');
+  let s = cells.map(({ j, x, y }) => crateK('s:' + keyOf(j), x, y, a, j, { dim: true, tier: tierOf(j) }, { st, run: false, back: [-ux, -uy] })).join('');
   const mid = frontGap + (len - 1) * sp / 2, mx = to[0] - ux * mid, my = to[1] - uy * mid + 27;
   const more = jobs.length > cap ? ` (${cap} drawn)` : '';
   const nx = ux > 0 ? -uy : uy, ny = ux > 0 ? ux : -ux;   // the side of the belt that faces down the screen
@@ -1975,19 +2136,18 @@ function queueLine(st, from, to, jobs) {
 // Agent work. Only Landing points into Merge. Machines stand in a row along the base. (server: flow.py)
 // Revert is the station "back to author" for both returns: the batch culprit (merged, undo commit) and the Landing
 // answer RED or CONFLICT (never merged), which goes down into Revert.
-// rule R128: Revert stands on the centre line, directly under Merge (x 960), low in the floor as before.
+// Revert stands on the centre line, directly under Merge (x 960), low in the floor as before.
 // Paths stay: Landing -> Revert, Verdict -> Revert ("bisect"), Revert -> Agent work ("back to author").
 const BA = 56, BD = 38;
 const POS = { work: [400, 490], landing: [680, 340], merge: [960, 190], batch: [1240, 340], verdict: [1520, 490], release: [1740, 595],
   revert: [960, 560] };
-// rule R122: Bisect is merged into Revert. The red verdict goes straight to Revert on one arrow; the arrow
+// Bisect is merged into Revert. The red verdict goes straight to Revert on one arrow; the arrow
 // carries the small label "bisect", lights while a bisect runs, and the culprit pill rides on it ("bisecting").
 const BISP = [[1462, 530], [1000, 572]], BIS_AT = [1231, 551], BIS_LAB = [1231, 590];
-// rule R103/R104: Revert has one exit, back to Agent work with the culprit PR (and its dependents). The undo
+// Revert has one exit, back to Agent work with the culprit PR (and its dependents). The undo
 // commit is not a path: it is the "undo landed" step in the case. A PR whose landing check answers RED or CONFLICT never
 // merged, so it goes straight back from Landing; both return paths join into one lane to Agent work at the bottom left.
-// REFUSED and HELD are ours, not an agent return: they keep the small marker beside Agents. Revert-only (owner
-// 86581/88412): there is no fix-on-top station.
+// REFUSED and HELD keep the small marker beside Agents. Failed landings follow the revert path.
 const BACKP = [[924, 572], [462, 524]], BACK_MID = [693, 548], BACK_HOME = [540, 602];
 const LANDBACKP = [[712, 404], [930, 538]], LANDBACK_AT = [846, 420];
 const AGENT_BACK = ['RED', 'CONFLICT'];   // landing answers that send the PR back to its author
@@ -2001,7 +2161,7 @@ const PREV = { work: AGENTS, landing: POS.work, merge: POS.landing, batch: POS.m
 const NEXT = { work: 'landing', landing: 'merge', merge: 'batch', batch: 'verdict', verdict: 'release', release: 'users', returned: null };
 const flowN = st => ((F.belts || {})[st] || {}).done || 0;
 const WORDC = { CONFLICT: ACC, RED: ACC, REFUSED: ACC, HELD: WARN, REVERTED: ACC };
-// rule R098: a return carries plain words (say) and a tone. An automatic revert that stood down is not a
+// a return carries plain words (say) and a tone. An automatic revert that stood down is not a
 // refusal: grey when main was already green again, amber when the revert clashed (a person decides).
 const TONEC = { grey: INFRA, amber: WARN, red: ACC };
 const backC = t => TONEC[t.tone] || WORDC[t.word] || ACC;
@@ -2105,14 +2265,14 @@ function waitReason(wait) {
   const n = {};
   for (const j of wait) {
     if (j.pseudo) continue;
-    // rule R127: a job waits in the one shared queue; a host's refusal is not where it waits. Only a real
-    // limit is named (the tool pins macOS, linuxbox's start check, a closed Mac for a Macs-only job, all hosts busy)
+    // a job waits in the one shared queue; a host's refusal is not where it waits. Only a real
+    // limit is named (the tool pins macOS, the home host's start check, a closed Mac for a Macs-only job, all hosts busy)
     let t;
     if (j.why_k === 'turn' && j.waited_s <= 60) t = 'starting now';
     else if (j.why_k === 'batch_rotation') t = 'waiting for turn';
     else if (j.why_lim) t = hostWords(j.why_lim);
     else if (j.why_k === 'nofit') t = WHYW.nofit;
-    else if (j.why_k && WHYW[j.why_k] && (j.why_h || []).length === 1 && j.why_h[0] === HOME_HOST) t = `${hostName(HOME_HOST)}: ${WHYW[j.why_k]}`;   // linuxbox's own check
+    else if (j.why_k && WHYW[j.why_k] && (j.why_h || []).length === 1 && j.why_h[0] === HOME_HOST) t = `${hostName(HOME_HOST)}: ${WHYW[j.why_k]}`;   // the home host's own check
     else t = 'in queue';
     n[t] = (n[t] || 0) + 1;
   }
@@ -2126,12 +2286,15 @@ function numbersGrid() {
   const red = s => s == null ? z : s ? `<b class="${s > 1800 ? 'rr' : ''}">${fmt(s)}</b>` : '<b>0 m</b>';
   const v = x => x == null ? z : `<b>${x}</b>`;
   const ready = (x, what) => `<span class="ready" title="${esc(what)}">${x.ready_s != null ? `<b>${fmt(x.ready_s)}</b>` : x.n ? '<b class="rr">?</b>' : z}</span>`;
-  // rule R143: a check when a merge batch verifies the landings, else empty; same box always
+  // a check when a merge batch verifies the landings, else empty; same box always
   const TICK = 'M5 12.5l4.5 4.5L19 7.5';
   const SKIP = 'M3 19C5 6 19 6 21 19M17.4 16.4 21 19l1.2-4.3M10 15h4v4h-4z';   // the direct path: an arc over the batch box
   const batchCell = ({id, batch, type}) => {
-    const last = F.verdicts?.[id]?.last;
-    const tip = batch ? `Uses merge batch: full tests run after merge${last ? ` · latest: ${[last.result, last.at].filter(Boolean).join(' ')}` : ' · no verdict yet'}` :
+    const {last, err} = F.verdicts?.[id] || {};
+    const result = last && [last.result, last.at].filter(Boolean).join(' ');
+    const verdict = err ? 'verdict unavailable' + (result ? ' · last known: ' + result : '') :
+      result ? 'latest: ' + result : 'no verdict yet';
+    const tip = batch ? `Uses merge batch: full tests run after merge · ${verdict}` :
       type === 'direct' ? 'Direct project: skips merge batch and goes straight to release' :
       'No merge batch yet: all checks run before merge';
     const mark = batch ? `<path d="${TICK}" stroke="var(--txt)" stroke-width="3"/>` :
@@ -2167,10 +2330,13 @@ function numbersGrid() {
 // one sentence: what is stuck or red, else that nothing is; then the counts
 function statusLine() {
   const S_ = ST(), bad = [];
-  if (!F.queue.ok) bad.push('No queue answer');
+  const current = queueCurrent();
   if (BOT) bad.push(`${esc(S_[BOT.id].name)}: ${BOT.n} late`);
   const redCounts = new Map();
-  for (const {line} of stillRed()) redCounts.set(line, (redCounts.get(line) || 0) + 1);
+  for (const r of stillRed()) {
+    if (r.word === 'unresolved') bad.push(esc(r.tip));
+    else redCounts.set(r.line, (redCounts.get(r.line) || 0) + 1);
+  }
   for (const [line, n] of redCounts) bad.push(`${esc(LN[line])}: ${n} open red${n === 1 ? '' : 's'}`);
   const handbackCounts = new Map();
   for (const {project} of handbacks()) handbackCounts.set(project, (handbackCounts.get(project) || 0) + 1);
@@ -2178,12 +2344,12 @@ function statusLine() {
   bad.push(...redDoubts());
   if (F.build_err) bad.push(`Factory build failing: ${esc(F.build_err.err)}`);
   if (F.queue.bad_rows) bad.push(`${F.queue.bad_rows} queue row${F.queue.bad_rows === 1 ? '' : 's'} unreadable`);
-  const stale = (dataAge() || 0) > 30;
-  if (stale) bad.push('queue data old');
+  if (!current && bad.length) bad.push('Queue status unknown');
   const all = jobsF(), run = all.filter(j => j.state === 'running' && !j.paused).length, wait = all.filter(j => j.state === 'waiting').length;
   const paused = all.filter(j => j.paused).length;
-  const st = bad.length ? `<div class="st bad">▲ ${bad.join(' · ')}</div>` : `<div class="st ok">Nothing stuck or red</div>`;
-  return st + `<div class="cn"><b>${run}</b> running · <b>${wait}</b> waiting${paused ? ` · <b>${paused}</b> paused` : ''}</div><span class="fresh"></span>`;
+  const st = bad.length ? `<div class="st bad">▲ ${bad.join(' · ')}</div>`
+    : current ? '<div class="st ok queue-clear">Nothing stuck or red</div>' : '<div class="st unknown">Queue status unknown</div>';
+  return st + `<div class="cn"><b>${run}</b> running · <b>${wait}</b> waiting${paused ? ` · <b>${paused}</b> paused` : ''}</div><span class="fresh">${esc(freshText().t)}</span>`;
 }
 // one primary number per station, one short line under it (more in the station's panel)
 function landingGateTokens(tokens) {
@@ -2228,16 +2394,39 @@ function inPlace() {
   const A = F.agent_runs;
   if (!A) return null;
   const ok = r => lineOK(ipLine(r.line));
-  return { hours: A.hours, at: A.at, running: A.running.filter(ok), totals: A.totals, projects: A.projects.filter(ok), look: A.look.filter(ok), look_n: A.look_n };
+  return { hours: A.hours, at: A.at, running: A.running.filter(ok), totals: A.totals, projects: A.projects.filter(ok), look: A.look.filter(ok), look_n: A.look_n, recent: (A.recent || []).filter(ok) };
 }
 function ipJobs(A = inPlace()) {  // ran_s as of the queue answer, like routed rows, so dataAge() moves both the same
-  return (A?.running || []).map(r => ({ key: 'ip:' + r.run, ip: 1, line: ipLine(r.line), station: 'work', lane: 'work', state: 'running', label: r.label, cmd: r.cmd,
-    caller: r.job ? 'job ' + r.job : '', host: hostName(r.host), ran_s: Math.max(0, r.ran_s - (A.at - (F.queue?.at || A.at))), waited_s: 0, usual_s: r.usual_s, usual_src: r.usual_src }));
+  return (A?.running || []).map(r => {
+    const shifted = Math.max(0, r.ran_s - (r.paused ? 0 : A.at - (F.queue?.at || A.at)));
+    if (r.waiting_remote) return { key: 'ip:' + r.run, ip: 1, line: ipLine(r.line), station: 'work', lane: 'work', state: 'waiting', label: r.label, cmd: r.cmd,
+      caller: r.job ? 'job ' + r.job : '', host: hostName(r.host), ran_s: 0, waited_s: shifted, why: 'waiting for a Mac job', late: false, slow: false, needs: r.needs };
+    return { key: 'ip:' + r.run, ip: 1, line: ipLine(r.line), station: 'work', lane: 'work', state: 'running', label: r.label, cmd: r.cmd,
+      caller: r.job ? 'job ' + r.job : '', host: hostName(r.host), ran_s: shifted, waited_s: 0,
+      usual_s: r.usual_s, usual_src: r.usual_src, limit_s: r.limit_s, idle_s: r.idle_s, paused: r.paused, paused_s: r.paused_s,
+      paused_since: r.paused_since, pause_reason: r.pause_reason, pause_until: r.pause_until, needs: r.needs };
+  });
+}
+const FLOOR_N = 16, IP_SLOTS = 4, ipTask = r => 'ipt:' + (r.job || 'run:' + r.run);
+function ipCubes(A = inPlace()) {
+  const worst = j => ['', 'slow', 'late'].indexOf(tierOf(j));
+  const now = ipJobs(A).map((j, i) => ({ ...j, key: ipTask(A.running[i]) })).sort((a, b) => worst(b) - worst(a));
+  const ended = (A?.recent || []).slice().sort((a, b) => b.at - a.at).map(r =>
+    ({ key: ipTask(r), ip: 1, line: ipLine(r.line), station: 'work', lane: 'work', state: 'ended', label: r.label, ran_s: 0, waited_s: 0 }));
+  const cubes = new Map();
+  for (const j of [...now, ...ended]) if (!cubes.has(j.key)) cubes.set(j.key, j);
+  return [...cubes.values()];
+}
+function floorJobs(id, r) {
+  if (id !== 'work') return { shown: r.slice(0, FLOOR_N), n: r.length };
+  const routed = r.filter(j => !j.ip), ip = ipCubes(), k = Math.min(ip.length, Math.max(IP_SLOTS, FLOOR_N - routed.length));
+  return { shown: [...ip.slice(0, k), ...routed.slice(0, FLOOR_N - k)].sort(jobOrder), n: ip.length + routed.length };
 }
 const ipName = l => l === 'other' ? 'no project' : LN[l] || l;
+const agentHome = () => (F.hosts || []).find(h => h.agent_home)?.id;
 const IP_FAULT = { lost: 'lost', memory: 'killed for memory', stop: 'ignored stop', killed: 'killed' };
 const IP_PROJECTS_N = 4;
-function inPlacePanel() {  // rule R137: one summary line, one line of project counts, and system faults only
+function inPlacePanel() {  // one summary line, one line of project counts, and system faults only
   const A = inPlace();
   if (!A) return '';
   const who = l => `<span style="color:${LC[ipLine(l)] || LC.other}">${esc(ipName(ipLine(l)))}</span>`;
@@ -2249,7 +2438,7 @@ function inPlacePanel() {  // rule R137: one summary line, one line of project c
     `${L ? ` · longest ${fmt(L.wall_s)}${job(L)}` : ''}<br>` +
     A.projects.slice(0, IP_PROJECTS_N).map(p => `${who(p.line)} <b>${p.runs}</b>`).join(' · ') + (more > 0 ? ` · +${more} more` : '') + `</div>`;
   if (A.look.length) h += `<div class="sec">Needs a look</div><div class="rd">` + A.look.map(r => `${who(r.line)} <b>${name(r)}</b>${job(r)} · ` +
-    `<span class="acc">${IP_FAULT[r.why]}</span>${r.wall_s != null ? ' · ' + fmt(r.wall_s) : ''} · ${hm(r.at)}`).join('<br>') +
+    `<span class="acc">${IP_FAULT[r.why]}</span>${r.wall_s != null ? ' · ' + fmt(r.wall_s) : ''} · ${hm(r.at)} ${riverLink('agent:' + r.run, agentHome(), r.at - (r.wall_s || 0))}`).join('<br>') +
     (A.look_n > A.look.length ? `<br>+${A.look_n - A.look.length} more` : '') + `</div>`;
   return h;
 }
@@ -2280,7 +2469,7 @@ function stInfo(id) {
     return {...o, bigCls: n ? 'txt' : 'dim'};
   } else if (id === 'merge') {
     o.big = selected().reduce((n, {id}) => n + (landedHour(id) ?? 0), 0); o.unit = 'landed in 1 h';
-    // rule R144: the Landing station shows the land queues; Merge flags only a land queue it cannot read
+    // the Landing station shows the land queues; Merge flags only a land queue it cannot read
     const missing = landToolProjects().find(({id, landing}) => (landing === 'ledger' ? F.landing[id] : F.landings?.[id]?.queue) == null);
     if (missing) o.sub = `${missing.name} land queue: no data`;
     o.cls = 'dim';
@@ -2316,13 +2505,13 @@ function renderA() {
   BOT = PRV ? null : bottleneck();
   document.getElementById('aSum').innerHTML = `<div class="stw">${statusLine()}</div>` + numbersGrid();
   document.getElementById('aLeg').innerHTML = PRV ? prLegend() :
-    `<span><i class="pl"></i>PR</span><span><i class="cr"></i>test job (dim = waiting)</span><span class="acc">red = late or red</span><span class="warn">amber = slow or flaky</span>`;
+    `<span><i class="pl"></i>PR</span><span><i class="cr"></i>test job (dim = waiting)</span><span class="slow" title="${esc(tierHelp('slow'))}"><i class="cr slow" style="color:${TIER_GLOW.slow.body}"></i>amber glow = slow (over ${tierRow('slow')[1]}× usual)</span><span class="acc" title="${esc(tierHelp('late'))}"><i class="cr late" style="color:${TIER_GLOW.late.body}"></i>red glow = late (over ${tierRow('late')[1]}× usual) or red</span><span class="warn">amber = flaky</span>`;
   curA = new Map();
   const S = [], ST_ = ST(), bott = BOT && BOT.id;
-  S.push(`<defs><linearGradient id="provider-sides" x1="0%" y1="100%" x2="100%" y2="0%"><stop offset=".5" stop-color="#1f2228"/><stop offset=".5" stop-color="#272a31"/></linearGradient><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#4a4f5a"/></marker>
+  S.push(`<defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#4a4f5a"/></marker>
 <marker id="ahr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="${ACC}"/></marker>
 <radialGradient id="bglow"><stop offset="0" stop-color="${ACC}" stop-opacity=".75"/><stop offset=".55" stop-color="${ACC}" stop-opacity=".25"/><stop offset="1" stop-color="${ACC}" stop-opacity="0"/></radialGradient>
-<pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="#2a2d35"/><line x1="0" y1="0" x2="0" y2="8" stroke="#3a3e48" stroke-width="3"/></pattern>${PRV ? prDefs() : ''}</defs><g>`);
+<pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="#2a2d35"/><line x1="0" y1="0" x2="0" y2="8" stroke="#3a3e48" stroke-width="3"/></pattern>${tierGlowDefs()}${PRV ? prDefs() : ''}</defs><g>`);
   // the floor: one flat isometric diamond under the pyramid
   S.push(`<polygon points="${P([[960, 150], [1905, 640], [960, 1130], [15, 640]])}" fill="rgb(18 19 24)"/>`);
   const shown = epShown(), E = shown && shown.e, hot = !!(E && E.open);
@@ -2400,17 +2589,18 @@ function renderA() {
     let s = '';
     if (id === bott) s += `<ellipse class="glow" cx="${cx}" cy="${cy + BD / 2}" rx="170" ry="96" fill="url(#bglow)" style="animation-delay:-${((performance.now() / 1000) % 10).toFixed(2)}s"/>`;
     s += `<g class="hit" data-st="${id}">` + block(cx, cy, BA, BD, id === bott ? '#4a3a3c' : '#3a3e48', '#23262e', '#2d3039');
-    if (r.length) {
-      const big = r.length <= 9, sh = r.slice(0, 16), cols = big ? Math.max(1, Math.ceil(Math.sqrt(sh.length))) : 4;
+    const { shown: sh, n } = PRV ? { shown: [], n: 0 } : floorJobs(id, r);
+    if (n) {
+      const big = n <= 9, cols = big ? Math.max(1, Math.ceil(Math.sqrt(sh.length))) : 4;
       s += cratesOnTop(cx, cy, sh, big ? 17 : 13, big ? 37 : 28, cols, j => {
-        const p = progOf(j), slow = isSlow(j);
-        if (j.ip) return { hollow: true, mark: slow, markC: WARN };
-        return { label: '', mark: slow, markC: WARN, dim: j.paused, prog: p ? p[0] : null, prog1: p ? p[1] : 0 };
+        const p = progOf(j);
+        if (j.ip) return { hollow: true, dim: j.paused, tier: tierOf(j) };
+        return { label: '', tier: tierOf(j), dim: j.paused, prog: p ? p[0] : null, prog1: p ? p[1] : 0 };
       }, id);
-      if (r.length > 16) s += `<text x="${cx}" y="${cy + BA / 2 + BD + 22}" text-anchor="middle" class="xs dim dt">+${r.length - 16}</text>`;
+      if (n > sh.length) s += `<text x="${cx}" y="${cy + BA / 2 + BD + 22}" text-anchor="middle" class="xs dim dt">+${n - sh.length}</text>`;
     }
     // PR pills above the block (a pill is one PR; Web: one landing job)
-    const py = cy - (r.length ? 96 : 62);
+    const py = cy - (n ? 96 : 62);
     if (PRV) s += prOrbs(prAt(id).filter(p => !PR_WAIT.has(p.state)), cx, cy);
     else if (id === 'landing') {
       const calls = Object.fromEntries((CALLS().gating || []).map(c => [c.pr, c]));
@@ -2467,7 +2657,7 @@ function renderA() {
     if (id === 'revert' && PRV) s += prOrbs(prAt('revert'), cx, cy);
     S.push(s + `</g>`);
   }
-  // rule R140: one line per open red (floorRed); no open red, no line (the last cases are in the Revert drawer)
+  // one line per open red (floorRed); no open red, no line (the last cases are in the Revert drawer)
   floorRedLines().forEach((l, i) => S.push(`<g class="hit" data-st="reds"><title>${esc(l.tip)}</title><text x="960" y="${LOOP_Y + i * 26}" text-anchor="middle" class="sm ${l.stop ? 'acc' : 'txt'}">${esc(l.text)}</text></g>`));
   // the culprit pill walks the loop: it stands where the shown step is
   if (E && curSt && hot && !PRV) {
@@ -2481,7 +2671,7 @@ function renderA() {
   const hosts = hostsShown(), HY = 790, hstep = 250, hx0 = 300 + Math.max(0, 6 - hosts.length) * hstep / 2;
   hosts.forEach((h, i) => {
     const cx = hx0 + i * hstep, cy = HY, jobs = onHost(h.id), bx0 = cx - 86;
-    const icon = HOST_ICONS[h.id], provider = icon ? providerTile(icon, bx0, cy - 4, i) : null;
+    const icon = HOST_ICONS[h.id], provider = icon ? providerTile(icon, bx0, cy - 4) : null;
     const cw = h.closed ? closeWords(h.closed) : null;
     const metrics = hostMetrics(h);
     // the card is narrow: the first words of the reason ("closed for restart"); the whole close is its tooltip
@@ -2489,10 +2679,9 @@ function renderA() {
     const note = h.closed ? [cw.warn ? 'closed — no reason given' : (cs.length > 24 ? cs.slice(0, 23) + '…' : cs), cw.warn ? 'warn' : 'acc', closeWords(h.closed, true).text] : h.online === false ? ['offline', 'acc', 'Offline — ' + (h.state_why || '')] : h.outside ? ['busy outside the queue', 'warn'] : h.src === 'rented' ? (!h.boxes ? null : h.boxes.gh ? [h.boxes.by[0][0] + (h.boxes.by.filter(x => x[1]).length > 1 ? ` +${h.boxes.by.filter(x => x[1]).length - 1}` : ''), 'dim'] : h.boxes.waiting ? [`${h.boxes.waiting} job${h.boxes.waiting === 1 ? '' : 's'} wait for a box`, 'warn'] : null) : (h.warn || []).length ? [h.warn[0].split(/:| for |;/)[0], 'warn', 'Online — ' + h.warn.join('; ')] : !h.agent_home && h.cpu_pct == null ? ['no data', 'dim'] : null;
     let s = `<g class="hit" data-host="${esc(h.id)}" tabindex="0" role="button" aria-label="${esc(h.name)}: ${hostUnit(h)}${h.cpu_pct != null ? ', CPU ' + h.cpu_pct + '%' : ''}${note ? ', ' + note[0] : ''}. Open host details">${tgt(cx - 128, cy - 72, 250, 142)}` + (provider?.svg || block(bx0, cy - 4, 38, 22, '#30343d', '#1f2228', '#272a31'));
     if (!provider && h.src !== 'host' && h.src) s += `<polygon points="${P([[bx0 - 38, cy - 4], [bx0, cy + 15], [bx0, cy + 37], [bx0 - 38, cy + 18]])}" fill="url(#hatch)" opacity=".7"/>`;
-    const sh = jobs.slice(0, 9);
-    const [deckX, deckY] = provider?.deck || [bx0, cy - 4];
-    if (sh.length) s += cratesOnTop(deckX, deckY, sh, provider ? 4 : 7, provider ? 8 : 15,
-      Math.min(3, Math.ceil(Math.sqrt(sh.length))), j => ({dim: j.paused, mark: isSlow(j), markC: WARN}), null);
+    const sh = jobs.slice(0, 9), lid = j => ({dim: j.paused, tier: tierOf(j)});
+    if (sh.length) s += provider ? cratesOnDeck(provider.deck, sh, 5, lid) :
+      cratesOnTop(bx0, cy - 4, sh, 7, 15, Math.min(3, Math.ceil(Math.sqrt(sh.length))), lid, null);
     s += `<text x="${cx - 38}" y="${cy - 34}" class="sm txt" style="font-weight:650">${esc(h.name)}<tspan class="xs dim"> ${hostUnit(h)}</tspan></text>`;
     const meter = (lab, v, y, hot) => {
       const w = 64, x0 = cx + 6, f = Math.max(0, Math.min(100, v ?? 0)) / 100 * w;
@@ -2523,7 +2712,7 @@ function renderA() {
   // phone: the pyramid becomes one vertical flow, same order, same truth
   if (PHONE()) {
     const square = (j, cls) => `<i class="${cls}" style="${j.ip ? 'background:none;box-shadow:inset 0 0 0 2px ' : 'background:'}${LC[j.line] || LC.other}"${j.lane === 'hotfix' ? ' role="img" aria-label="Hotfix" title="Hotfix">ϟ' : '>'}</i>`;
-    const sq = (run, wait) => run.length + wait.length ? `<div class="sq">${run.slice(0, 40).map(j => square(j, j.paused ? 'pa' : isSlow(j) ? 's' : '')).join('')}${wait.slice(0, 40).map(j => square(j, isLate(j) ? 'l' : 'w')).join('')}</div>` : '';
+    const sq = (run, wait) => run.length + wait.length ? `<div class="sq">${run.slice(0, 40).map(j => square(j, j.paused ? 'pa' : tierOf(j))).join('')}${wait.slice(0, 40).map(j => square(j, 'w ' + tierOf(j))).join('')}</div>` : '';
     const pills = (list, limit = 10) => list.length ? `<div class="pls">${list.slice(0, limit).map(t => `<em style="--c:${LC[t.line]};${t.word || t.state === 'red' ? 'border-color:' + (WORDC[t.word] || ACC) : ''}">${esc(t.label)}${t.word ? ' <span style="color:' + (WORDC[t.word] || ACC) + '">' + esc(t.word) + '</span>' : ''}</em>`).join('')}${list.length > limit ? ` +${list.length - limit}` : ''}</div>` : '';
     const stepRow = id => {
       const info = stInfo(id), { run, wait } = stationJobs(id), tk = toksAt(id);
@@ -2535,8 +2724,8 @@ function renderA() {
         (info.sub ? `<div class="vsub ${info.cls}">${esc(info.sub)}</div>` : '') + (info.turn || info.sub2 ? `<div class="vsub dim dt">${esc(info.turn || info.sub2)}</div>` : '') +
         pills(tk, id === 'landing' ? Infinity : 10) + (id === 'merge' || id === 'verdict' ? '' : sq(run.filter(j => !j.inGate), wait)) + extra + `</div>`;
     };
-    // rule R123 item 4, rule R122: Verdict -> (bisect) -> Revert (back to author) -> Agent work; Landing's RED or
-    // CONFLICT also comes to Revert. rule R128: the same order as the floor: Revert directly under Merge
+    // Verdict -> (bisect) -> Revert (back to author) -> Agent work; Landing's RED or
+    // CONFLICT also comes to Revert. the same order as the floor: Revert directly under Merge
     const rBks = BACKS().map(x => ({ line: nm('app'), label: '#' + x.pr, word: 'reverted', state: 'red' }));
     const rLbs = landBack.map(t => Object.assign({}, t, { word: (t.word === 'RED' ? 'red' : 'conflict') + (t.at ? ' ' + hm(t.at) : '') }));
     const loopRow = `<div class="vs loop ${hot || rLbs.length || rBks.length ? 'hot' : ''}" data-st="reds" tabindex="0" role="button"><div class="vh"><b>↩ Revert</b></div>` +
@@ -2558,7 +2747,7 @@ function glide(el, pts, max = 1700) {
 // motion on the floor: compare this render with the last one, key by job (PR view: by PR)
 function animateA() {
   const svg = document.getElementById('aSvg');
-  const prev = prevA; prevA = curA;
+  const prev = prevA, stale = staleNext; prevA = curA; staleNext = false;
   const els = new Map([...svg.querySelectorAll('.cr')].map(e => [e.dataset.k, e]));
   const pulses = [...svg.querySelectorAll('.cr.pulse')];
   const t = performance.now() / 1000;
@@ -2577,8 +2766,8 @@ function animateA() {
   for (const [k, p] of prev) if (!curA.has(k)) leave.push([k, p]);
   let budget = MAXMOVE - beltsMoving - (BOT ? 1 : 0);
   const changes = moves.length + arrive.length + leave.length;
-  const plain = changes > budget;
-  budget -= Math.min(changes, budget);
+  const big = changes > budget || bigCorrection(moves.length, arrive.length + leave.length, Math.max(prev.size, curA.size), stale);
+  budget -= Math.min(big ? 0 : changes, budget);
   // pulses fill what is left of the budget; their phase follows the clock, so a refresh does not restart them
   pulses.forEach((e, i) => {
     if (i < budget) { e.querySelector('.pg').style.animationDelay = `-${(t % 5.6).toFixed(2)}s`; }
@@ -2594,35 +2783,42 @@ function animateA() {
     ghosts.appendChild(g);
     return g;
   };
-  const prLive = new Set(PRS().map(p => 'pr:' + p.key));
-  for (const [k, p] of leave) {
-    if (p.pr) {   // a PR that left the floor: one from Release goes on to Users, any other fades where it stood
-      if (plain || prLive.has(k) || !p.exit) { ghost(p, 'fade'); continue; }
-      const via = p.st === 'release' ? [] : [...prRoute(p.st, 'release'), 'release'];
-      const g = ghost(p, 'prx'), d = glide(g, [[0, 0], ...via.map(s => prTop(s, p)), [USERS[0] - p.x, USERS[1] - 14 - p.y]]);
-      g.animate([{ opacity: 1 }, { opacity: 1, offset: .7 }, { opacity: 0 }], { duration: d, fill: 'forwards' });
-      continue;
-    }
-    const gone = !live.has(k.slice(2));
-    if (plain || !gone || !p.run) { ghost(p, 'fade'); continue; }   // folded, cancelled or plain mode: fade only
-    const nx = p.st ? NEXT[p.st] : null;
-    if (!nx) { ghost(p, 'fade'); continue; }                        // no next station (agent work, machine): fade
-    const [tx, ty] = nx === 'users' ? USERS : [POS[nx][0], POS[nx][1] - 10];
-    ghost(p, 'leave', tx - p.x, ty - p.y, 1.6);
-  }
   const start = [];
-  for (const [k, p, c] of moves) {
-    const e = els.get(k);
-    if (!e || plain) continue;
-    if (c.pr) { glide(e, [[p.x - c.x, p.y - c.y], ...prRoute(p.st, c.st).map(s => prTop(s, c)), [0, 0]]); continue; }
-    e.style.transform = `translate(${p.x - c.x}px,${p.y - c.y}px)`; start.push(e);
-  }
-  for (const [k, c] of arrive) {
-    const e = els.get(k); if (!e) continue;
-    if (plain || !c.st) { e.style.opacity = '0'; start.push(e); continue; }
-    const [bx, by] = c.back || [0, -1];
-    e.style.transform = c.run ? 'translate(0px,-28px)' : `translate(${bx * 46}px,${by * 46}px)`;
-    e.style.opacity = '0'; start.push(e);
+  if (big) {   // a big correction: everything shown fades up while the new floor settles into place, top to bottom
+    for (const p of prev.values()) ghost(p, 'lift');
+    const order = [...els].filter(([k]) => curA.has(k)).sort(([a], [b]) => curA.get(a).y - curA.get(b).y);
+    order.forEach(([, e], i) => { e.style.setProperty('--sd', `${FIX.lag + Math.round(FIX.spread * i / Math.max(1, order.length - 1))}ms`); e.classList.add('settle'); });
+    fixUntil = performance.now() + FIX.lag + FIX.spread + FIX.settle;
+  } else {
+    const prLive = new Set(PRS().map(p => 'pr:' + p.key));
+    for (const [k, p] of leave) {
+      if (p.pr) {   // a PR that left the floor: one from Release goes on to Users, any other fades where it stood
+        if (prLive.has(k) || !p.exit) { ghost(p, 'fade'); continue; }
+        const via = p.st === 'release' ? [] : [...prRoute(p.st, 'release'), 'release'];
+        const g = ghost(p, 'prx'), d = glide(g, [[0, 0], ...via.map(s => prTop(s, p)), [USERS[0] - p.x, USERS[1] - 14 - p.y]]);
+        g.animate([{ opacity: 1 }, { opacity: 1, offset: .7 }, { opacity: 0 }], { duration: d, fill: 'forwards' });
+        continue;
+      }
+      const gone = !live.has(k.slice(2));
+      if (!gone || !p.run) { ghost(p, 'fade'); continue; }   // folded or cancelled: fade only
+      const nx = p.st ? NEXT[p.st] : null;
+      if (!nx) { ghost(p, 'fade'); continue; }                        // no next station (agent work, machine): fade
+      const [tx, ty] = nx === 'users' ? USERS : [POS[nx][0], POS[nx][1] - 10];
+      ghost(p, 'leave', tx - p.x, ty - p.y, 1.6);
+    }
+    for (const [k, p, c] of moves) {
+      const e = els.get(k);
+      if (!e) continue;
+      if (c.pr) { glide(e, [[p.x - c.x, p.y - c.y], ...prRoute(p.st, c.st).map(s => prTop(s, c)), [0, 0]]); continue; }
+      e.style.transform = `translate(${p.x - c.x}px,${p.y - c.y}px)`; start.push(e);
+    }
+    for (const [k, c] of arrive) {
+      const e = els.get(k); if (!e) continue;
+      if (!c.st) { e.style.opacity = '0'; start.push(e); continue; }
+      const [bx, by] = c.back || [0, -1];
+      e.style.transform = c.run ? 'translate(0px,-28px)' : `translate(${bx * 46}px,${by * 46}px)`;
+      e.style.opacity = '0'; start.push(e);
+    }
   }
   svg.getBoundingClientRect();
   requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -2774,14 +2970,14 @@ function tickBars() {
     root.classList.toggle('live', motion() && rows.length <= MAXMOVE);
     rows.forEach(e => {
       if (!e.dataset.s) return;
-      const st = e.dataset.s, ran = st === 'running' ? +e.dataset.ran + a : 0, wait = st === 'running' || e.dataset.waitPaused ? +e.dataset.wait : +e.dataset.wait + a;
+      const st = e.dataset.s, ran = st === 'running' ? (e.dataset.paused ? +e.dataset.ran : +e.dataset.ran + a) : 0, wait = st === 'running' || e.dataset.waitPaused ? +e.dataset.wait : +e.dataset.wait + a;
       const T = barT(st, ran, wait);
       const u = e.querySelector('.u'), wr = e.querySelector('.wr'), w = e.querySelector('.w');
       // only bars whose length changed get a new transform (old jobs grow by less than 0.1 % a second)
       const key = T.u + T.wr + T.w;
       if (e._t !== key) {
         e._t = key;
-        if (u) u.style.transform = T.u;
+        if (u) u.style.setProperty('--k', T.u);
         if (wr) wr.style.transform = T.wr;
         if (w) w.style.transform = T.w;
       }
@@ -2793,15 +2989,17 @@ function tickBars() {
 }
 
 // ================= panel =================
-let panel = null, opener = null; // {st}, {host} or {pr}
+let panel = null, opener = null; // {st}, {host}, {pr} or {run, host, at}
+const paintSelected = () => document.querySelectorAll('#cApp .p,#cApp .qi').forEach(e => e.classList.toggle('selected', (e.dataset.run ?? e.dataset.job) === panel?.run));
 function openPanel(p, from) { panel = p; opener = from || document.activeElement; renderPanel(true); setHash(); }
 function closePanel() {
-  panel = null; document.getElementById('panel').classList.remove('on'); setHash();
+  panel = null; document.getElementById('panel').classList.remove('on'); setHash(); paintSelected();
   if (opener && document.contains(opener)) opener.focus();
-  else { const k = opener && opener.dataset && (opener.dataset.st || opener.dataset.host); const e = k && document.querySelector(`.view.on [data-st="${k}"][tabindex],.view.on [data-host="${k}"][tabindex]`); if (e) e.focus(); }
+  else { const k = opener && opener.dataset && (opener.dataset.run || opener.dataset.st || opener.dataset.host); const e = k && document.querySelector(`.view.on [data-run="${k}"],.view.on [data-st="${k}"][tabindex],.view.on [data-host="${k}"][tabindex]`); if (e) e.focus(); }
 }
 function renderPanel(first) {
   const el = document.getElementById('panel');
+  paintSelected();
   if (!panel) return el.classList.remove('on');
   const body0 = document.getElementById('pBody');
   const before = el.classList.contains('on') ? snapRows(body0) : null;
@@ -2809,7 +3007,9 @@ function renderPanel(first) {
   const focusedRow = focused?.matches('.host-job-link, .job-target') && focused.closest('#pBody .r');
   let head = '', body = '';
   PK = [];
-  if (panel.pr) {
+  if (panel.run != null) {
+    ({ head, body } = runPanel(panel));
+  } else if (panel.pr) {
     ({ head, body } = prPanel(panel.pr));
   } else if (panel.st === 'reds') {
     ({ head, body } = redsPanel());
@@ -2829,11 +3029,11 @@ function renderPanel(first) {
     const mergeHistory = st === 'merge' ? mergeRows() : null;
     if (mergeHistory) cnt = `<span class="c"><b>${mergeHistory.length}</b>PR${mergeHistory.length === 1 ? '' : 's'} merged${F.merge_history_since != null ? ' since ' + hm(F.merge_history_since) : ''}</span>`;
     else if (hasVerdict) { const n = openReds.length; cnt = `<span class="c ${n ? 'acc' : ''}"><b>${n}</b>open red${n === 1 ? '' : 's'}</span>`; }
-    else if (jobsSt) cnt = `<span class="c"><b>${st === 'landing' ? gateN : running}</b>${st === 'landing' ? `PR${gateN === 1 ? '' : 's'} in gate` : runWord(st)}</span>${paused ? `<span class="c"><b>${paused}</b>paused</span>` : ''}${st === 'landing' ? `<span class="c"><b>${running}</b>job${running === 1 ? '' : 's'}</span>` : ''}${wait.length ? `<span class="c"><b>${wait.length}</b>wait</span>` : ''}${st === 'work' && inPlace() ? `<span class="c ip"><b>${run.filter(j => j.ip).length}</b>in place</span>` : ''}${held.length ? `<span class="c"><b>${held.length}</b>held</span>` : ''}${late ? `<span class="c acc"><b>${late}</b>late !</span>` : ''}${slow ? `<span class="c warn"><b>${slow}</b>slow !</span>` : ''}`;
+    else if (jobsSt) cnt = `<span class="c"><b>${st === 'landing' ? gateN : running}</b>${st === 'landing' ? `PR${gateN === 1 ? '' : 's'} in gate` : runWord(st)}</span>${paused ? `<span class="c"><b>${paused}</b>paused</span>` : ''}${st === 'landing' ? `<span class="c"><b>${running}</b>job${running === 1 ? '' : 's'}</span>` : ''}${wait.length ? `<span class="c"><b>${wait.length}</b>wait</span>` : ''}${st === 'work' && inPlace() ? `<span class="c ip"><b>${run.filter(j => j.ip).length}</b>in place</span>` : ''}${held.length ? `<span class="c"><b>${held.length}</b>held</span>` : ''}${tierCounts(late, slow)}`;
     head = `<h2 id="pTitle">${esc(S.name)}${bott ? ' <span style="color:var(--acc);font-size:2rem">▲ bottleneck</span>' : ''}</h2>` + cnt + FDOT;
     if (!['verdict', 'release', 'merge', 'landing'].includes(st)) body = stationNote(st);
     if (st === 'batch') body += batchNotes(run);
-    // rule R132: what runs now and for how long first; the history (landings, answers, batches) below it
+    // what runs now and for how long first; the history (landings, answers, batches) below it
     if (jobsSt) {
       const jobs = st === 'batch' ? [...run, ...wait] : byPhase([...run, ...wait, ...held]);
       const rows = jobs.map(st === 'work' ? workRow : j => row(j)).join('');
@@ -2866,21 +3066,18 @@ function renderPanel(first) {
     if (!h) return closePanel();
     const jobs = byPhase(h.agent_home ? ipJobs({ ...F.agent_runs, running: agentRunsOn(h) }) : onHost(h.id));
     const count = h.agent_home ? hostUnit(h) : `<b>${jobs.length}</b>running`;
-    head = `<h2 id="pTitle">${homeStar(h)}${esc(h.name)}</h2><span class="c">${count}</span>` + FDOT;
+    head = `<h2 id="pTitle">${homeStar(h)}${esc(h.name)}</h2><span class="c">${count}</span>` + tierCounts(tierCount(jobs, 'late'), tierCount(jobs, 'slow')) + FDOT;
     kSec('Meters', h.src === 'queue' ? 'CPU and memory use. Striped: an estimate.' : 'CPU and memory use of the machine.');
     body = `<div class="hm">${meters(h)}</div>` + (h.closed ? `<div class="note ${closeWords(h.closed).warn ? 'warn' : 'acc'}">${esc(closeWords(h.closed, true).text)}</div>` : '') +
       (jobs.length ? axis() + jobs.map(j => row(j, ST()[jobStation(j)]?.name, true)).join('')
-        : h.agent_home ? '' : axis() + '<div class="note">No jobs</div>');
-  }
-  if (panel.host) {
-    const h = F.hosts.find(x => x.id === panel.host);
-    body += attemptHistory('host-attempts:' + h.id, h.attempt_health?.recent);
+        : h.agent_home ? '' : axis() + '<div class="note">No jobs</div>') + attemptHistory('host-attempts:' + h.id, h.attempt_health?.recent);
   }
   const header = document.getElementById('pHead');
   head += '<button class="x" id="pClose">Close ✕</button>';
   if (!first && tab === 'river') morphHTML(header, head);
   else header.innerHTML = head;
-  body0.innerHTML = body;
+  if (!first && panel.run != null) morphHTML(body0, body);
+  else body0.innerHTML = body;
   watchMore(body0);
   const findRow = key => body0.querySelector(`.r[data-k="${CSS.escape(key)}"]`);
   let target = panel.job && findRow(panel.job);
@@ -2914,20 +3111,56 @@ function renderPanel(first) {
     focus?.focus({ preventScroll: true });
   }
 }
+function runRow(k) {
+  if (!F.jobs) return null;
+  const r = riverRuns().find(x => String(x.k) === k), j = F.jobs.find(x => String(keyOf(x)) === k);
+  const look = !r && F.agent_runs?.look?.find(a => 'agent:' + a.run === k);
+  if (look) return { k, host: agentHome(), line: look.line, lane: 'agent', label: look.label, status: IP_FAULT[look.why], caller_job: look.job,
+    ...(look.wall_s != null && { wall_s: look.wall_s, started_at: look.at - look.wall_s, finished_at: look.at }) };
+  if (!r) return j?.state !== 'waiting' ? null : { ...j, k, status: 'waiting', attempt_reason: queuePlace(j),
+    queued_at: (F.queue?.at ?? nowS()) - (j.waited_s || 0), waited_s: (j.active_wait_s ?? j.waited_s ?? 0) + (j.wait_paused ? 0 : dataAge() || 0) };
+  const live = j || F.agent_runs?.running?.find(a => 'agent:' + a.run === k) || {};
+  return { ...r, usual_s: r.usual_s ?? live.usual_s, limit_s: r.limit_s ?? live.limit_s, idle_s: live.idle_s, waited_s: r.waited_s ?? live.waited_s,
+    cmd: r.cmd ?? live.cmd, caller: r.caller ?? live.caller, paused: live.paused, paused_s: live.paused_s,
+    paused_since: live.paused_since, pause_reason: live.pause_reason, pause_until: live.pause_until };
+}
+function runPanel({ run, host }) {
+  const r = runRow(run), hostLink = id => `<a class="host-job-link" href="#river:host=${encodeURIComponent(id)}">${esc(hostName(id))}</a>`;
+  if (!r) return { head: `<h2 id="pTitle">Run</h2>`, body: '<div class="note">This run is not in the loaded history.</div>' + (host ? `<div class="rd">${hostLink(host)}</div>` : '') };
+  const [word, ...why] = runOutcome(r), n = nowS(), wait = waitText(r), took = Math.max(0, runTook(r, n) - (r.paused_s || 0)), over = took / r.usual_s;
+  const when = t => (dayKey(t) === dayKey(n) ? '' : dayWord(t) + ' ') + hm(t);
+  const usual = !(r.usual_s > 0) ? (r.limit_s > 0 ? ` · ${took > r.limit_s ? `<span class="late">past</span>` : 'limit'} ${fmtMS(r.limit_s)}` : '')
+    : ` · ${over >= 1.1 ? `<span class="${tier(took, r.usual_s)}">${over.toFixed(1)}× the usual</span>` : 'usual'} ~${fmtMS(r.usual_s)}`;
+  const repos = new Set((F.merge_history || []).filter(m => m.line === r.line && m.repo).map(m => m.repo));
+  const pr = repos.size === 1 ? `<a class="host-job-link" href="https://github.com/${esc([...repos][0])}/pull/${esc(r.pr)}" target="_blank" rel="noopener">#${esc(r.pr)}</a>` : '#' + esc(r.pr);
+  const job = r.finished_at == null && Object.hasOwn(ST(), r.station) ? jobHash(r.station, r.lane === 'agent' ? 'ip:' + r.k.slice(6) : r.k, 'river') : '';
+  const facts = [['Command', r.cmd && `<code>${esc(r.cmd)}</code>`], ['Host', r.host != null && hostLink(r.host)], ['Lane', esc(r.lane)],
+    ['Project', r.line !== 'other' && esc(LN[r.line])], ['PR', r.pr != null && pr], r.caller_job != null ? [esc(nm('Agent')) + ' job', esc(r.caller_job)] : ['Caller', esc(r.caller)],
+    ['Paused', r.paused && esc(pauseInfo(r))],
+    ['Idle', !r.paused && r.idle_s >= 600 && `<span class="acc">idle ${esc(fmtS(r.idle_s))}</span> · almost no CPU`],
+    ['Queued', wait && `${when(r.queued_at ?? r.started_at - runWait(r))} · ${wait}`], ['Started', r.started_at != null && when(r.started_at)],
+    ['Ended', r.finished_at != null && when(r.finished_at)], [r.finished_at == null ? (r.paused ? 'Ran before pause' : 'Running') : 'Took', r.started_at != null && fmtMS(took) + usual]];
+  return { head: `<h2 id="pTitle">${esc(runText(r))}</h2><span class="c ${RUN[r.status]?.tone || ''}"><b>${esc(word)}</b>${esc(why.join(' · '))}</span>` + FDOT,
+    body: (runText(r).includes(r.label) ? '' : `<div class="sub">${esc(r.label)}</div>`) +
+      `<div class="rtw"><table class="rt"><tbody>${facts.filter(([, v]) => v).map(([a, v]) => `<tr><th>${a}</th><td class="w">${v}</td></tr>`).join('')}</tbody></table></div>` +
+      (job ? `<div class="rd"><a class="host-job-link" href="${esc(job)}">Open in ${esc(ST()[r.station].name)}</a></div>` : '') };
+}
 function clickTarget(e) {
+  if (e.target.closest('.rvk')) return;
   if (e.target.closest('.qrow') && !e.target.closest('[data-st]')) return;
   const r = e.target.closest('#cApp .r[data-k]'), st = r && (r.closest('[data-st]')?.dataset.st || r.dataset.js);
   if (st) return openPanel({ st, job: r.dataset.k }, r);
-  const t = e.target.closest('[data-pr],[data-st],[data-host]');
+  const t = e.target.closest('[data-run],[data-pr],[data-st],[data-host]');
   if (!t) return;
-  if (t.dataset.pr) openPanel({ pr: t.dataset.pr }, t);
+  if (t.dataset.run) openPanel({ run: t.dataset.run }, t);
+  else if (t.dataset.pr) openPanel({ pr: t.dataset.pr }, t);
   else if (t.dataset.st) openPanel(t.dataset.job ? { st: t.dataset.st, job: t.dataset.job } : { st: t.dataset.st }, t);
   else openPanel({ host: t.dataset.host }, t);
 }
 for (const id of ['vA', 'vC']) {
   const v = document.getElementById(id);
   v.addEventListener('click', clickTarget);
-  v.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[data-pr],[data-st],[data-host]')) { e.preventDefault(); clickTarget(e); } });
+  v.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[data-run],[data-pr],[data-st],[data-host]')) { e.preventDefault(); clickTarget(e); } });
 }
 document.getElementById('panel').addEventListener('click', e => {
   if (e.target.id === 'pClose') return closePanel();
@@ -2958,7 +3191,7 @@ const prName = p => `${LN[p.line] || p.line} ${p.pr != null ? 'PR #' + p.pr : 'l
 const PR_QUEUE = { waiting_gate: 'landing', waiting_batch: 'batch', no_verdict: 'batch', no_release: 'release' };
 const PR_WAIT = new Set(Object.keys(PR_QUEUE));
 const prFloor = p => PR_QUEUE[p.state] || p.stage;
-// rule R155: a PR the factory works on now (in a gate, in a batch, or a red batch while its bisect or revert runs)
+// a PR the factory works on now (in a gate, in a batch, or a red batch while its bisect or revert runs)
 // wears a slow arc and a soft glow; waiting and resting PRs stay still
 const redWorks = (p, r) => r.line === p.line && (p.state === 'red_batch' ? (r.bisect || {}).state === 'running'
   : !!r.culprit && (r.culprit.pr != null ? r.culprit.pr === p.pr : !!p.sha && String(r.culprit.sha || '').slice(0, 7) === p.sha.slice(0, 7))
@@ -2989,8 +3222,9 @@ function prInfo(id) {   // a station's headline in PR view: a PR count with its 
     if (n('culprit')) { o.sub = `${n('culprit')} named culprit${n('culprit') === 1 ? '' : 's'}`; o.cls = 'acc'; }
     if (o.big) o.bigCls = 'acc';
   } else if (id === 'release') {
+    const vFlaky = at.filter(p => p.state === 'verified' && p.verdict === 'flaky').length, vGreen = n('verified') - vFlaky;
     o.big -= n('verified'); o.unit = prN(o.big, 'released');
-    o.sub = [n('direct') && `${n('direct')} straight from Merge`, n('verified') && `${n('verified')} verified green`].filter(Boolean).join(' · ');
+    o.sub = [n('direct') && `${n('direct')} straight from Merge`, vGreen && `${vGreen} verified green`, vFlaky && `${vFlaky} Passed on retry`].filter(Boolean).join(' · ');
   }
   else if (id === 'revert') { o.big = at.filter(p => p.back).length; o.unit = prN(o.big, o.big === 1 ? 'back with its author' : 'back with authors'); if (n('fixed_later')) o.sub = `${n('fixed_later')} fixed by a later landing`; }
   o.bigCls = o.bigCls === 'acc' ? 'acc' : o.big ? 'txt' : 'dim';
@@ -3088,7 +3322,7 @@ function prPhone() {   // the phone: the same stages as one vertical list, each 
   return `<div class="vflow"><div class="ve">Agents</div>${stages.map(id => row(id) + (id === 'merge' ? row('revert') : '')).join('')}<div class="ve">Users</div></div>`;
 }
 
-// ================= status icon tooltips (rule R112) =================
+// ================= status icon tooltips =================
 // one tooltip for every icon: on hover, on keyboard focus, or on a tap (a tap keeps it open; a second tap, a tap elsewhere
 // or Esc closes it). A refresh rebuilds the rows: the tooltip and the focus move to the same icon in the new rows.
 const TIP = document.getElementById('tip');
@@ -3156,7 +3390,7 @@ document.addEventListener('click', e => {
 document.addEventListener('scroll', e => { if (e.target !== TIP && tipEl && document.contains(tipEl)) tipAt(tipEl); }, true);
 
 // ================= tabs and options =================
-const TABS = ['machines', 'factory', 'river'];
+const TABS = ['machines', 'factory', 'river', 'gate'];
 const projectFilter = document.getElementById('projectFilter');
 const projectSummary = projectFilter.querySelector('summary');
 const projectOptions = document.getElementById('projectOptions');
@@ -3211,11 +3445,37 @@ document.addEventListener('click', e => {
 });
 let tab = null;
 function setHash() {
-  const view = tab === 'factory' && prView() ? 'view=prs' : '';
-  const h = panel?.job ? jobHash(panel.st, panel.job, tab) : panel?.pr ? `#factory:pr?${view}&pr=${encodeURIComponent(panel.pr)}` :
+  if (tab === 'gate') {
+    const h = '#gate' + (gateQuery ? ':' + gateQuery : '');
+    if (location.hash !== h) history.replaceState(null, '', h);
+    return;
+  }
+  const view = tab === 'factory' && prView() ? 'view=prs' : '', run = panel?.run != null && (runRow(panel.run) || {});
+  const h = run ? runHash(panel.run, run.host ?? panel.host, run.started_at ?? panel.at) : panel?.job ? jobHash(panel.st, panel.job, tab) : panel?.pr ? `#factory:pr?${view}&pr=${encodeURIComponent(panel.pr)}` :
     '#' + tab + (panel ? ':' + (panel.st ? panel.st : 'host=' + encodeURIComponent(panel.host)) : '') + (view ? '?' + view : '');
   if (location.hash !== h) history.replaceState(null, '', h);
 }
+let gateQuery = '', gateShown = null;
+function gateView(active) {
+  const v = document.getElementById('vG');
+  if (!active) { v.textContent = ''; gateShown = null; return; }
+  if (v.firstChild && gateShown === gateQuery) return;
+  v.textContent = '';
+  const f = document.createElement('iframe');
+  f.title = 'Gate';
+  f.src = `/gate?embed=1${gateQuery ? '&' + gateQuery : ''}`;
+  f.addEventListener('load', () => { try { f.contentWindow.addEventListener('keydown', onKey); } catch (e) { } });
+  v.appendChild(f);
+  gateShown = gateQuery;
+}
+window.addEventListener('message', e => {
+  const d = e.data;
+  if (e.origin !== location.origin || !d || d.heavy !== 'state' || d.tab !== 'gate' || typeof d.q !== 'string' || d.q.length > 400) return;
+  const f = document.querySelector('#vG iframe');
+  if (!f || e.source !== f.contentWindow) return;
+  gateQuery = gateShown = new URLSearchParams(d.q).toString();
+  if (tab === 'gate') setHash();
+});
 function frame() { return document.querySelector('#vM iframe'); }
 function machines() {
   const v = document.getElementById('vM');
@@ -3275,7 +3535,9 @@ function show(t, keepPanel) {
   document.getElementById('vM').classList.toggle('on', t === 'machines');
   document.getElementById('vA').classList.toggle('on', t === 'factory');
   document.getElementById('vC').classList.toggle('on', t === 'river');
-  if (!keepPanel) panel = null;
+  document.getElementById('vG').classList.toggle('on', t === 'gate');
+  gateView(t === 'gate');
+  if (t === 'gate' || !keepPanel) panel = null;
   if (!panel) document.getElementById('panel').classList.remove('on');
   if (t === 'machines') machines();
   paintOpts();
@@ -3291,7 +3553,7 @@ function onKey(e) {
   }
   if (e.key === 'Escape' && (tipFk || tipLabel)) { tipHide(); e.preventDefault(); return; }   // Esc closes the tooltip first; focus stays
   if (e.ctrlKey || e.metaKey || e.altKey || /input|textarea|select/i.test((e.target && e.target.tagName) || '')) return;
-  if (e.key >= '1' && e.key <= '3') { show(TABS[+e.key - 1]); e.preventDefault(); }
+  if (e.key >= '1' && e.key <= String(TABS.length)) { show(TABS[+e.key - 1]); e.preventDefault(); }
   else if (e.key === 'Escape' && panel && keyOpen) { toggleKey(false); document.getElementById('pKeyBtn').focus(); }
   else if (e.key === 'Escape' && panel) closePanel();
 }
@@ -3299,7 +3561,7 @@ document.addEventListener('keydown', onKey);
 document.getElementById('tabs').addEventListener('click', e => { const b = e.target.closest('button'); if (b) show(b.dataset.tab); });
 document.getElementById('tabs').addEventListener('keydown', e => {
   if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
-  const i = (TABS.indexOf(tab) + (e.key === 'ArrowRight' ? 1 : 2)) % 3;
+  const i = (TABS.indexOf(tab) + (e.key === 'ArrowRight' ? 1 : TABS.length - 1)) % TABS.length;
   show(TABS[i]); document.querySelector(`#tabs [data-tab="${TABS[i]}"]`).focus(); e.preventDefault();
 });
 // an animated status icon off screen (a scrolled list, a folded section) stops its loop; the tab hidden stops all
@@ -3314,10 +3576,12 @@ function render(fresh) {
   const empty = document.getElementById('empty');
   if (empty) empty.hidden = F?.fleet !== 'empty';
   if (!F || !F.stations) return;
+  clearTimeout(fixWait);
+  if (!fresh && tab === 'factory' && performance.now() < fixUntil) { fixWait = setTimeout(render, fixUntil - performance.now()); return; }   // the newest data lands after the correction
   if (refreshProjectOptions()) paintOpts();
   const wasted = document.getElementById('wasted');
   const minutes = F.attempt_health?.wasted_job_minutes;
-  wasted.hidden = tab === 'machines' || minutes == null;
+  wasted.hidden = (tab !== 'factory' && tab !== 'river') || minutes == null;
   wasted.textContent = minutes == null ? '' : `wasted: ${minutes} job-minutes in the last hour`;
   const icF = document.activeElement && document.activeElement.matches && document.activeElement.matches('.si') ? document.activeElement.dataset.fk : null;
   // a refresh rebuilds the view: keep keyboard focus on the same station or machine
@@ -3348,6 +3612,8 @@ function render(fresh) {
 function fromHash() {
   panel = null;
   opener = null;
+  const emb = /^gate(?::(.*))?$/s.exec(location.hash.slice(1));
+  if (emb) { gateQuery = new URLSearchParams(emb[1] || '').toString(); return 'gate'; }
   const [path, query] = location.hash.slice(1).split('?', 2);
   try {
     const [t, p] = decodeURIComponent(path).split(':');
@@ -3357,34 +3623,51 @@ function fromHash() {
     if (p === 'pr') panel = q.get('pr') ? { pr: q.get('pr') } : null;
     else if (p?.startsWith('host=')) panel = { host: p.slice(5) };
     else if (p) panel = { st: p, job: q.get('job') };
+    else if (t === 'river' && q.has('job')) { panel = { run: q.get('job'), host: q.get('host'), at: +q.get('at') || null }; OPT.rv = 'timeline'; }
     return t;
   } catch {
     return null;
   }
 }
+function route(fallback) {
+  show(fromHash() || fallback, true);
+  const lanes = panel?.run != null && document.querySelector('#cApp .rvx')?.getBoundingClientRect();
+  if (!lanes) return;
+  const at = panel.at ?? runRow(panel.run)?.started_at, drawer = PHONE() ? innerWidth : document.getElementById('panel').getBoundingClientRect().left;
+  const from = Math.max(lanes.left, document.querySelector('#cApp .lh').getBoundingClientRect().right), to = Math.min(lanes.right, drawer);
+  panTo(at == null ? null : at + winS() * (1 - ((from + to) / 2 - lanes.left) / lanes.width));
+}
 const stored = ls('ci-factory-tab', null);
-show(fromHash() || (TABS.includes(stored) ? stored : (PHONE() ? 'river' : 'factory')), true);
-window.addEventListener('hashchange', () => show(fromHash() || tab, true));
+route(TABS.includes(stored) ? stored : (PHONE() ? 'river' : 'factory'));
+window.addEventListener('hashchange', () => route(tab));
 let rz = 0;
 window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { prevA = null; render(true); }, 150); });
+let polling = false;
 async function poll() {
-  if (document.hidden) return;
+  if (document.hidden || polling) return;
+  polling = true;
+  // Count transit time too. A delayed response must not reset the age of a cached reading.
+  const requestedAt = Date.now();
   try {
     const r = await fetch('/factory/api', { cache: 'no-store' });
-    if (r.ok) {
-      F = await r.json(); gotAt = Date.now();
-      // rule R096: a tab opened before a deploy ran old code on new data (blank cells); load the new page
-      if (F.page_v && PAGE_V && F.page_v !== PAGE_V) { location.reload(); return; }
-      render();
-    }
-  } catch (e) { }
+    if (!r.ok) { pollFailed = true; return; }
+    F = await r.json(); gotAt = requestedAt; pollFailed = false;
+    // a tab opened before a deploy ran old code on new data (blank cells); load the new page
+    if (F.page_v && PAGE_V && F.page_v !== PAGE_V) { location.reload(); return; }
+    render();
+  } catch (e) { pollFailed = true; } finally { polling = false; if (pollFailed) paintFresh(); }
+}
+function catchUp() {   // a tab that comes back fetches at once; data older than STALE_MS arrives as a big correction
+  if (Date.now() - gotAt >= STALE_MS) staleNext = true;
+  poll();
 }
 setInterval(poll, 5000);
 setInterval(() => { paintFresh(); tickBars(); watchIcons(); }, 1000);
 document.addEventListener('visibilitychange', () => {
   document.body.classList.toggle('paused', document.hidden);
-  if (!document.hidden) { prevA = null; poll(); }
+  if (!document.hidden) catchUp();
 });
+window.addEventListener('focus', () => { if (Date.now() - gotAt >= STALE_MS) catchUp(); });
 RM.addEventListener && RM.addEventListener('change', () => render(true));
 document.getElementById('pKeyBtn').innerHTML = KEYSVG;
 document.getElementById('copySample')?.addEventListener('click', e => {
