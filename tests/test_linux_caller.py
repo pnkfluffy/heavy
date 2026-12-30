@@ -1,4 +1,4 @@
-"""heavy on a Linux caller host. The Pro lane is off whatever the config says,
+"""heavy on a Linux caller host. The caller lane is off whatever the config says,
 and no macOS-only local call (sysctl, vm_stat, iostat, mach CPU ticks, APFS cp -c) is made. Import, `heavy where`
 and admission work with a faked sys.platform.
 

@@ -1,8 +1,12 @@
 """`cli.py batch` end to end on temporary Git repositories: green, a planted red that is bisected and reverted, a
 revert that conflicts, and the argv handback with its JSON and environment."""
+import contextlib
 import http.server
+import io
 import json
 import os
+import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,6 +14,9 @@ import threading
 import unittest
 from pathlib import Path
 
+import fast_tools
+
+fast_tools.install()
 PIPELINE = Path(__file__).resolve().parents[1]
 ROOT = PIPELINE.parent
 FACTORY = {
@@ -35,32 +42,96 @@ ENV = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.invalid'
            GIT_COMMITTER_EMAIL='t@example.invalid', COMPUTE_SITE_CONFIG=str(ROOT / 'config' / 'site.example.json'))
 
 
+def product(module):
+    path = os.path.realpath(getattr(module, '__file__', None) or os.sep)
+    inside = os.path.relpath(path, os.path.realpath(ROOT)).split(os.sep)
+    return inside[0] != '..' and 'tests' not in inside
+
+
+def run_cli(argv, env):
+    """`python3 cli.py ARGV` with env, run in this process as its own __main__: a fresh import of every repository
+    module, and the environment, argv, cwd, sys.path and output streams of the test restored after it."""
+    stashed = {name: module for name, module in list(sys.modules.items()) if product(module)}
+    for name in stashed:
+        del sys.modules[name]
+    saved = dict(os.environ), sys.argv, sys.path[:], os.getcwd(), sys.dont_write_bytecode
+    out, err = io.StringIO(), io.StringIO()
+    os.environ.clear()
+    os.environ.update(env)
+    sys.argv = [str(PIPELINE / 'cli.py'), *argv]
+    sys.path.insert(0, str(PIPELINE))
+    code = None
+    try:
+        from engine import tree as engine_tree
+        fast_tools.reuse_git_reads(engine_tree)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            runpy.run_path(str(PIPELINE / 'cli.py'), run_name='__main__')
+    except SystemExit as stop:
+        code = stop.code
+    finally:
+        os.environ.clear()
+        os.environ.update(saved[0])
+        sys.argv, sys.path[:], sys.dont_write_bytecode = saved[1], saved[2], saved[4]
+        os.chdir(saved[3])
+        for name, module in list(sys.modules.items()):
+            if product(module):
+                del sys.modules[name]
+        sys.modules.update(stashed)
+    if code is not None and not isinstance(code, int):
+        err.write('%s\n' % code)
+        code = 1
+    return subprocess.CompletedProcess([sys.executable, str(PIPELINE / 'cli.py'), *argv], code or 0, out.getvalue(),
+                                       err.getvalue())
+
+
+def git(where, *args):
+    return subprocess.run(['git', '-C', str(where), *args], check=True, capture_output=True, text=True,
+                          env=ENV).stdout.strip()
+
+
+def seed(home):
+    """An empty bare remote, its clone with the base commit on main, and hook.py -> the base commit."""
+    remote, repo = home / 'remote.git', home / 'repo'
+    git(home, 'init', '-q', '--template=', '--bare', '-b', 'main', str(remote))
+    git(home, 'clone', '-q', str(remote), str(repo))
+    for config in (remote / 'config', repo / '.git' / 'config'):
+        with config.open('a') as stream:
+            stream.write('[maintenance]\n\tauto = false\n[receive]\n\tautogc = false\n')
+    for rel, text in (('.ci/factory.json', json.dumps(FACTORY, indent=2)),
+                      ('.ci/quarantine.json', '{"version": 1, "entries": []}\n'),
+                      ('check.sh', 'if grep -q bad value; then echo "value is bad"; exit 1; fi\necho ok\n'),
+                      ('value', 'good\n')):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+    git(repo, 'checkout', '-q', '-b', 'main')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'base')
+    (home / 'hook.py').write_text(HOOK)
+    return git(repo, 'rev-parse', 'HEAD')
+
+
 @unittest.skipUnless(TREE, 'a live engine section has no router or examples folder')
 class Batch(unittest.TestCase):
+    git = staticmethod(git)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.seed = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.seed.cleanup)
+        cls.base = seed(Path(cls.seed.name))
+
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.home = Path(self.tmp.name)
-        self.remote = self.home / 'remote.git'
-        self.repo = self.home / 'repo'
-        self.git(self.home, 'init', '-q', '--bare', '-b', 'main', str(self.remote))
-        self.git(self.home, 'clone', '-q', str(self.remote), str(self.repo))
-        self.write('.ci/factory.json', json.dumps(FACTORY, indent=2))
-        self.write('.ci/quarantine.json', '{"version": 1, "entries": []}\n')
-        self.write('check.sh', 'if grep -q bad value; then echo "value is bad"; exit 1; fi\necho ok\n')
-        self.write('value', 'good\n')
-        self.git(self.repo, 'checkout', '-q', '-b', 'main')
-        self.commit('base')
-        self.base = self.head()
-        (self.home / 'hook.py').write_text(HOOK)
-        self.handback = self.home / 'handback.json'
-        self.state = self.home / 'state.json'
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def git(self, where, *args):
-        return subprocess.run(['git', '-C', str(where), *args], check=True, capture_output=True, text=True,
-                              env=ENV).stdout.strip()
+        """A copy of the seeded home whose clone pushes to its own copy of the remote."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        shutil.copytree(self.seed.name, tmp.name, symlinks=True, dirs_exist_ok=True)
+        self.home = Path(tmp.name)
+        self.remote, self.repo = self.home / 'remote.git', self.home / 'repo'
+        self.handback, self.state = self.home / 'handback.json', self.home / 'state.json'
+        config = self.repo / '.git' / 'config'
+        text = config.read_text().replace(str(Path(self.seed.name) / 'remote.git'), str(self.remote))
+        self.assertIn('url = %s\n' % self.remote, text)
+        config.write_text(text)
 
     def write(self, rel, text):
         (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -71,27 +142,27 @@ class Batch(unittest.TestCase):
         self.git(self.repo, 'commit', '-qm', message)
 
     def head(self, ref='HEAD'):
-        return self.git(self.repo, 'rev-parse', ref)
+        return fast_tools.head(self.repo) if ref == 'HEAD' else self.git(self.repo, 'rev-parse', ref)
 
     def land(self, number, rel, text):
         """One pull request: a branch with one commit, merged into main with a merge commit."""
-        self.git(self.repo, 'checkout', '-q', '-b', 'pr%d' % number, 'main')
         self.write(rel, text)
         self.commit('change %s' % rel)
-        self.git(self.repo, 'checkout', '-q', 'main')
-        self.git(self.repo, 'merge', '-q', '--no-ff', '-m', 'Merge pull request #%d from t/pr%d' % (number, number),
-                 'pr%d' % number)
-        return self.head()
+        return fast_tools.merge_last(self.repo, lambda *args: self.git(self.repo, *args),
+                                     'Merge pull request #%d from t/pr%d' % (number, number))
 
-    def batch(self, *extra, pythonpath=None, env=None):
-        argv = [sys.executable, str(PIPELINE / 'cli.py'), 'batch', '--repo', str(self.repo), '--branch', 'main',
-                '--state-file', str(self.state), '--out', str(self.home / 'out'),
+    def batch(self, *extra, pythonpath=None):
+        """`cli.py batch` in this process; with pythonpath, as its own process (PYTHONPATH reaches its imports)."""
+        argv = ['batch', '--repo', str(self.repo), '--branch', 'main', '--state-file', str(self.state),
+                '--out', str(self.home / 'out'),
                 '--hook-cmd', '%s %s %s {json} {text}' % (sys.executable, self.home / 'hook.py', self.handback),
                 *extra]
-        env = dict(env or ENV, PATH='%s%s%s' % (self.home / 'bin', os.pathsep, ENV.get('PATH', '')))
-        if pythonpath:
-            env['PYTHONPATH'] = str(pythonpath)
-        return subprocess.run(argv, capture_output=True, text=True, env=env, timeout=300)
+        env = dict(ENV, PATH='%s%s%s' % (self.home / 'bin', os.pathsep, ENV.get('PATH', '')))
+        if not pythonpath:
+            return run_cli(argv, env)
+        env['PYTHONPATH'] = str(pythonpath)
+        return subprocess.run([sys.executable, str(PIPELINE / 'cli.py'), *argv], capture_output=True, text=True,
+                              env=env, timeout=300)
 
     def sent(self):
         return json.loads(self.handback.read_text())
@@ -211,7 +282,7 @@ class Batch(unittest.TestCase):
                 return None
 
         server = http.server.HTTPServer(('127.0.0.1', 0), Hook)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         culprit = self.land(1, 'value', 'bad\n')
@@ -337,6 +408,40 @@ class Batch(unittest.TestCase):
         self.assertEqual(last.returncode, 0, last.stdout + last.stderr)
         self.assertIn('nothing new', last.stdout)
         self.assertFalse(self.handback.exists())
+
+    def test_direct_base_without_a_batch_still_finds_the_later_culprit(self):
+        direct = dict(FACTORY, type='direct')
+        del direct['batch']
+        base = self.land(1, '.ci/factory.json', json.dumps(direct))
+        self.land(2, '.ci/factory.json', json.dumps(FACTORY))
+        culprit = self.land(3, 'value', 'bad\n')
+        result = self.batch('--last-green', base, '--apply-revert')
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        event = self.sent()['json']
+        self.assertEqual((event['event'], event['culprit']), ('reverted', culprit))
+        self.assertEqual(self.git(self.repo, 'show', 'main:value'), 'good')
+
+    def test_invalid_window_base_escalates_before_confirmation(self):
+        self.land(1, '.ci/factory.json', '{')
+        base = self.head()
+        self.land(2, '.ci/factory.json', json.dumps(FACTORY))
+        self.land(3, 'value', 'bad\n')
+        result = self.batch('--last-green', base, '--apply-revert')
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        event = self.sent()['json']
+        self.assertEqual((event['event'], event.get('culprit'), event.get('revert_commit')),
+                         ('escalated', None, None), event)
+        self.assertIn('invalid suite list', str(event))
+
+    def test_broken_history_is_not_evidence_that_the_red_suite_was_absent(self):
+        self.land(1, 'value', 'bad\n')
+        self.land(2, '.ci/factory.json', '{')
+        self.land(3, '.ci/factory.json', json.dumps(FACTORY))
+        result = self.batch('--last-green', self.base, '--apply-revert')
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        event = self.sent()['json']
+        self.assertEqual((event['event'], event.get('culprit'), event.get('revert_commit')),
+                         ('escalated', None, None), event)
 
     def test_a_suite_added_in_the_window_is_absent_before_it(self):
         self.land(1, 'a.txt', 'a\n')

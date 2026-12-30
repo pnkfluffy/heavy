@@ -1,4 +1,4 @@
-"""The one rerun rule (router/rerun.py, flake step 2): unit, narrowing, skips and verdict."""
+"""The one rerun rule (router/rerun.py): unit, narrowing, skips and verdict."""
 import json
 import os
 import sys
@@ -154,7 +154,7 @@ class Plan(unittest.TestCase):
         self.assertEqual((got.narrowed, got.wait_s, got.deadline_s), (False, 50.0, 250.0))
 
     def test_a_failure_whose_output_names_no_failed_file_gets_no_rerun(self):
-        """Owner decision on review N4: only failed test units rerun, never a whole command (setup, lint, a crash)."""
+        """Only failed test units rerun, never a whole command (setup, lint, a crash)."""
         got = rerun.plan(first(argv=("make", "check")), [], no_history, {"rerun": {"prefer_wait_s": 30}}, "on", 0)
         self.assertEqual(got, rerun.Skip("no-units"))
 
@@ -215,9 +215,37 @@ class Decide(unittest.TestCase):
         got = rerun.decide(self.plan("tests/a.test.mjs", "tests/b.test.mjs"), second)
         self.assertEqual((got.verdict, got.same_host, got.per_unit["tests/a.test.mjs"]), ("red", True, "pass"))
 
-    def test_a_unit_without_a_record_takes_the_exit_code(self):
-        self.assertEqual(rerun.decide(self.plan("tests/b.test.mjs"), rerun.Second("J2", "mac-b", 1)).verdict, "red")
-        self.assertEqual(rerun.decide(self.plan("tests/b.test.mjs"), rerun.Second("J2", "mac-b", 0)).verdict, "green")
+    def test_only_one_explicit_pass_recovers_a_requested_unit(self):
+        plan = self.plan("a")
+        cases = [(0, [], None), (1, [], None), (0, ["skip"], "skip"), (0, ["timeout"], "timeout"),
+                 (0, ["fail"], "fail"), (0, ["pass", "fail"], None), (0, ["fail", "pass"], None),
+                 (0, ["skip", "pass"], None), (0, ["pass", "pass"], None)]
+        for code, results, expected in cases:
+            with self.subTest(code=code, results=results):
+                second = rerun.Second("J2", "mac-b", code, [{"file": "a", "outcome": o} for o in results])
+                got = rerun.decide(plan, second)
+                line, = rerun.log_lines(first(), {}, plan, got, second, "on", "T")
+                self.assertEqual((got.verdict, got.per_unit), ("red", {"a": expected}))
+                self.assertEqual((line["rerun"]["outcome"], line["verdict"], line["ending"]), (expected, "red", "fail"))
+                self.assertIn("0 of 1 failed files passed", rerun.summary(first(), got, "on"))
+
+    def test_one_pass_cannot_cover_a_duplicate_request(self):
+        plan = self.plan("a", "a")
+        second = rerun.Second("J2", "mac-b", 0, passed("a", runner="node-test"))
+        got = rerun.decide(plan, second)
+        self.assertEqual((got.verdict, got.per_unit), ("red", {"a": None}))
+        self.assertEqual([line["verdict"] for line in rerun.log_lines(first(), {}, plan, got, second, "on", "T")],
+                         ["red", "red"])
+
+    def test_an_unrequested_pass_cannot_fill_a_gap(self):
+        plan = self.plan("a", "b")
+        second = rerun.Second("J2", "mac-b", 0, passed("a", "c", runner="node-test"))
+        got = rerun.decide(plan, second)
+        self.assertEqual((got.verdict, got.per_unit), ("red", {"a": "pass", "b": None}))
+        lines = rerun.log_lines(first(), {}, plan, got, second, "shadow", "T")
+        self.assertEqual([(line["unit"], line["rerun"]["outcome"], line["verdict"], line["ending"]) for line in lines],
+                         [("a", "pass", "green", "fail"), ("b", None, "red", "fail")])
+        self.assertIn("1 of 2 failed files passed", rerun.summary(first(), got, "shadow"))
 
     def test_a_rerun_that_never_started_is_no_host(self):
         self.assertEqual(rerun.decide(self.plan("tests/b.test.mjs"), rerun.Second(None, None, None)), rerun.Skip("no-host"))
@@ -248,6 +276,15 @@ class Decide(unittest.TestCase):
 
 
 class LogLines(unittest.TestCase):
+    def test_no_child_without_a_distinct_job_id(self):
+        job = first()
+        plan = rerun.plan(job, failed("tests/a.test.mjs"), no_history, {}, "shadow", 0)
+        for value in (None, "", "  ", 123, job.job):
+            with self.subTest(value=value):
+                second = rerun.Second(value, None, None)
+                line, = rerun.log_lines(job, {}, plan, rerun.decide(plan, second), second, "shadow", "T")
+                self.assertNotIn("child", line)
+
     def test_one_line_per_unit_with_both_hosts_and_outcomes(self):
         job = first()
         plan = rerun.plan(job, failed("tests/a.test.mjs", "tests/b.test.mjs"), no_history, {}, "shadow", 0)

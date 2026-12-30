@@ -259,7 +259,7 @@ class CopyReservations(CopyFixture):
             return subprocess.CompletedProcess(command, 0, json.dumps(reservation), '')
 
         select = mock.Mock(side_effect=[('fixture', 'admitted', 1), (None, 'waiting', 0)])
-        with mock.patch.multiple(heavy, _GATE_JOB={}, LOCAL_RUN=str(self.base / 'caller'),
+        with mock.patch.multiple(heavy, _GATE_JOB=heavy.job_record.Job(), LOCAL_RUN=str(self.base / 'caller'),
                                  INSTALLED_CONFIG=str(self.base / 'absent')), \
                 mock.patch.object(heavy, 'gate_backend', return_value=backend), \
                 mock.patch.object(heavy, 'wt_name_for', return_value='copy'), \
@@ -310,7 +310,7 @@ class CopyReservations(CopyFixture):
             return heavy.pick_measured('compute', cfg, None, (1,), [], mock.Mock(), 'test', None)
 
         with contextlib.ExitStack() as stack:
-            stack.enter_context(mock.patch.multiple(heavy, _GATE_JOB={'cmd': 'fixture-command'},
+            stack.enter_context(mock.patch.multiple(heavy, _GATE_JOB=heavy.job_record.Job({'cmd': 'fixture-command'}),
                                                     LOCAL_RUN=str(self.base / 'caller'),
                                                     INSTALLED_CONFIG=str(self.base / 'absent')))
             stack.enter_context(mock.patch.object(heavy, 'gate_backend', side_effect=lambda name, cfg: backends[name]))

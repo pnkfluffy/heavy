@@ -30,6 +30,10 @@ class HistoryExpiry(unittest.TestCase):
         self.expired = {
             self.file(self.data / 'jobs.log.1', 8),
             self.file(self.data / 'cleanup.log.1', 30),
+            self.file(self.data / 'test-results.jsonl.1', 8),
+            self.file(self.data / ('test-results.jsonl.' + old + '.gz'), 0),
+            self.file(self.data / 'shadow-admission.jsonl', 23),
+            self.file(self.data / 'shadow-admission.jsonl.1', 23),
             self.file(self.data / ('queue.log.' + old + '.gz'), 0),
             self.file(self.gate / 'logs' / 'router-old-a1.log', 8),
             self.tree(self.gate / 'work' / 'export-old-abc', 8),
@@ -45,6 +49,9 @@ class HistoryExpiry(unittest.TestCase):
             self.file(self.data / ('jobs-timing.log.' + new + '.gz'), 0),
             self.file(self.data / ('queue.log.' + old), 0),
             self.file(self.data / 'other.jsonl.1', 30),
+            self.file(self.data / 'other.jsonl', 30),
+            self.file(self.data / 'home.jsonl', 13),
+            self.file(self.data / ('test-results.jsonl.' + new + '.gz'), 0),
             self.file(self.gate / 'results.json', 30),
             self.file(self.gate / 'logs' / 'router-new-a1.log', 1),
             self.file(self.gate / 'logs' / 'notes.txt', 30),
@@ -112,8 +119,9 @@ class HistoryExpiry(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX)
             result = self.run_pass(False)
         self.assertEqual(result['skipped_logs'], 'log rotation in progress')
-        self.assertTrue(all(os.path.exists(p) for p in self.expired if p.startswith(str(self.data))))
-        self.assertEqual({row['kind'] for row in result['deleted']}, {'gate-log', 'gate-work'})
+        logs = [p for p in self.expired if p.startswith(str(self.data)) and 'shadow-admission' not in p]
+        self.assertTrue(all(os.path.exists(p) for p in logs))
+        self.assertEqual({row['kind'] for row in result['deleted']}, {'gate-log', 'gate-work', 'retired-log'})
 
     def test_cleanup_log_rotation_waits_for_the_same_lock(self):
         log = self.data / 'cleanup.log'
@@ -126,6 +134,23 @@ class HistoryExpiry(unittest.TestCase):
             cleanup.rotate_log({'cleanup': {'log_cap_mb': cap}})
         self.assertFalse(log.exists())
         self.assertAlmostEqual(os.path.getmtime(str(log) + '.1'), self.now - 20 * DAY, delta=1)
+
+    def test_retired_logs_stay_until_their_last_line_is_seven_days_old(self):
+        for name in ('shadow-admission.jsonl', 'shadow-admission.jsonl.1'):
+            self.age(self.data / name, 6)
+        result = self.run_pass(False)
+        self.assertFalse(any(row['kind'] == 'retired-log' for row in result['deleted']))
+        self.assertTrue((self.data / 'shadow-admission.jsonl').exists())
+        self.assertTrue((self.data / 'shadow-admission.jsonl.1').exists())
+
+    def test_a_linked_retired_log_is_not_followed(self):
+        target = Path(self.file(Path(self.tmp.name) / 'elsewhere' / 'kept.jsonl', 30))
+        os.unlink(self.data / 'shadow-admission.jsonl')
+        (self.data / 'shadow-admission.jsonl').symlink_to(target)
+        os.utime(self.data / 'shadow-admission.jsonl', (self.now - 30 * DAY,) * 2, follow_symlinks=False)
+        result = self.run_pass(False)
+        self.assertNotIn(str(self.data / 'shadow-admission.jsonl'), [row['path'] for row in result['deleted']])
+        self.assertTrue(target.exists() and (self.data / 'shadow-admission.jsonl').is_symlink())
 
     def test_linked_gate_folders_are_not_followed(self):
         elsewhere = Path(self.tmp.name) / 'owner-data'

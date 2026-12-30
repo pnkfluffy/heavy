@@ -147,38 +147,79 @@ class Needs(unittest.TestCase):
         self.assertFalse(outside_job.secret_environment({"CI": "1", "NODE_OPTIONS": "x"}))
 
 
-class RefusalBound(unittest.TestCase):
-    def test_backoff_doubles_and_the_third_refusal_is_the_last(self):
+class RefusalBackoff(unittest.TestCase):
+    def test_transient_reasons_have_capped_backoff_through_fifty_refusals(self):
         environ = {}
-        self.assertIsNone(outside_job.may_ask(environ, 1000.0))
-        self.assertEqual(outside_job.count_refusal(environ, 1000.0), 1)
-        self.assertEqual(outside_job.may_ask(environ, 1059.0), "retry_backoff")
-        self.assertIsNone(outside_job.may_ask(environ, 1060.0))
-        self.assertEqual(outside_job.count_refusal(environ, 1060.0), 2)
-        self.assertEqual(outside_job.may_ask(environ, 1179.0), "retry_backoff")
-        self.assertIsNone(outside_job.may_ask(environ, 1180.0))
-        self.assertEqual(outside_job.count_refusal(environ, 1180.0), 3)
-        self.assertEqual(outside_job.may_ask(environ, 9e9), "refused_3_times")
-        self.assertEqual(outside_job.count_refusal(environ, 9e9), 3)
+        now = 1000.0
+        reasons = ("12 jobs on Fake or with a Fake go (limit 12)", "claim refused: no_capacity",
+                   "claim refused: lease_cleaning", "claim refused: router_http_429",
+                   "claim refused: router_http_503", "claim refused: claim_timeout",
+                   "start: claim refused: ci_snapshot_unavailable", "plug slow", "plug resting", "ciq_refused_take",
+                   "start refused: root /job changed its mount during the check",
+                   "start refused: file data is unreadable (EIO)", "the runner is busy")
+        self.assertIsNone(outside_job.may_ask(environ, now, "fake"))
+        for count in range(1, 51):
+            why = reasons[(count - 1) % len(reasons)]
+            with self.subTest(count=count, why=why):
+                outside_job.count_refusal(environ, now, "fake", why)
+                self.assertEqual(environ[outside_job.REFUSALS_ENV], str(count))
+                now += 60 if count == 1 else 120
+                self.assertEqual(outside_job.may_ask(environ, now - 1, "fake"), "retry_backoff")
+                self.assertIsNone(outside_job.may_ask(environ, now, "fake"))
         self.assertEqual(set(environ), {"HEAVY_OUTSIDE_REFUSALS", "HEAVY_OUTSIDE_RETRY_NOT_BEFORE"})
 
-    def test_the_count_is_read_from_the_environment_of_a_re_exec(self):
-        carried = {"HEAVY_OUTSIDE_REFUSALS": "2", "HEAVY_OUTSIDE_RETRY_NOT_BEFORE": "500.0"}
-        self.assertEqual(outside_job.may_ask(carried, 499.0), "retry_backoff")
-        self.assertEqual(outside_job.count_refusal(carried, 600.0), 3)
-        for broken in ({"HEAVY_OUTSIDE_REFUSALS": "x"}, {"HEAVY_OUTSIDE_REFUSALS": "-1"}, {"HEAVY_OUTSIDE_RETRY_NOT_BEFORE": "nan"},
-                       {"HEAVY_OUTSIDE_RETRY_NOT_BEFORE": "soon"}):
-            self.assertEqual(outside_job.may_ask(broken, 0.0), "refused_3_times", broken)
+    def test_re_exec_keeps_a_legacy_count_and_finite_deadline(self):
+        carried = {"HEAVY_OUTSIDE_REFUSALS": "3", "HEAVY_OUTSIDE_RETRY_NOT_BEFORE": "500.0"}
+        self.assertEqual(outside_job.may_ask(carried, 499.0, "fake"), "retry_backoff")
+        self.assertIsNone(outside_job.may_ask(carried, 500.0, "fake"))
+        outside_job.count_refusal(carried, 500.0, "fake", "claim refused: no_capacity")
+        self.assertEqual(carried[outside_job.REFUSALS_ENV], "4")
+        self.assertEqual(outside_job.may_ask(carried, 619.0, "fake"), "retry_backoff")
+        self.assertIsNone(outside_job.may_ask(carried, 620.0, "fake"))
 
-    def test_a_start_refused_for_the_command_stops_at_once(self):
-        for why in ("not eligible: command reads a credential", "claim refused: not eligible: x", "start refused: argv",
-                    "argv must be a list of strings", "claim refused: argv must be a list of strings"):
-            environ = {}
-            self.assertEqual(outside_job.count_refusal(environ, 10.0, why, at_start=True), 3, why)
-            self.assertEqual(outside_job.may_ask(environ, 9e9), "refused_3_times")
-        for why in ("Fake day window: closed", "the offer ticket is for another job, class or needs", None):
-            self.assertEqual(outside_job.count_refusal({}, 10.0, why, at_start=True), 1, why)
-        self.assertEqual(outside_job.count_refusal({}, 10.0, "not eligible: x"), 1)        # an offer's why is not a start's
+    def test_a_fresh_interpreter_uses_the_same_retry_clock(self):
+        carried = {}
+        now = outside_job.retry_clock()
+        outside_job.count_refusal(carried, now, "fake", "claim refused: no_capacity")
+        script = (
+            "import json, os, outside_job\n"
+            "now = outside_job.retry_clock()\n"
+            "deadline = float(os.environ[outside_job.NOT_BEFORE_ENV])\n"
+            "print(json.dumps([now, outside_job.may_ask(os.environ, now, 'fake'), "
+            "outside_job.may_ask(os.environ, deadline, 'fake')]))\n"
+        )
+        child = subprocess.run([sys.executable, "-B", "-c", script], cwd=os.path.dirname(outside_job.__file__),
+                               env=carried, capture_output=True, text=True, check=True)
+        child_now, before, at_deadline = json.loads(child.stdout)
+        self.assertLessEqual(now, child_now)
+        self.assertLessEqual(child_now, outside_job.retry_clock())
+        self.assertLess(child_now - now, 60)
+        self.assertEqual((before, at_deadline), ("retry_backoff", None))
+
+    def test_malformed_re_exec_marks_fail_closed(self):
+        for key, values in (("HEAVY_OUTSIDE_REFUSALS", ("x", "-1")),
+                            ("HEAVY_OUTSIDE_RETRY_NOT_BEFORE", ("soon", "nan", "inf", "-inf", "-1")),
+                            ("HEAVY_OUTSIDE_REFUSED_fake", ("", "unexpected"))):
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(outside_job.may_ask({key: value}, 9e9, "fake"), "permanent_refusal")
+
+    def test_a_permanent_refusal_stops_asking_only_that_plug(self):
+        reasons = ("the runner is linux, the job needs darwin", "the runner has no Docker",
+                   "the runner starts no services", "host capability: browser", "Node 24 missing from the runner profile",
+                   "Node >=22.23.4 <23 missing from the runner profile",
+                   "no Git mirror for the caller's tree (seed is off)", "lease_memory_too_small",
+                   "unsupported_environment_path", "start: claim refused: browser_isolation_required",
+                   "not eligible: macOS-only tool", "claim refused: not eligible: tool not on Fake: swift",
+                   "start refused: argv", "argv must be a list of strings",
+                   "claim refused: argv must be a list of strings")
+        for why in reasons:
+            with self.subTest(why=why):
+                environ = {}
+                outside_job.count_refusal(environ, 1000.0, "fake", why)
+                carried = dict(environ)
+                self.assertEqual(outside_job.may_ask(carried, 9e9, "fake"), "permanent_refusal")
+                self.assertIsNone(outside_job.may_ask(carried, 9e9, "other"))
 
 
 class RequeueBound(unittest.TestCase):

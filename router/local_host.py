@@ -7,6 +7,7 @@ would see on an SSH host, not the caller's environment.
 """
 import os
 import pwd
+from typing import Optional
 
 from remote.heavy_home import heavy_home
 
@@ -15,17 +16,18 @@ PATH = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 HOMEBREW = "/opt/homebrew/bin"
 
 
-def login_env():
+def login_env() -> dict[str, str]:
     account = pwd.getpwuid(os.getuid())
     path = ((HOMEBREW,) if os.path.isdir(HOMEBREW) else ()) + PATH
     env = {"HOME": account.pw_dir, "USER": account.pw_name, "LOGNAME": account.pw_name,
            "SHELL": account.pw_shell or "/bin/sh", "PATH": ":".join(path)}
-    for key in ("LANG", "HEAVY_HOME"):
-        if os.environ.get(key):
-            env[key] = os.environ[key]
+    if lang := os.environ.get("LANG"):
+        env["LANG"] = lang
+    if os.environ.get("HEAVY_HOME"):
+        env["HEAVY_HOME"] = heavy_home()
     return env
 
 
-def argv(home=None):
+def argv(home: Optional[str] = None) -> list[str]:
     return (["/usr/bin/env", "-i"] + ["%s=%s" % item for item in sorted(login_env().items())]
             + ["/bin/sh", "-c", SHELL, home or heavy_home()])

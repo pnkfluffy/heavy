@@ -26,15 +26,15 @@ def placement_patches(probes):
     return dict(mini_start_slot_block=mock.Mock(return_value=None), mini_memory_block=mock.Mock(return_value=None),
                 reexec_if_code_changed=mock.Mock(),
                 config_changed_since=mock.Mock(return_value=False), copy_slots_in_use=mock.Mock(return_value=(0, 0, {})),
-                host_excluded=mock.Mock(return_value=False), admission_probe=mock.Mock(side_effect=answers(probes)),
-                host_preflight=mock.Mock(return_value=(True, None)), capability_block=mock.Mock(return_value=None),
+                admission_probe=mock.Mock(side_effect=answers(probes)),
+                disk_gate=mock.Mock(return_value=(True, None)),
                 measured_mini=mock.Mock(return_value=.5), ciq_pass=mock.Mock(), ciq_note=mock.Mock(), queue_note=mock.Mock(), queue_sleep=mock.Mock(),
                 ciq_sleep=mock.Mock(), class_prefer=mock.Mock(return_value=["mini1"]))
 
 
 CFG = {"classes": {"compute": {"prefer": ["mini1"]}}, "machines": {"mini1": {"cores": 10}},
        "local_fallback": True, "queue_poll_s": 0}
-PROBE = {"tools": [], "ncpu": 10, "load": [0]}
+PROBE = {"jobs_writable": True, "tools": [], "ncpu": 10, "load": [0]}
 
 
 class NoReachableHost(unittest.TestCase):
@@ -124,8 +124,7 @@ class HostsFileNamed(unittest.TestCase):
 
 
 class NodeOnNoHost(unittest.TestCase):
-    """Review R2 of a job pinned to Node 26.12.0, which no runner has, waited 1,904 s with "missing from
-    runner cache" on every host. It now stops after one placement pass with that reason."""
+    """Stop after one pass when no host has the required Node version."""
     def setUp(self):
         saved = dict(heavy._GATE_JOB)
         heavy._GATE_JOB.clear()
@@ -162,7 +161,6 @@ class NodeOnNoHost(unittest.TestCase):
         heavy._GATE_JOB.update(node_pin=pin, capabilities=[name] if pin else [])
         probes = [dict(PROBE, node_versions=[spec], capabilities={name: verdict}) for verdict in verdicts]
         patches = placement_patches(probes)
-        del patches["capability_block"]
         if busy:
             patches["measured_mini"].side_effect = [None, .5]
         queue = mock.Mock(order=mock.Mock(return_value=None))

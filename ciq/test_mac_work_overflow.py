@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import ciq_site; ciq_site.isolate_tests()    # before the import of a queue module
 import ciq
 import ciq_client
 import test_ciq
@@ -139,6 +140,43 @@ class MacWorkOverflow(unittest.TestCase):
             self.assertFalse(ciq.work_home_closed(path))
 
 
+class PriorityHold(unittest.TestCase):
+    """Smaller jobs must leave room for a waiting gate."""
+    job = test_ciq.Core.job
+
+    def setUp(self):
+        test_ciq.Core.setUp(self)
+
+    def report(self, job, host, cores, free):
+        return self.q.report(job, {host: fit(cores=cores, cpu=cores - free, cpu_at=self.now)}, self.now, cpu_gate=True)
+
+    def test_a_gate_that_waits_for_cpu_holds_the_mac_from_work(self):
+        for backfill in (False, True):
+            for host, cores in ((T("{mini2}"), 10), (T("{laptop}"), 14)):
+                with self.subTest(backfill=backfill, cores=cores):
+                    self.setUp()
+                    self.q.policy["turns"]["backfill"] = backfill
+                    gate, work = self.job("gate", "gate", cpu=4), self.job("work", "work", cpu=2)
+                    self.assertEqual(self.report(gate, host, cores, 3)["deny"][host]["kind"], "cpu")
+                    for free in (2, 3.5, 4):
+                        reply = self.report(work, host, cores, free)
+                        deny = reply["deny"].get(host) or {}
+                        self.assertEqual((reply["turn"], deny.get("kind"), deny.get("job")), ([], "order", "gate"), free)
+                    self.assertEqual(self.report(gate, host, cores, 4)["turn"], [host])
+
+    def test_work_starts_beside_a_waiting_gate_when_the_mac_holds_both(self):
+        host = T("{mini2}")
+        gate, work = self.job("gate", "gate", cpu=4), self.job("work", "work", cpu=2)
+        self.assertEqual(self.report(gate, host, 10, 3)["deny"][host]["kind"], "cpu")
+        self.assertEqual(self.report(work, host, 10, 6)["turn"], [host])
+
+    def test_a_gate_that_needs_more_than_the_mac_has_never_holds_it(self):
+        host = T("{mini2}")
+        gate, work = self.job("gate", "gate", cpu=12), self.job("work", "work", cpu=2)
+        self.assertEqual(self.report(gate, host, 10, 10)["deny"][host]["kind"], "cpu")
+        self.assertEqual(self.report(work, host, 10, 3)["turn"], [host])
+
+
 class HeldMergeBatchTurn(unittest.TestCase):
     """a batch job that waits for a Mac holds no merge batch turn."""
     setUp = test_ciq.MergeBatch.setUp
@@ -147,7 +185,7 @@ class HeldMergeBatchTurn(unittest.TestCase):
     advance = test_ciq.MergeBatch.advance
 
     def test_an_unreported_job_does_not_keep_the_turn_after_a_grant_is_withdrawn(self):
-        """Review of the Mac ranking change, fuzz seed 2: a waiting batch job with no report yet crashed the stale-turn refresh."""
+        """A waiting batch job with no report yet crashed the stale-turn refresh."""
         first = self.job("first", "alpha")
         self.assertEqual(self.report(first, "host-a")["turn"], ["host-a"])
         self.job("silent", "gamma")
@@ -188,6 +226,33 @@ class DerivedHolder(unittest.TestCase):
             if job.restored is not None:
                 self.q.restored_drop(job, self.now, "client gone")
         self.assertEqual(self.report(rival, "host-b")["turn"], ["host-b"])
+
+    def test_only_the_exiting_client_releases_an_unsampled_restored_batch(self):
+        for provider in (None, P):
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as folder:
+                self.setUp()
+                if provider:
+                    test_ciq.install_provider(self.q, self.now)
+                batch = {"project": "alpha", "id": "b1"}
+                info = {"id": "first", "pid": os.getpid(), "lane": "batch", "merge_batch": batch}
+                first, _ = self.q.hello(info, self.now)
+                self.report(first, merge_batch_local=True)
+                host = provider or ciq_client.LOCAL_HOST
+                self.assertTrue(self.q.take(first, host, self.now, provider=provider))
+                state = os.path.join(folder, "state")
+                self.q.state_dump(state, self.now)
+                self.q = ciq.Queue(self.q.policy)
+                self.assertEqual(self.q.state_load(state, self.now), 1)
+                rival = self.job("rival", "beta")
+                self.assertIn("merge_batch_hold", self.report(rival, "host-b"))
+                done = dict(info, ev="batch_finished", host=host)
+                for mismatch in ({"pid": None}, {"pid": True}, {"pid": os.getpid() + 1}, {"id": "other"},
+                                 {"merge_batch": dict(batch, id="b2")}, {"host": "another"}):
+                    self.assertFalse(self.q.client_event(dict(done, **mismatch), self.now))
+                self.assertIn("merge_batch_hold", self.report(rival, "host-b"))
+                self.assertTrue(self.q.client_event(done, self.now))
+                self.assertFalse(self.q.client_event(done, self.now))
+                self.assertEqual(self.report(rival, "host-b")["turn"], ["host-b"])
 
     def test_restored_provider_batch_counts_until_its_restore_limit(self):
         first = self.job("first", "alpha")
@@ -255,7 +320,7 @@ class HungGrantedCaller(unittest.TestCase):
 
 
 class HungOfferGrant(unittest.TestCase):
-    """Review R2 B1: a local or lease offer (None in batch_grant) held the merge batch turn with nothing running and no
+    """a local or lease offer (None in batch_grant) held the merge batch turn with nothing running and no
     limit. heavy with take_refusal starts no refused take, so its offer holds for grant_s; an older heavy keeps it."""
     setUp = test_ciq.MergeBatch.setUp
     TICK, RIVAL_EVERY = 2.0, 10.0
@@ -299,7 +364,7 @@ class HungOfferGrant(unittest.TestCase):
                 self.assertTrue(self.q.take(holder, "pro", self.now), "a new offer after the rival's batch")
 
     def test_a_sibling_a_reconnect_or_a_requeue_does_not_renew_the_offer(self):
-        """Review F2: the offer clock belongs to the batch, not to one job of it."""
+        """the offer clock belongs to the batch, not to one job of it."""
         for renew in ("sibling", "reconnect", "requeue"):
             with self.subTest(renew=renew):
                 self.setUp()
@@ -382,7 +447,7 @@ class TakeAnswer(unittest.TestCase):
         self.assertEqual(self.take(None, batch), (False, "pro", True), "no answer: the next report requeues")
         self.assertEqual(self.take(None, {"merge_batch": batch["merge_batch"]}), (None, "pro", True))
         self.assertEqual(self.take(None, {"take_refusal": True}), (None, "pro", True))
-        # review F1/F3: a take that cannot be sent is no go for such a job (the queue may not know of the start)
+        # a take that cannot be sent is no go for such a job (the queue may not know of the start)
         self.assertEqual(self.take({"ok": True}, batch, taken="pro"), (False, "pro", False))
         self.assertEqual(self.take({"ok": True}, batch, sock=False), (False, None, False))
         self.assertEqual(self.take({"ok": True}, {"merge_batch": batch["merge_batch"]}, sock=False), (None, None, False))
@@ -507,7 +572,7 @@ class SoftPlacement(unittest.TestCase):
         self.assertTrue(self.q.goes_before(self.job("r-on", "gate", rerun="on"), real))
 
     def test_a_shadow_rerun_that_got_the_one_free_host_first_keeps_its_turn_and_a_real_gate_waits(self):
-        """One turn per host holds for a rerun as for any job (review B5): never two starts from one turn."""
+        """One turn per host holds for a rerun as for any job: never two starts from one turn."""
         real = self.job("real", "gate")
         self.assertEqual(self.q.report(real, {A: no()}, self.now)["turn"], [])
         shadow = self.job("shadow", "gate", rerun="shadow")
@@ -522,7 +587,7 @@ class SoftPlacement(unittest.TestCase):
         return sorted(job.id for job in self.q.jobs.values() if job.state == "running" and job.host == host)
 
     def test_a_later_real_gate_cannot_start_beside_a_shadow_rerun_from_its_turn(self):
-        """The reviewer's case (review-step2h-r2 q_a4_base): X has the turn on A; a later real gate reports A fit."""
+        """X has the turn on A; a later real gate reports A fit."""
         for extra in ({}, {"rerun": "shadow"}):
             self.setUp()
             x = self.job("x", "gate", age=100, **extra)
@@ -535,7 +600,7 @@ class SoftPlacement(unittest.TestCase):
             self.assertEqual(self.running_on(A), ["x"], extra)
 
     def test_an_on_rerun_counts_only_when_the_queue_policy_enables_on(self):
-        """Any client of the queue's uid can send rerun "on": without the policy it is a shadow rerun (review Q3)."""
+        """Any client of the queue's uid can send rerun "on": without the policy it is a shadow rerun."""
         real = self.job("real", "gate")
         claimed = self.job("claimed", "gate", rerun="on")
         self.assertEqual(claimed.rerun, "shadow")
@@ -640,17 +705,8 @@ class RerunMergeBatch(unittest.TestCase):
             self.assertEqual(sent(rerun_of="first", rerun_mode=mode), ("shadow", None), mode)
 
 
-class ShadowRerunWhole(unittest.TestCase):
-    def test_a_shadow_rerun_of_a_whole_host_job_runs_beside_others(self):
-        """A whole-host job runs alone on its mini (hotfix, revert); its shadow rerun does not take a mini alone."""
-        lanes = ciq.DEFAULT_POLICY["lanes"]
-        whole = [ciq.Job(dict({"id": "j", "lane": "hotfix", "whole": True}, **extra), 1000.0, lanes).whole
-                 for extra in ({}, {"rerun": "on"}, {"rerun": "shadow"})]
-        self.assertEqual(whole, [True, True, False])
-
-
 class RerunCapability(unittest.TestCase):
-    """heavy starts a rerun only when the queue of its hello announced reruns (review Q2: deploy order)."""
+    """heavy starts a rerun only when the queue of its hello announced reruns."""
     setUp = test_ciq.Wire.setUp
     tearDown = test_ciq.Wire.tearDown
     client = test_ciq.Wire.client
@@ -662,17 +718,13 @@ class RerunCapability(unittest.TestCase):
 
     def test_a_queue_that_does_not_announce_reruns_is_not_ready(self):
         replies = iter([{"ok": True, "mode": "order", "proto": 3}])
-        with mock.patch.object(ciq_client, "SOCK", os.path.join(self.dir, "ciq.sock")), \
-                mock.patch.object(ciq_client, "_call", lambda *a, **k: next(replies)), \
-                mock.patch.dict(ciq_client._S, sock=None, dead_at=0.0):
-            try:
-                self.assertTrue(ciq_client._hello({"id": "j", "lane": "gate"}))
-                self.assertFalse(ciq_client.rerun_ready())
-            finally:
-                ciq_client._drop(failed=False)
+        with mock.patch.object(ciq_client, "_call", lambda *a, **k: next(replies)), \
+                mock.patch.object(ciq_client.socket.socket, "connect"), mock.patch.dict(ciq_client._S, sock=None, dead_at=0.0):
+            self.assertTrue(ciq_client._hello({"id": "j", "lane": "gate"}))
+            self.assertFalse(ciq_client.rerun_ready())
 
 
-# ---- the formal audit's CIQ counterexamples -------------------------------
+# ---- queue ordering and fairness -------------------------------
 
 def measured(now, fit=True):
     if fit:
@@ -727,7 +779,7 @@ class StaleTurn(Batches):
         self.assertIn("merge_batch_hold", self.report(a, t + 101), "one batch holds live turns at a time")
 
     def test_a_job_that_keeps_finding_no_fit_does_not_starve_a_rival(self):
-        """Audit lasso cx10: a pass with no fit after a fit kept the old turn, so the rival never got one."""
+        """A pass with no fit after a fit kept the old turn, so the rival never got one."""
         self.hosts = self.hosts[:1]
         t = 100000.0
         a = self.batch("A1", "alpha", t, submitted_at=t)
@@ -887,3 +939,94 @@ class DeadPolicyKeys(unittest.TestCase):
 
     def test_no_default_is_a_deleted_key(self):
         self.assertEqual(ciq.ciq_rules.policy_notes(ciq.DEFAULT_POLICY), [])
+
+
+class WarmupCoversTheWindow(unittest.TestCase):
+    """Keep the reservation until the sampling window reflects the new job's CPU load."""
+    setUp, job, report = test_ciq.Placement.setUp, test_ciq.Placement.job, test_ciq.Placement.report
+
+    def sample(self, start, stop, busy):
+        for at in range(start, stop, 5):
+            self.q.note_placement_sample(self.mac, fit(cpu=busy, cpu_at=at), at)
+
+    def test_a_late_cpu_ramp_does_not_leave_extra_room_after_warmup(self):
+        self.q.policy["placement"].update(warmup_s=15, overcommit=1.0)
+        running = self.job("running", "gate", 6)
+        self.assertEqual(self.report(running, **{self.mac: 0})["turn"], [self.mac])
+        self.assertTrue(self.q.take_turn(running, self.mac, self.now))
+        self.sample(self.now + 5, self.now + 15, 0)
+        waiting = self.job("waiting", "gate", 5)
+        self.assertEqual(self.report(waiting, self.now + 15, **{self.mac: 6})["turn"], [])
+        self.assertEqual(self.report(waiting, self.now + 20, **{self.mac: 6})["turn"], [])
+
+    def test_grant_counts_until_a_post_warmup_reading_arrives(self):
+        self.q.policy["placement"].update(warmup_s=15, overcommit=1.0)
+        running = self.job("running", "gate", 6)
+        self.assertEqual(self.report(running, **{self.mac: 0})["turn"], [self.mac])
+        self.assertTrue(self.q.take_turn(running, self.mac, self.now))
+        waiting = self.job("waiting", "gate", 5)
+        stale = fit(cpu=0, cpu_at=self.now + 10)
+        self.assertEqual(self.q.report(waiting, {self.mac: stale}, self.now + 16, cpu_gate=True)["turn"], [])
+        self.assertEqual(self.report(waiting, self.now + 20, **{self.mac: 1})["turn"], [self.mac])
+
+    def test_a_job_counts_in_full_until_the_window_holds_only_readings_after_its_start(self):
+        self.q.policy["placement"].update(warmup_s=15, overcommit=1.0)
+        start = self.now
+        self.sample(start - 40, start, 0)
+        running = self.job("running", "gate", 6)
+        self.assertEqual(self.report(running, start, **{self.mac: 0})["turn"], [self.mac])
+        self.assertTrue(self.q.take_turn(running, self.mac, start))
+        self.sample(start + 5, start + 20, 6)
+        waiting = self.job("waiting", "gate", 5)
+        reply = self.report(waiting, start + 20, **{self.mac: 6})
+        self.assertEqual((reply["turn"], reply["deny"].get(self.mac, {}).get("kind")), ([], "cpu"))
+        self.sample(start + 25, start + 70, 6)
+        smaller = self.job("smaller", "gate", 4)
+        self.assertEqual(self.report(smaller, start + 70, **{self.mac: 6})["turn"], [self.mac])
+
+
+class OwnedFirstQueue(unittest.TestCase):
+    """the queue's facts of the owned_first rule (caller task leases, home room, excluded hosts)."""
+    NOW = 1000000.0
+    FULL = {T("{mini1}"): no(), T("{mini2}"): no()}
+
+    def setUp(self):
+        self.q = ciq.Queue(log=lambda row: None)
+        self.q.policy["mode"] = "order"
+        test_ciq.install_provider(self.q, self.NOW)
+
+    def job(self, name, lane="work", task=7, **extra):
+        info = dict({"id": name, "lane": lane, "shape": "o__r|t", "overflow_capable": [P], "submitted_at": self.NOW - 90,
+                     "caller_origin": "agent-w1-j%d-ab12cd34.scope" % task, "portable": True, "cpu": 2}, **extra)
+        return self.q.hello(info, self.NOW)[0]
+
+    def go(self, job, hosts=None):
+        reply = self.q.report(job, self.FULL if hosts is None else hosts, self.NOW, cpu_gate=True)
+        return reply["overflow_go"] is not None, reply["overflow_why"]
+
+    def test_the_third_lease_of_one_task_waits_and_other_tasks_and_ci_lanes_do_not(self):
+        for name in ("a", "b"):
+            job = self.job(name)
+            self.assertTrue(self.go(job)[0])
+            self.assertTrue(self.q.take(job, P, self.NOW, provider=P))
+        self.assertEqual(self.go(self.job("c")), (False, "Lease1 overflow already holds 2 leases of task 7 (per_task 2)"))
+        self.assertTrue(self.go(self.job("other", task=8))[0])
+        self.assertTrue(self.go(self.job("gate", "gate"))[0])
+
+    def test_two_go_answers_not_yet_taken_count_too(self):
+        self.assertTrue(self.go(self.job("a"))[0] and self.go(self.job("b"))[0])
+        self.assertFalse(self.go(self.job("c"))[0])
+
+    def test_home_room_keeps_portable_work_off_the_provider(self):
+        self.q.home = [{"at": self.NOW - 20, "usage_s": 0.0, "busy": 0, "total": 0, "quota": 16.0, "mem_gb": 4.0,
+                        "high_gb": 28.0, "cores": 32},
+                       {"at": self.NOW - 1, "usage_s": 38.0, "busy": 100, "total": 1000, "quota": 16.0, "mem_gb": 4.0,
+                        "high_gb": 28.0, "cores": 32}]
+        self.assertEqual(self.go(self.job("w")), (False, "the home host has measured room for portable work"))
+        self.assertTrue(self.go(self.job("pinned", portable=False))[0])
+        self.assertTrue(self.go(self.job("release", "release", portable=True))[0])
+
+    def test_a_job_whose_caller_excluded_every_host_waits_in_work_only(self):
+        avoided = {T("{mini1}"): {"fit": False, "why": "avoid", "msg": "avoid-host: the caller asked for another host"}}
+        self.assertFalse(self.go(self.job("w"), avoided)[0])
+        self.assertTrue(self.go(self.job("g", "gate"), avoided)[0])

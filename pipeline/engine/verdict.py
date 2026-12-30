@@ -1,35 +1,17 @@
-"""S4 verdict: one verdict model for every project.
+"""Classify batch receipts. Confirmed red outranks infrastructure and starts bisect."""
 
-Input is a batch report in the engine's row form; each project's legacy adapter builds it from the old
-engine's raw results, so this module holds no project fact.
+from __future__ import annotations
 
-  rows: [{spec, result, tests?, inherited?, part?}]
-    result: passed | failed | flaky | missing | infra
-      failed  the file failed, and failed again on its one re-run (rules: verdict.failedFileReruns)
-      flaky   the file failed, then passed on its re-run
-      missing the file was planned and has no result
-      infra   the runner could not give a result for the file (host lost, timeout before start, ...)
-    tests: failing test ids; inherited: the ids that also fail at the base (red before this window)
-  infrastructure: batch-level reasons (a shard without a result, a cancelled job, ...)
-  quarantine: spec ids that a reviewed quarantine entry covers at the tested commit
-
-Output classes, strongest first:
-  red        at least one new failure (failed twice, not quarantined, not inherited). Starts bisect.
-  infra      no new failure, and the batch is incomplete. Never starts a revert (rules: verdict.infraStartsRevert).
-  inherited  every failure also fails at the base: nothing new to bisect.
-  flaky      every failure passed on its re-run, or is quarantined.
-  green      no failure.
-A red outranks infra: a file that failed twice is a confirmed red whatever another shard did. This is
-App's order (results.mjs); Web's tool ranks infra first; the shadow reports that difference
-by its own name (verdict.order.infra-over-red) so the CI admin can decide it before the swap.
-"""
 import re
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from typing import Literal, TypedDict, cast
 
-from . import projects
+from . import object_map, projects
 from .rules import get as rule
 
 
-def lease_id(data=None):
+def lease_id(data: object = None) -> str:
     """The id that names the infra classes of this site's outside runner (`<id>-cap`, `<id>-launcher`): the site
     setting outside_runners.lease_id. The kits' infra class lists and the stored history use these names."""
     value = projects.site_config().get('outside_runners.lease_id', data=data)
@@ -39,121 +21,135 @@ def lease_id(data=None):
 
 
 CLASSES = ('red', 'infra', 'inherited', 'flaky', 'green')
-RESULTS = ('passed', 'failed', 'flaky', 'missing', 'infra')
+RESULTS = ('passed', 'failed', 'flaky', 'skipped', 'missing', 'infra')
+NonFailure = Literal['passed', 'flaky', 'skipped', 'missing', 'infra']
+VerdictKind = Literal['red', 'infra', 'inherited', 'flaky', 'green']
+SILENT_SKIP_REASON = 'green without running: all tests skipped in every part'
 
 
-def lease_patterns(lease):
-    """The two infra classes of the lease provider `lease` (`<id>-cap`, `<id>-launcher`)."""
+VerdictFacts = TypedDict('VerdictFacts', {
+    'red': list[str], 'inherited': list[str], 'flaky': list[str], 'quarantined': list[str],
+    'infrastructure': list[str], 'infraClasses': list[str], 'failures': dict[str, list[str]],
+    'specs': int, 'startsBisect': bool,
+})
+
+
+class Verdict(VerdictFacts):
+    verdict: VerdictKind
+
+
+@dataclass(frozen=True)
+class Result:
+    spec: str
+    kind: NonFailure
+
+
+@dataclass(frozen=True)
+class Failure:
+    spec: str
+    tests: set[str]
+    known: set[object]
+    kind: Literal['failed'] = 'failed'
+
+
+def lease_patterns(lease: str) -> list[tuple[str, re.Pattern[str]]]:
     return [
         (lease + '-cap', re.compile(r'\b' + re.escape(lease) + r' cap reached|start cap reached|no capacity|backlog full|overage_cap', re.I)),
         (lease + '-launcher', re.compile(r'launcher (?:unreachable|fetch failed)|operation was aborted due to timeout|fetch failed', re.I)),
     ]
 
 
-# Infrastructure classes, with the names the App kit publishes (infra.mjs), so readers of the verdict
+# Infrastructure classes, with the names published by the external test runner, so readers of the verdict
 # check keep working. Order matters: the first match names the class.
 PLANNED_MISSING = ('receipt-missing', re.compile(r'^(?:[^:]+: )?no result for planned file ', re.I))
 OTHER_PATTERNS = [
     ('machine-silent', re.compile(r'machine_silent|wrote nothing for|machine_stopped_without_report|'
-                                  r'runner_exited_without_report|machine_fault', re.I)),
+                                  + r'runner_exited_without_report|machine_fault', re.I)),
     ('runner-missing', re.compile(r'no runner|runner (?:was )?(?:not found|missing|offline)|lost communication with the server',
                                   re.I)),
     ('job-cancelled', re.compile(r'\bcancelled\b|cancelled or timed out', re.I)),
     ('test-process-signal', re.compile(r'test-process-signal', re.I)),
-    ('copy-in', re.compile(r'copy-in (?:failed|timeout)|rsync .*copy-in|sync failed', re.I)),
-    ('copy-back', re.compile(r'copy-back FAILED|rsync exit 12', re.I)),
+    ('copy-in', re.compile(r'copy-in (?:failed|timeout)|rsync .*copy-in|sync failed|'
+                           + r'^(?:[^:]+: )?(?:copy in failed|copy_reservation_changed|'
+                           + r'copy-in source (?:missing|disappeared (?:before execution|during rsync)))$', re.I)),
+    ('copy-back', re.compile(r'copy-back FAILED|rsync exit 12|^(?:[^:]+: )?copy back failed$', re.I)),
     ('ssh-lost', re.compile(r'ssh transport unavailable|kex_exchange_identification|Connection (?:reset|closed) by .* port|'
-                            r'rsync exit 255|Permission denied \(publickey\)|Could not read from remote repository|host-lost',
-                            re.I)),
+                            + r'rsync exit 255|Permission denied \(publickey\)|Could not read from remote repository|host-lost|'
+                            + r'^(?:[^:]+: )?(?:transport failure|caller signal \w+ after \d+ SSH reconnects'
+                            + r'(?:, host unreachable at the signal)?)$', re.I)),
     ('exit-98', re.compile(r'exit(?:ed|=| code)? ?98\b', re.I)),
     ('exit-137-oom', re.compile(r'exit(?:ed|=| code)? ?137\b|OOMKilled|Killed process|out of memory', re.I)),
     ('exit-255', re.compile(r'exit(?:ed|=| code)? ?255\b', re.I)),
-    ('enospc', re.compile(r'ENOSPC|no space left on device', re.I)),
+    ('enospc', re.compile(r'ENOSPC|no space left on device|^(?:[^:]+: )?disk full$', re.I)),
     ('missing-dependency', re.compile(r'npm ci failed|Cannot find module|ERR_MODULE_NOT_FOUND|command not found', re.I)),
     ('node-mismatch', re.compile(r'must run on Node|node version mismatch|engine "node" is incompatible', re.I)),
     ('slow-vm', re.compile(r'slow-vm|slow shard|more than [\d.]+x (?:its )?typical|same host as the slow attempt', re.I)),
     ('timeout-no-output', re.compile(r'timed out|no output for|idle timeout', re.I)),
     ('receipt-missing', re.compile(r'no result|no test report|incomplete test report|without a heavy proof|missing receipt|'
-                                   r'result directory .* absent|did not report|without a complete result|'
-                                   r'did not produce a complete verdict', re.I)),
+                                   + r'result directory .* absent|did not report|without a complete result|'
+                                   + r'did not produce a complete verdict', re.I)),
     ('client-disconnect', re.compile(r'client disconnected|terminating job', re.I)),
     ('art-sync', re.compile(r'art sync', re.I)),
 ]
 
 
-def infra_patterns(lease=None):
+def infra_patterns(lease: str | None = None) -> list[tuple[str, re.Pattern[str]]]:
     """The infra classes in match order, the lease classes named after `lease` (None: this site's lease_id())."""
     return [PLANNED_MISSING, *lease_patterns(lease or lease_id()), *OTHER_PATTERNS]
 
 
-def infra_class(reason, lease=None):
-    for name, pattern in infra_patterns(lease):
-        if pattern.search(str(reason or '')):
-            return name
-    return 'unclassified'
+def infra_class(reason: object, lease: str | None = None) -> str:
+    text = str(reason or '')
+    return next((name for name, pattern in infra_patterns(lease) if pattern.search(text)), 'unclassified')
 
 
 class VerdictError(ValueError):
     pass
 
 
-def _check(rows):
-    for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get('spec'), str) or row.get('result') not in RESULTS:
-            raise VerdictError('a row needs spec and result in ' + ', '.join(RESULTS) + ': ' + repr(row)[:200])
+def parse_row(raw: object) -> Result | Failure:
+    row = object_map(raw)
+    spec, result = row.get('spec'), row.get('result')
+    if not isinstance(spec, str) or result not in RESULTS:
+        raise VerdictError(f'a row needs spec and result in {", ".join(RESULTS)}: {repr(raw)[:200]}')
+    if result == 'failed':
+        tests = {name for name in cast(Iterable[object], row.get('tests') or ()) if isinstance(name, str)}
+        return Failure(spec, tests, set(cast(Iterable[object], row.get('inherited') or ())))
+    return Result(spec, result)
 
 
-def decide(rows, infrastructure=(), quarantine=()):
-    """The batch verdict. Pure: the same input always gives the same output."""
-    _check(rows)
+def decide(rows: Sequence[object], infrastructure: Iterable[str] = (),
+           quarantine: Iterable[str] = (), skip_exceptions: Iterable[str] = ()) -> Verdict:
+    non_failures: dict[NonFailure, set[str]] = {kind: set() for kind in ('passed', 'flaky', 'skipped', 'missing', 'infra')}
+    inherited: set[str] = set()
+    failures: dict[str, set[str]] = {}
+    for row in map(parse_row, rows):
+        if row.kind != 'failed':
+            non_failures[row.kind].add(row.spec)
+        elif (row.tests <= row.known if row.tests else '*' in row.known):
+            inherited.add(row.spec)
+        else:
+            failures.setdefault(row.spec, row.tests)
     if rule('verdict.infraStartsRevert'):
         raise VerdictError('rules.json: verdict.infraStartsRevert must stay false')
-    quarantine = set(quarantine)
-    reasons = list(infrastructure)
-    red, inherited, flaky, quarantined, missing, infra_specs = set(), set(), set(), set(), set(), set()
-    failures = {}
-    for row in rows:
-        spec, result = row['spec'], row['result']
-        if result == 'flaky':
-            flaky.add(spec)
-        elif result == 'missing':
-            missing.add(spec)
-        elif result == 'infra':
-            infra_specs.add(spec)
-        elif result == 'failed':
-            tests = [t for t in row.get('tests') or [] if isinstance(t, str)]
-            known = set(row.get('inherited') or [])
-            if spec in quarantine:
-                quarantined.add(spec)
-            elif known and (set(tests) <= known if tests else '*' in known):
-                inherited.add(spec)
-            else:
-                red.add(spec)
-                failures.setdefault(spec, sorted(set(failures.get(spec, [])) | set(tests)))
-    # A spec that failed twice in one part and passed in another stays red: two failures are evidence.
-    inherited -= red
-    flaky -= red | inherited | quarantined
-    reasons += ['no result for planned file ' + spec for spec in sorted(missing)]
-    reasons += [spec + ': infrastructure' for spec in sorted(infra_specs - red)]
-    if red:
-        verdict = 'red'
-    elif reasons:
-        verdict = 'infra'
-    elif inherited:
-        verdict = 'inherited'
-    elif flaky or quarantined:
-        verdict = 'flaky'
-    else:
-        verdict = 'green'
-    return {
-        'verdict': verdict,
-        'red': sorted(red),
-        'inherited': sorted(inherited),
-        'flaky': sorted(flaky),
-        'quarantined': sorted(quarantined),
-        'infrastructure': reasons,
-        'infraClasses': sorted({infra_class(reason) for reason in reasons}),
-        'failures': {spec: failures[spec] for spec in sorted(failures)},
-        'specs': len({row['spec'] for row in rows}),
-        'startsBisect': verdict == 'red',
-    }
+    infrastructure = list(infrastructure)
+    unreported = [*infrastructure, *non_failures['missing'], *non_failures['infra']]
+    if not unreported:  # a part that did not report may have run the file
+        ran = failures.keys() | inherited | non_failures['passed'] | non_failures['flaky']
+        failures.update({spec: {SILENT_SKIP_REASON} for spec in non_failures['skipped'] - ran - set(skip_exceptions)})
+    specs = len(inherited.union(failures, *non_failures.values()))
+    quarantined = set(quarantine) & (inherited | failures.keys())
+    red = failures.keys() - quarantined
+    inherited -= red | quarantined
+    flaky = non_failures['flaky'] - red - inherited - quarantined
+    reasons = [
+        *infrastructure,
+        *('no result for planned file ' + spec for spec in sorted(non_failures['missing'])),
+        *(spec + ': infrastructure' for spec in sorted(non_failures['infra'] - red)),
+    ]
+    precedence = (('red', red), ('infra', reasons), ('inherited', inherited), ('flaky', flaky or quarantined))
+    verdict = cast(VerdictKind, next((kind for kind, evidence in precedence if evidence), 'green'))
+    return Verdict(verdict=verdict, red=sorted(red), inherited=sorted(inherited), flaky=sorted(flaky),
+                   quarantined=sorted(quarantined), infrastructure=reasons,
+                   infraClasses=sorted({infra_class(reason) for reason in reasons}),
+                   failures={spec: sorted(failures[spec]) for spec in sorted(red)}, specs=specs, startsBisect=verdict == 'red')

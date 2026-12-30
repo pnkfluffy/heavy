@@ -17,6 +17,12 @@ The status icons use a 24 × 24 grid, round caps, and the page colours. This pag
 | `deploying` | Deploying (D2): a rocket shakes on a flickering flame | none: drawn for this page (showcase /icons/) | - | - | - |
 | `building` | Building (U2): blocks drop in one by one into a small stack, then clear | none: drawn for this page (showcase /icons/) | - | - | - |
 | `copying` | Copying (C1): a copy slides out from the sheet behind it | Lucide `copy` https://lucide.dev/icons/copy | Lucide Contributors | ISC | Front sheet slides in from the back sheet, holds, fades |
+| need `mac` | Needs macOS: an apple outline | Lucide `apple` https://lucide.dev/icons/apple | Lucide Contributors | ISC | Numbers rounded; static |
+| need `docker` | Needs Docker or services: a container box | Lucide `container` https://lucide.dev/icons/container | Lucide Contributors | ISC | Paths joined; static |
+| need `browser` | Needs a browser: a window with tabs | Lucide `app-window` https://lucide.dev/icons/app-window | Lucide Contributors | ISC | Title bar moved down 1 unit; static |
+| need `heavy` | Offloaded for heavy CPU or duration: a gauge at full | Lucide `gauge` https://lucide.dev/icons/gauge | Lucide Contributors | ISC | None; static |
+| need `spill` | Spilled to overflow: an arrow out of a square | Lucide `square-arrow-out-up-right` https://lucide.dev/icons/square-arrow-out-up-right | Lucide Contributors | ISC | Paths joined; static |
+| need `inplace` | In place on the agent host: a folder with a pin | Lucide `folder` https://lucide.dev/icons/folder | Lucide Contributors | ISC | Pin drawn inside; static |
 
 All other icons (fixed, unconfirmed, refused, conflict, flaky, infra, offline, landed, passed, failed, person, late,
 held, skipped, inherited, retired, shipped, closed, busy) were drawn for this page and use no third-party

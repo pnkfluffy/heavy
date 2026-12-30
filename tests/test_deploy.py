@@ -16,7 +16,7 @@ deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 
 def pair_release(name):
-    """The lines that the pair check reads from a real release file (tests/data/pair; CIQ testdata/pair/excerpt.py)."""
+    """The lines that the pair check reads from a release record."""
     return (Path(__file__).resolve().parent / 'data' / 'pair' / (name + '.txt')).read_text()
 
 
@@ -206,6 +206,15 @@ class LifecycleTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_dry_run_refuses_write_only_modes_before_activation(self):
+        self.cli('--enroll')
+        with patch.object(deploy, 'activate_plugs') as activate, patch.object(deploy, 'receive') as receive:
+            for mode in [('--plugs',), ('--receive', A)]:
+                with self.subTest(mode=mode), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    self.cli(*mode, '--dry-run')
+            activate.assert_not_called()
+            receive.assert_not_called()
+
     def test_receiver_section_stages_missing_source_only_at_exact_current_commit(self):
         self.assertEqual(self.cli('--enroll'), 0)
         agent = self.live['pipeline'] / 'cli.py'
@@ -366,6 +375,31 @@ class LifecycleTest(unittest.TestCase):
         with self.assertRaisesRegex(deploy.DeployError, 'already enrolled'):
             self.cli('--enroll')
 
+    def interrupt_switch(self):
+        self.cli('--enroll')
+        (self.base / 'current').unlink()
+        (self.base / 'current').symlink_to('releases/' + B)
+        journal = self.base / 'switch-journal.json'
+        journal.write_text(json.dumps(dict(commit=B, previous=A, old_previous=None, remove=[], parked=None,
+                                           add=[], relink=[], backup=None, units=None)))
+        return journal
+
+    def test_receive_section_rechecks_the_release_after_recovery(self):
+        self.interrupt_switch()
+        agent = self.live['pipeline'] / 'cli.py'
+        agent.unlink()
+        with self.assertRaisesRegex(deploy.DeployError, 'exact current commit'):
+            self.cli('--receive-section', 'pipeline', '--commit', B)
+        self.assert_enrolled(A)
+        self.assertFalse(os.path.lexists(agent))
+
+    def test_dry_run_leaves_an_interrupted_switch_for_the_next_writer(self):
+        journal = self.interrupt_switch()
+        with self.assertRaisesRegex(deploy.DeployError, 'unfinished switch'):
+            self.cli('--dry-run')
+        self.assertEqual(os.readlink(self.base / 'current'), 'releases/' + B)
+        self.assertTrue(journal.exists())
+
     def test_enroll_dry_run_writes_nothing_live(self):
         self.assertEqual(self.cli('--enroll', '--dry-run'), 0)
         self.assertEqual(self.out.count('would replace '), 4)
@@ -502,8 +536,8 @@ class LifecycleTest(unittest.TestCase):
     def test_deploy_enrolls_new_section_files_and_rollback_preserves_links(self):
         self.assertEqual(self.cli('--enroll'), 0)
         self.enroll_section()
-        extra = {'pipeline/ctl_compat.py': 'export const ok = true;\n',
-                 'pipeline/test_ctl_compat.py': '// test\n'}
+        extra = {'pipeline/ctl_compat.py': 'ok = True\n',
+                 'pipeline/test_ctl_compat.py': '# test\n'}
         self.make_commit(B, extra)
         self.head = B
         self.assertEqual(self.cli(), 0)
@@ -527,6 +561,19 @@ class LifecycleTest(unittest.TestCase):
             self.cli()
         self.assertEqual(self.path(rel).read_text(), 'owner file')
         self.assert_enrolled(A)
+
+    def test_sync_uses_the_release_restored_by_the_writer_lock(self):
+        self.cli('--enroll')
+        (self.base / 'current').unlink()
+        (self.base / 'current').symlink_to('releases/' + B)
+        journal = self.base / 'switch-journal.json'
+        journal.write_text(json.dumps(dict(commit=B, previous=A, old_previous=None, remove=[], parked=None,
+                                           add=[], relink=[], backup=None, units=None)))
+        with patch.object(deploy, 'load_hosts', return_value=['receiver']), patch.object(deploy, 'sync_hosts') as sync:
+            self.assertEqual(self.cli('--sync-hosts', 'receiver'), 0)
+        self.assertFalse(journal.exists())
+        self.assert_enrolled(A)
+        sync.assert_called_once_with(['receiver'], A, False)
 
 
     def test_retirement_is_explicit_and_records_each_parked_link(self):
@@ -563,26 +610,26 @@ class LifecycleTest(unittest.TestCase):
     def test_retirement_refuses_non_enrolled_files_even_when_bytes_match(self):
         self.assertEqual(self.cli('--enroll'), 0)
         rel = 'router/retired.py'
-        self.make_commit(B, {rel: 'old bytes'})
+        self.make_commit(B, {rel: 'VERSION = 1\n'})
         self.head = B
         self.assertEqual(self.cli(), 0)
         self.make_commit(C, {deploy.RETIREMENTS: json.dumps([rel])})
         self.head = C
-        self.replace_with_regular(rel, 'old bytes')
+        self.replace_with_regular(rel, 'VERSION = 1\n')
         with self.assertRaisesRegex(deploy.DeployError, 'requires the original enrolled link'):
             self.cli()
         self.assertFalse(self.path(rel).is_symlink())
-        self.assertEqual(self.path(rel).read_text(), 'old bytes')
+        self.assertEqual(self.path(rel).read_text(), 'VERSION = 1\n')
         self.assertEqual(deploy.current_commit(self.base), B)
 
     def test_failed_switch_restores_retirement_and_both_pointers(self):
         self.assertEqual(self.cli('--enroll'), 0)
         rel = 'router/retired.py'
         added = 'router/new.py'
-        self.make_commit(B, {rel: 'old bytes'})
+        self.make_commit(B, {rel: 'VERSION = 1\n'})
         self.head = B
         self.assertEqual(self.cli(), 0)
-        self.make_commit(C, {deploy.RETIREMENTS: json.dumps([rel]), added: 'new bytes'})
+        self.make_commit(C, {deploy.RETIREMENTS: json.dumps([rel]), added: 'VERSION = 2\n'})
         self.head = C
         with patch.object(deploy, 'verify_anchors', side_effect=deploy.DeployError('simulated verification failure')):
             with self.assertRaisesRegex(deploy.DeployError, 'restored previous pointer'):
@@ -880,7 +927,7 @@ def github_statuses(posts):
 
 
 class GateGreenTest(unittest.TestCase):
-    """deploy.py refuses a main that the required pre-merge check did not pass. W05: only a status that
+    """deploy.py refuses a main that the required pre-merge check did not pass. only a status that
     the site's gate_publisher posted counts; any account with write access can post the context."""
 
     def setUp(self):

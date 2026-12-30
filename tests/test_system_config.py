@@ -185,6 +185,21 @@ class Merge(unittest.TestCase):
         os.utime(Path(folder) / 'system.json', ns=(1, 1))
         self.assertEqual(site_config.load(path)['pushers'], ['someone-else'])
 
+    def test_replacing_settings_with_preserved_size_and_mtime_refreshes_both_readers(self):
+        folder = self.folder()
+        site = write(folder, 'site.json', {})
+        path = Path(folder) / 'system.json'
+        self.assertEqual(system_config.load(path)['pushers'], ['example'])
+        self.assertEqual(site_config.load(site)['pushers'], ['example'])
+        old = path.stat()
+        updated = Path(write(folder, 'next.json', dict(EXAMPLE, pushers=['another'])))
+        self.assertEqual(updated.stat().st_size, old.st_size)
+        os.utime(updated, ns=(old.st_atime_ns, old.st_mtime_ns))
+        updated.replace(path)
+        for reader, file in ((system_config, path), (site_config, site)):
+            with self.subTest(reader=reader.__name__):
+                self.assertEqual(reader.load(file)['pushers'], ['another'])
+
     def test_an_invalid_system_file_stops_the_fleet_config(self):
         folder = self.folder()
         write(folder, 'system.json', dict(EXAMPLE, hosts={'mini1': {'cores': 1, 'mem_gb': 0}}))

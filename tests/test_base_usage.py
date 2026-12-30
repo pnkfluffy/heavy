@@ -8,9 +8,7 @@ import time
 import unittest
 import os as _os, sys as _sys  # noqa: E401
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
-import installed_runner  # noqa: E402
-
-SOURCE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "router", "remote", "cr_remote.py")
+from installed_runner import SOURCE, heavy  # noqa: E402
 
 
 class BaseUsage(unittest.TestCase):
@@ -24,8 +22,7 @@ class BaseUsage(unittest.TestCase):
             stream.write("x" * 4096)
         script = os.path.join(base, "bin", "cr_remote.py")
         cache = os.path.join(self.folder, "usage.json")
-        with open(SOURCE) as stream:
-            text = installed_runner.embed(stream.read())
+        text = heavy.runner_body(SOURCE)
         old = 'BASE_USAGE_CACHE = os.path.join(SHORT_TMP_BASE, "cr-probe-base-usage-%d.json" % os.getuid())'
         self.assertEqual(text.count(old), 1)
         with open(script, "w") as stream:              # the detached run reads the same test cache path

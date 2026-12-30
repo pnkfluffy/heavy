@@ -72,8 +72,7 @@ class FewRunsCap(unittest.TestCase):
 
 
 class FootprintAsk(unittest.TestCase):
-    """A vitest shard asked 10.9 GB (p75 of summed RSS); its footprint was p90 6.0 GB
-    on a mini and 7.6 GB on the laptop. The asks line now uses the footprint, by host."""
+    """Base the memory request on the measured footprint per host."""
 
     def rows(self):
         out = []

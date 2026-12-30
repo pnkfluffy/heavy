@@ -1,6 +1,4 @@
-"""The Domain 2 counterexamples of the formal audit as
-regression tests on the real engine, plus the bisect invariants that the audit proved. Each test names its
-counterexample: W1-W9 (witness_real.py), K4 (the start limit of the wake service), C6 (duplicate JSON keys)."""
+"""Regression tests for merge batches, bisect, wake limits and duplicate keys."""
 import argparse
 import itertools
 import json
@@ -13,6 +11,7 @@ import time
 import unittest
 from unittest import mock
 
+import fast_tools
 from engine import bisect, config
 from engine.tree import FolderTree
 import merge_batch
@@ -20,6 +19,12 @@ import recover
 from tests import test_merge_batch as tmb
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def a_later_second():
+    """Git's clock one second on: a retry whose commits took their dates from the clock would make other commits."""
+    when = '%d +0000' % (time.time() + 1)
+    return mock.patch.dict(os.environ, {'GIT_AUTHOR_DATE': when, 'GIT_COMMITTER_DATE': when})
 
 
 class FileHeavy(tmb.Heavy):
@@ -39,13 +44,11 @@ class FileHeavy(tmb.Heavy):
             log.write_text('job cancelled\n')
             return None, 'job-%d' % len(self.calls), 'job cancelled'
         commit = argv[argv.index('--ref') + 1]
-        names = subprocess.run(['git', '-C', str(self.repo), 'ls-tree', '--name-only', commit], capture_output=True,
-                               text=True).stdout.split()
+        names = fast_tools.shown(self.repo, commit, 'ls-tree', '--name-only', '{}')
         lines, fixed = [], set()
         for name in names:
             if name.endswith('.txt') and name.startswith(('fail-', 'fix-')):
-                words = subprocess.run(['git', '-C', str(self.repo), 'show', '%s:%s' % (commit, name)],
-                                       capture_output=True, text=True).stdout.split()
+                words = fast_tools.shown(self.repo, commit, 'show', '{}:' + name)
                 (lines.extend(words) if name.startswith('fail-') else fixed.update(words))
         lines = [x.lstrip('!') for x in lines if x.startswith('!') or x not in fixed]
         tests = sorted({x for x in lines if x != 'CRASH'})
@@ -106,17 +109,12 @@ class Window(tmb.LiveRepo):
         return factory
 
     def land(self, number, files=None):
-        self.git('checkout', '-qb', 'pr%d' % number)
         (self.repo / ('change%d' % number)).write_text(str(number))
         for path, text in (files or {}).items():
             (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / path).write_text(text)
         self.git('add', '-A')
-        self.git('commit', '-qm', 'change %d' % number)
-        self.git('checkout', '-q', 'main')
-        self.git('merge', '-q', '--no-ff', '-m', 'Merge pull request #%d from someone/pr%d' % (number, number),
-                 'pr%d' % number)
-        return self.git('rev-parse', 'HEAD')
+        return self.merge(number)
 
     def saved(self, tip):
         return json.loads((Path(self.project.state) / 'batches' / (tip + '.json')).read_text())
@@ -182,8 +180,9 @@ class Revert(Window):
                 api.fail_create = mode
                 with self.assertRaises(subprocess.CalledProcessError):
                     merge_batch.tick(self.project, 'main', self.seed, forge, attempt=self.heavy)
-                time.sleep(1.1)
-                done = merge_batch.tick(self.project, 'main', self.seed, forge, attempt=self.heavy)['recovery']['revert']
+                with a_later_second():
+                    record = merge_batch.tick(self.project, 'main', self.seed, forge, attempt=self.heavy)
+                done = record['recovery']['revert']
                 self.assertEqual(api.head(done['branch']), done['commit'], 'the PR head is the saved revert commit')
                 api.statuses[done['commit']] = 'success'
                 merge_batch.tick(self.project, 'main', self.seed, forge, attempt=self.heavy)
@@ -195,8 +194,8 @@ class Revert(Window):
         culprit = tip
         tree = self.git('rev-parse', 'main^^{tree}')
         first = merge_batch.revert_commit(self.repo, culprit, tip, tree)
-        time.sleep(1.1)
-        with mock.patch.dict(os.environ, {'GIT_COMMITTER_DATE': '2001-01-01T00:00:00Z'}):
+        with mock.patch.dict(os.environ, {'GIT_AUTHOR_DATE': '2001-01-01T00:00:00Z',
+                                          'GIT_COMMITTER_DATE': '2001-01-01T00:00:00Z'}):
             self.assertEqual(merge_batch.revert_commit(self.repo, culprit, tip, tree), first)
 
 
@@ -282,7 +281,7 @@ class Wake(Window):
         self.assertIn('confirm', self.saved(tip)['recovery'])
         self.assertEqual([call[1] for call in self.forge.calls if call[0] == 'status'], [tip])
 
-    @unittest.skipUnless((ROOT / 'systemd' / 'heavy-merge-batch.service').is_file(), 'the unit is private')
+    @unittest.skipUnless((ROOT / 'systemd' / 'heavy-merge-batch.service').is_file(), 'external unit not installed')
     def test_k4_the_wake_service_has_no_start_limit(self):
         unit = (ROOT / 'systemd' / 'heavy-merge-batch.service').read_text()
         section = re.search(r'^\[Unit\]\n(.*?)^\[', unit, re.M | re.S).group(1)
@@ -291,6 +290,12 @@ class Wake(Window):
 
 class LocalCrash(unittest.TestCase):
     def test_w9_a_run_that_died_after_its_push_is_handed_back_as_reverted(self):
+        self.run_interrupted(after_move=False)
+
+    def test_a_run_that_died_after_moving_the_local_branch_still_reports_the_revert(self):
+        self.run_interrupted(after_move=True)
+
+    def run_interrupted(self, after_move):
         root = Path(tempfile.mkdtemp(prefix='w9-'))
         self.addCleanup(subprocess.run, ['rm', '-rf', str(root)])
         repo, origin = root / 'repo', root / 'origin.git'
@@ -329,17 +334,28 @@ class LocalCrash(unittest.TestCase):
 
         def crashing_git(where, *a, env=None):
             if a[:2] == ('merge', '--ff-only'):
-                raise SystemExit('killed after the push')
+                if after_move:
+                    real_git(where, *a, env=env)
+                raise SystemExit('killed after the local move' if after_move else 'killed after the push')
             return real_git(where, *a, env=env)
-        with mock.patch.object(recover, 'hand_back', side_effect=lambda a, e: sent.append(e['event']) or True), \
+        def deliver(route, event, key, attempts):
+            sent.append(event)
+            return dict(status='delivered', at='2026-01-01', target='fixture', attempts=1, error=None)
+
+        args.notify_adapter = 'stdout'
+        with mock.patch.object(merge_batch, 'deliver', side_effect=deliver), \
                 mock.patch('builtins.print'), mock.patch.dict(os.environ, env):
             with mock.patch.object(recover, 'git', crashing_git), self.assertRaises(SystemExit):
                 recover.command(args)
             pushed = g('rev-parse', 'refs/heads/main', cwd=origin)
             self.assertNotEqual(pushed, tip)
-            time.sleep(1.1)
-            self.assertEqual(recover.command(args), 3)
-        self.assertEqual(sent, ['reverted'])
+            with a_later_second():
+                self.assertEqual(recover.command(args), 3)
+        self.assertEqual([e['event'] for e in sent], ['reverted'])
+        self.assertEqual(sent[0]['revert_commit'], pushed)
+        if after_move:
+            self.assertNotIn('proof', sent[0])
+        self.assertEqual(json.loads((root / 'state.json').read_text()), {'branch': 'main', 'green': pushed, 'pending': None})
         self.assertEqual((g('rev-parse', 'main'), g('rev-parse', 'refs/heads/main', cwd=origin)), (pushed, pushed))
 
 
@@ -368,7 +384,7 @@ def drive(outcomes, parallel):
 
 
 class BisectInvariants(unittest.TestCase):
-    """B3 and B2 of the audit, bounded: the properties that W6's revert check relies on."""
+    """Check the properties needed to revert a change."""
 
     def test_b3_one_monotone_culprit_is_found_exactly(self):
         for points in range(2, 12):

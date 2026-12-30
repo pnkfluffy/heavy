@@ -95,7 +95,8 @@ class GoneCopies(unittest.TestCase):
         with mock.patch.object(heavy, "backend_for", return_value=be), \
                 mock.patch.object(cleanup, "remote_names", return_value=self.NAMES), \
                 mock.patch.object(cleanup, "extra_pass", return_value={}), \
-                mock.patch.object(cleanup.os.path, "isdir", side_effect=self.isdir), \
+                mock.patch.object(cleanup.os.path, "isdir", side_effect=lambda path, real=os.path.isdir: (
+                    self.isdir(path) if path.startswith("/mac/") else real(path))), \
                 mock.patch.object(heavy, "caller_name", return_value=T("{linux1}")), \
                 mock.patch.object(cleanup.subprocess, "run", side_effect=run):
             res = cleanup.clean_host(T("{mini2}"), cfg, True, {}, set(), {})
@@ -135,7 +136,7 @@ class RemoteCleanup(unittest.TestCase):
 
     def run_cleanup(self, **req):
         req = dict({"gone": ["mine", "legacy", "theirs", "busy"], "idle_h": 1000, "min_free_gb": 0, "nm_idle_days": 1000,
-                    "dry": False, "reap_orphans": False, "reap_e2e": False, "reap_job_temp": False}, **req)
+                    "dry": False, "reap_orphans": False, "reap_e2e": False}, **req)
         r = subprocess.run([sys.executable, os.path.join(self.base, "bin", "cr_remote.py"), "cleanup"],
                            input=json.dumps(req), capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)

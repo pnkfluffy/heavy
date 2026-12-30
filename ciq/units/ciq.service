@@ -1,11 +1,11 @@
-# ciq: the one CI queue, on linux1. A systemd USER unit of user agent (linger is on).
+# ciq: systemd user unit for the queue host.
 # Install (never while the socket path is the ssh forward to another queue: the service
 # refuses to start then, exit 3):
 #   install -m 0644 units/ciq.service ~/.config/systemd/user/ && systemctl --user daemon-reload
 #   systemctl --user enable --now ciq.service
 # Way back: systemctl --user disable --now ciq.service
 [Unit]
-Description=ciq: the one CI queue (order of heavy jobs on the CI hosts and CloudVM)
+Description=ciq: schedule jobs on available hosts
 After=network-online.target
 # never give up: a start that fails is tried again with a growing gap; the alert hook (ExecStopPost) tells the operator
 StartLimitIntervalSec=0
@@ -16,10 +16,8 @@ NotifyAccess=main
 # the event loop sends WATCHDOG=1 each 5 s (ciq.py Server.beat); a loop that stands still is ended and started again
 WatchdogSec=45
 ExecStart=/usr/bin/python3 %h/.local/share/ciq/current/ciq.py serve
-# CIQ_WATCH_LOG: the watcher's log (free day starts, funding samples). Since the CI admin (M4b) ciq.py does not read it:
-# the overflow provider plugin reads the same paths from its private config (telemetry.watch_log). Kept for a
-# rollback to a release before M4b.
-# The run history: this host's heavy, then the laptop callers' copy (ciq-feed.service).
+# Older releases read CIQ_WATCH_LOG. The provider plugin now reads telemetry.watch_log.
+# The run history: this host's heavy, then copies from other callers.
 Environment=CIQ_WATCH_LOG={watcher_live}/launchd-watch.log:%h/.local/share/ciq/feeds/launchd-watch.log
 Environment=PYTHONUNBUFFERED=1
 # SIGTERM: the service saves the running jobs and the room counters, then ends (ciq.py Server.stop)
@@ -33,12 +31,9 @@ RestartMaxDelaySec=60
 # exit 3 = the socket path is held by another queue or by a forward; exit 4 = the socket folder is not safe
 # (another user may write it): a restart cannot cure either; alert and stop
 RestartPreventExitStatus=3 4
-# The alert hook: CIQ_ALERT_HOOK (set it in a drop-in: systemctl --user edit ciq.service), by default
-# units/ciq-alert.sh of the release. A hook that is not there or fails changes nothing ("-"; no hook = no alert).
+# Set CIQ_ALERT_HOOK in a drop-in to use your own executable. Without a hook there is no alert.
 ExecStopPost=-/bin/sh -c 'hook="$${CIQ_ALERT_HOOK:-%h/.local/share/ciq/current/units/ciq-alert.sh}"; [ -x "$$hook" ] || exit 0; exec "$$hook"'
-# Small. A live queue held 106 MB after 4 h 47 min. Over the cap = a restart with
-# the state (no slow death). No swap for the queue: the host swaps under the agents (31 GB at a peak), and a queue whose
-# pages are on the swap disk answers late.
+# Restart at the memory cap. Swapping queue pages delays replies.
 MemoryMax=512M
 MemorySwapMax=0
 # normal priority (the CI jobs run at nice 10 in user-1000.slice with CPUWeight 20)

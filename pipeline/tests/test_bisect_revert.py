@@ -1,6 +1,7 @@
-"""Step 3: the bisect search (engine/bisect.py) and the revert plan (engine/revert.py)."""
+"""the bisect search (engine/bisect.py) and the revert plan (engine/revert.py)."""
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -117,6 +118,32 @@ class Revert(unittest.TestCase):
         culprit = self.merge('f3', {'wrangler.jsonc': '{"name": "k2", "migrations": [1, 2]}\n'}, 'add migration')
         self.assertEqual(revert.plan(self.CFG, self.repo, culprit, culprit)['code'], 'never-auto')
 
+    @unittest.skipIf(sys.version_info < (3, 11), 'no standard TOML parser')
+    def test_protected_keys_compare_only_matching_entries(self):
+        path = 'wrangler.toml'
+        before = ('[env.dev]\nname = "worker"\n[[env.prod.migrations]]\ntag = "v1"\n'
+                  '[[d1_databases]]\nmigrations_dir = "one"\n[[d1_databases]]\nmigrations_dir = "two"\n')
+        self.write(path, before)
+        self.commit('set up migrations')
+        self.write(path, before.replace('worker', 'renamed').replace('two', 'three'))
+        sha = self.commit('change only one migration setting')
+        keys = ['env.*.migrations', 'env.prod.migrations', 'd1_databases.migrations_dir']
+        self.assertEqual(revert.changed_keys(self.repo, sha, path, keys), ['d1_databases.migrations_dir'])
+
+    def test_protected_json_keys_distinguish_environments_and_removed_entries(self):
+        path = 'wrangler.jsonc'
+        self.write(path, '{"env":{"dev":{"migrations":[1]}}}')
+        self.commit('set up migrations')
+        self.write(path, '{"env":{"prod":{"migrations":[1]}}}')
+        sha = self.commit('move migrations')
+        keys = ['env.*.migrations', 'env.dev.migrations', 'env.test.migrations']
+        self.assertEqual(revert.changed_keys(self.repo, sha, path, keys), keys[:2])
+
+    def test_protected_unreadable_toml_is_held(self):
+        sha = self.merge('broken', {'wrangler.toml': 'migrations = ['}, 'incomplete config')
+        policy = {'revert': {'neverAuto': [{'glob': 'wrangler.toml#env.*.migrations', 'reason': 'migration'}]}}
+        self.assertEqual(revert.plan(policy, self.repo, sha, sha)['action'], 'escalate')
+
     def test_confirm_only_and_shape(self):
         culprit = self.merge('f1', {'src/auth/x.ts': 'x\n'}, 'auth')
         plan = revert.plan(self.CFG, self.repo, culprit, culprit)
@@ -129,7 +156,7 @@ class Revert(unittest.TestCase):
         self.assertEqual(revert.plan(self.CFG, self.repo, undo, undo)['code'], 'revert-of-revert')
 
     def test_a_squash_landing_is_reverted_when_the_repo_squashes(self):
-        # Review B3: Heavy's main is squash-merged; a one-parent landing was never reverted.
+        # Heavy's main is squash-merged; a one-parent landing was never reverted.
         squash = dict(self.CFG, repo={'merge': 'squash'})
         self.write('src/c.ts', 'c\n')
         single = self.commit('feat: c (#7)')
@@ -152,8 +179,8 @@ class Window(unittest.TestCase):
     from engine import batch as _batch
     C = ['c%d' % i + '0' * 38 for i in range(10)]  # newest first: C[0] is the tip
 
-    def w(self, verdicts, covered=()):
-        return self._batch.window(self.C, verdicts, set(covered))
+    def w(self, verdicts):
+        return self._batch.window(self.C, verdicts)
 
     def test_after_a_green_batch(self):
         out = self.w([{'tip': self.C[3], 'verdict': 'green', 'completedAt': '1'}])
@@ -161,15 +188,8 @@ class Window(unittest.TestCase):
 
     def test_a_red_window_reaches_back_to_green(self):
         out = self.w([{'tip': self.C[2], 'verdict': 'red', 'completedAt': '2'}, {'tip': self.C[6], 'verdict': 'flaky', 'completedAt': '1'}])
-        self.assertEqual((out['base'], out['landings'], out['last'], out['green']), (self.C[6], 6, self.C[2], self.C[6]))
+        self.assertEqual((out['base'], out['landings'], out['last']), (self.C[6], 6, self.C[2]))
 
-    def test_covered_is_newer_than_the_last_batch(self):
-        out = self.w([{'tip': self.C[5], 'verdict': 'red', 'completedAt': '2'}], covered=[self.C[1], self.C[7]])
-        self.assertEqual(out['base'], self.C[1])
-
-    def test_bisect_lane_and_infra_are_not_a_base(self):
-        out = self.w([{'tip': self.C[1], 'verdict': 'green', 'lane': 'bisect', 'completedAt': '3'},
-                      {'tip': self.C[2], 'verdict': 'infrastructure', 'completedAt': '2'}])
-        self.assertEqual(out['base'], self.C[1])  # a bisect-lane green still marks a green base
+    def test_infra_is_not_a_base(self):
         out = self.w([{'tip': self.C[2], 'verdict': 'infrastructure', 'completedAt': '2'}])
         self.assertEqual(out['base'], self.C[-1])

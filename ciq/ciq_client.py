@@ -2,7 +2,7 @@
 
 Every function fails open: on any error the session goes dead and heavy runs its own admission code as before
 (a caller with `ciq_required` waits instead: heavy.ciq_pass).
-The connection is the job's lease. It stays open until the heavy process ends; a dead client frees its place at once.
+The connection stays open until heavy exits. The queue can retain a disconnected worker while its Mac job ends.
 A file named OFF next to the socket turns the client off for every heavy process on its next pass.
 
 A caller may reach the queue through an ssh socket forward on a poor link:
@@ -26,30 +26,36 @@ A caller may reach the queue through an ssh socket forward on a poor link:
 Wire API 2: heavy reports `overflow_capable` (the provider ids for which it built a lease client, from its
 job key of the same name); the reply's `overflow_go` (the go with its funding source, or None)
 and `overflow_why` (the reason in words) answer. heavy feature-detects API.
+
+Owned first: the hello says whether the job is `portable` (no darwin platform, container, requirement,
+browser class or hard pin: the home host could run it), and a pass reports each host that the caller excluded
+(heavy's reason AVOID_REASON, set only for a host whose platform fits) with the reason `avoid`, and a host that
+heavy excluded after a failed attempt (EXCLUDED_REASONS) with the reason `inel`.
 """
-import errno
 import json
 import os
+import ciq_site
 import socket
+import sys
 import time
 
-from heavy_home import heavy_home
-
-BASE = os.environ.get("CIQ_DIR") or os.path.join(heavy_home(), ".local", "share", "ciq")
+BASE = os.environ.get("CIQ_DIR") or os.path.join(ciq_site.REAL_HOME, ".local", "share", "ciq")
 SOCK = os.environ.get("CIQ_SOCK") or os.path.join(BASE, "ciq.sock")
 OFF = os.path.join(BASE, "OFF")
 MIRROR = os.path.join(BASE, "MIRROR")
 LIMIT_FILE = os.path.join(BASE, "reply-limit.json")
 LANES = frozenset({"batch", "gate", "hotfix", "release", "revert", "work"})
+AVOID_REASON = "avoid-host: "
+EXCLUDED_REASONS = ("infra retry: ", "storage reservation: ")
 API = 2                     # wire API of this client: overflow_capable, overflow_go/_why
 PROTO = 3                   # the highest queue protocol this client speaks (ciq.PROTO); sent in `hello`
+WHOLE_HOST_NOTE = "whole-host slot removed; job runs as a normal job"
 
 
 def _local_alias():
     """The caller's own copy host name (site hosts.local_alias; heavy's pseudo host for a job copy on the caller).
     A site file without the key, or no site file, keeps the old name "pro". Never raises: every call fails open."""
     try:
-        import ciq_site
         return str(ciq_site.get("hosts.local_alias"))
     except Exception:
         return "pro"
@@ -163,27 +169,17 @@ def last_miss():
 def why_of(message):
     """The cause class of a refusal. `policy` is a rule of the old admission code; all others are measured."""
     text = (message or "").lower()
-    # A whole-host job that waits for a quiet mini: the mini is busy.
-    if "needs a quiet host" in text:
-        return "cpu"
     if text.startswith(("waiting for hotfix priority", "waiting for preland priority", "preland reserve")):
         return "policy"
     if "memory" in text or "swap" in text:
         return "mem"
     if "disk" in text:
         return "disk"
-    if ("browser cap" in text or "whole-host" in text or "timing-sensitive" in text or "suite cap" in text or "part cap" in text
-            or "tiny" in text):
+    if ("browser cap" in text or "suite cap" in text or "part cap" in text or "tiny" in text):
         return "class"
     if "probe" in text or "unavailable" in text or "unreachable" in text or "invalid" in text:
         return "down"
     return "cpu"
-
-
-def _connect(sock, path):
-    if not os.path.exists(path):
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
-    sock.connect(path)
 
 
 def event(kind, fields, timeout=None):
@@ -193,7 +189,7 @@ def event(kind, fields, timeout=None):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(reply_limit() if timeout is None else timeout)
         try:
-            _connect(sock, SOCK)
+            sock.connect(SOCK)
             sock.sendall((json.dumps(dict(fields or {}, op="event", ev=kind)) + "\n").encode())
             data = b""
             while not data.endswith(b"\n"):
@@ -227,7 +223,7 @@ def overflow_check(job, path, timeout=None, job_class=None, provider=None):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(left())
         try:
-            _connect(sock, SOCK)
+            sock.connect(SOCK)
             sock.settimeout(left())
             message = {"op": "overflow_check", "job": str(job or "")[:64], "path": str(path)[:40],
                        "class": str(job_class or "unknown")[:24]}
@@ -368,7 +364,7 @@ def _hello(info):
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(reply_limit(began))
-        _connect(sock, SOCK)
+        sock.connect(SOCK)
     except OSError:
         _missed("no connection", time.time() - began)
         _S["dead_at"] = time.time()
@@ -451,7 +447,7 @@ def _mirror(message):
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.settimeout(0.2)
             try:
-                _connect(sock, path)
+                sock.connect(path)
             except OSError:
                 sock.close()
                 _M["dead_at"] = now
@@ -490,12 +486,11 @@ def _info(job, cls, forced, hard_pin, dry, started, want, environ):
     # A job keeps the earliest queue time that this process has seen for it. A new hello after the queue service
     # restarts must not make an old job look new.
     key = str(job.get("job") or os.getpid())
-    submitted = _S["since"][key] = min(submitted, _S["since"].get(key, submitted))
     peak = job.get("peak") or {}
+    if key not in _S["since"] and peak.get("timing_sensitive"):
+        sys.stderr.write("[ciq] " + WHOLE_HOST_NOTE + "\n")
+    submitted = _S["since"][key] = min(submitted, _S["since"].get(key, submitted))
     stage = job.get("stage_resources") or {}
-    # A timing-sensitive job needs a whole mini. While heavy's own whole-host slot is on (peak.whole_host), the slot
-    # places it and the queue treats it as a normal job; with the slot off, the queue's whole-host slot places it.
-    whole = bool(peak.get("timing_sensitive") and not peak.get("whole_host"))
     cpu = peak.get("cpus") or job.get("reservation_cpus") or (want[0] if want else 1) or 1     # the CPUs that admission asks for
     rerun = (job.get("rerun_mode") if job.get("rerun_mode") in ("shadow", "on") else "shadow") if job.get("rerun_of") else None
     return {"id": str(job.get("job") or os.getpid()), "pid": os.getpid(), "project": str(job.get("project") or job.get("root") or "")[-60:],
@@ -508,11 +503,12 @@ def _info(job, cls, forced, hard_pin, dry, started, want, environ):
             **({"rerun": rerun} if rerun else {}),
             **({"cpu_line_pct": stage["cpu_line_pct"]} if "cpu_line_pct" in stage else {}),
             "lane": lane_of(job, environ), "class": cls, "kind": job.get("resource_kind") or job.get("kind"),
-            "cpu": float(cpu), "cpu_mean": job.get("reservation_cpus"), "cpu_family_p90": peak.get("family_p90"),
+            "cpu": float(cpu), "cpu_family_p90": peak.get("family_p90"),
             "cpu_early": job.get("cpu_early"),
             "cpu_early_by_host": job.get("cpu_early_by_host"),
             "mem_peak_s": job.get("mem_peak_s"), "mem_cap_gb": job.get("mem_cap_gb"),
-            "whole": whole,
+            "portable": (job.get("os") in (None, "", "linux") and not job.get("needs_docker") and not job.get("requirements")
+                         and not job.get("services") and not job.get("shared_services") and cls != "browser" and not hard_pin),
             # wire API 2: heavy sets job["overflow_capable"] (provider ids); an older heavy does not: no overflow go
             # for its jobs (fail closed)
             "overflow_capable": capable_ids(job.get("overflow_capable")),
@@ -521,8 +517,8 @@ def _info(job, cls, forced, hard_pin, dry, started, want, environ):
             "take_refusal": job.get("take_refusal") is True,     # heavy does not start a refused take (older: no)
             "mem_gb": job.get("mem_gb"),               # heavy's memory ask (an older heavy sends none)
             "short": job.get("short") is True,         # heavy's short rule (an older heavy sets nothing)
-            # the facts of heavy's peak rule (tiny lane, timing-sensitive, gate lane)
-            "tiny": bool(peak.get("tiny")), "timing": bool(peak.get("timing_sensitive")), "preland": bool(job.get("preland")),
+            # the facts of heavy's peak rule (tiny lane, gate lane)
+            "tiny": bool(peak.get("tiny")), "preland": bool(job.get("preland")),
             "dry": bool(dry), "submitted_at": submitted, "pin": forced if hard_pin else None,
             "shape": "%s|%s" % ("" if peak.get("repo") in (None, "", "None") else peak.get("repo"),
                                 (peak.get("signature") or {}).get("task_shape") or (peak.get("signature") or {}).get("family") or ""),
@@ -530,7 +526,7 @@ def _info(job, cls, forced, hard_pin, dry, started, want, environ):
             "cmd": str(job.get("cmd") or "")[:120]}
 
 
-# The probe keys that a pass sends for a fitting host. router_guards (STRICT-RULES-ROOT step 7): the refusal texts
+# The probe keys that a pass sends for a fitting host. router_guards: the refusal texts
 # of heavy's rules that CIQ decides by registry mode ([{"why": cause, "msg": text}]); heavy sends them only when this
 # list has the key.
 # load: heavy's probe [load1, load5, load15] at cpu_at; the queue's turn preference and Mac room for home-first work
@@ -581,6 +577,10 @@ def report(job, cls, forced, hard_pin, dry, started, want, candidates, capacity_
             hosts[name] = row
         for name in slotless:
             hosts.setdefault(name, {"fit": False, "why": "copy", "msg": "copy-in slots full"})
+        for name, why in incapable.items():
+            if name not in hosts and name != LOCAL_HOST and str(why).startswith((AVOID_REASON,) + EXCLUDED_REASONS):
+                hosts[name] = {"fit": False, "why": "avoid" if str(why).startswith(AVOID_REASON) else "inel",
+                               "msg": str(why)[:160]}
         if home_refusal := job.get("overflow_home_refusal"):
             name, reason, detail = home_refusal
             hosts[name] = {"fit": False, "why": reason, "msg": str(detail)[:160]}

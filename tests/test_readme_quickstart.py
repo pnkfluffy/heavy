@@ -25,9 +25,11 @@ STARTUP_FILES = (".profile", ".bash_profile", ".bash_login", ".bashrc", ".zshenv
                  ".config/fish/config.fish")
 EXPORT = ' && export PATH="$HOME/.local/bin:$PATH"'
 HEAVY = r'''#!/usr/bin/env python3
-import os, subprocess, sys
+import os, pwd, subprocess, sys
 from unittest import mock
 home, tree, bin_dir = os.environ["QS_HOME"], os.environ["QS_TREE"], os.environ["QS_BIN"]
+row = pwd.getpwuid(os.getuid())
+pwd.getpwuid = lambda uid: pwd.struct_passwd((*row[:5], home, row[6]))
 os.environ["HEAVY_HOME"] = home
 sys.path.insert(0, os.path.join(tree, "router"))
 args = sys.argv[1:]
@@ -135,7 +137,7 @@ class ReadmeQuickStartTest(unittest.TestCase):
         result = self.sh(lines)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(os.path.realpath(os.path.join(self.home, ".local/bin/heavy")),
-                         os.path.realpath(os.path.join(self.tree, "router", "heavy.py")))
+                         os.path.realpath(os.path.join(self.tree, "bin", "heavy")))
         self.assertEqual(result.stderr.splitlines()[0], "")
         notice = result.stderr.splitlines()[1:]
         self.assertEqual(len(notice), 1)

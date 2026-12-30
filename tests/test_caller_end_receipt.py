@@ -1,9 +1,5 @@
-"""Item 9: a caller end after SSH loss leaves a terminal receipt that names infra and the reconnects.
-
-Agent's agent-heavy.py sends SIGTERM to the heavy process group and SIGKILL 2 s later. Heavy wrote its jobs.log
-record and HEAVY_ATTEMPT_FILE only at the end of the run, so four gate callers that ended at once left no
-receipt. Heavy now writes the receipt in the signal handler, before more network work.
-"""
+"""Write a terminal receipt on SSH loss before a caller can force the process to stop."""
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -62,7 +58,7 @@ class CallerSignal(unittest.TestCase):
             rc = be.run({'job_id': '20260101104907-8903'}, b'')
             elapsed = time.monotonic() - started
         self.assertEqual(rc, 128 + signal.SIGTERM)
-        self.assertLess(elapsed - 1.2, 2.0)                  # before agent-heavy.py's SIGKILL
+        self.assertLess(elapsed - 1.2, 2.0)                  # before the caller can send SIGKILL
         self.assertEqual(calls[-1], ('cancel', 1.5))       # one short cancel try, no reconnect wait
         receipt = json.loads(Path(self.attempt).read_text())
         self.assertEqual((receipt['schema'], receipt['job'], receipt['host']), (1, '20260101104907-8903', T('{mini2}')))
@@ -115,8 +111,9 @@ class CallerSignal(unittest.TestCase):
         self.assertIs(receipt['hostLoad']['overloaded'], True)
 
     def test_kit_names_count_the_ssh_failover_attempt_and_a_quiet_host(self):
-        with mock.patch.dict(heavy._INFRA_ATTEMPT, {'ssh_retry': {'job': 'first', 'host': T('{laptop}'), 'ssh_reconnects': 4,
-                                                                  'host_overload': True}}):
+        with mock.patch.object(heavy, '_INFRA_ATTEMPT', dataclasses.replace(
+                heavy._INFRA_ATTEMPT, ssh_retry={'job': 'first', 'host': T('{laptop}'), 'ssh_reconnects': 4,
+                                                 'host_overload': True})):
             heavy.log_job({'job': '20260101081549-bbc5', 'host': T('{mini3}'), 'exit': 0, 'attempt': 2,
                            'attempt_class': 'success', 'attempt_reason': 'completed', 'ssh_reconnects': 1})
         receipt = json.loads(Path(self.attempt).read_text())
@@ -127,13 +124,26 @@ class CallerSignal(unittest.TestCase):
         receipt = json.loads(Path(self.attempt).read_text())
         self.assertEqual((receipt['reconnects'], receipt['hostLoad']['overloaded']), (0, False))
 
+    def test_only_confirmed_batch_ends_free_a_restored_turn(self):
+        client = mock.Mock()
+        batch = {'project': 'alpha', 'id': 'b1'}
+        record = {'job': 'j', 'exit': 0, 'host': 'lease', 'merge_batch': batch}
+        with mock.patch.object(heavy, 'ciq_client', client):
+            for update in ({}, {'command_ended': False}, {'command_ended': True, 'retrying': True},
+                           {'command_ended': True, 'merge_batch': None}):
+                heavy.log_job(dict(record, **update))
+            client.event.assert_not_called()
+            heavy.log_job(dict(record, command_ended=True))
+            client.event.assert_called_once_with('batch_finished', {'id': 'j', 'host': 'lease', 'pid': os.getpid(),
+                                                                    'merge_batch': batch}, timeout=1.0)
+
     def test_a_retrying_record_leaves_the_attempt_file_to_the_next_attempt(self):
         heavy.log_job({'job': '20260101104907-8903', 'host': T('{laptop}'), 'exit': 98, 'retrying': True})
         self.assertNotIn('terminal', json.loads(Path(self.attempt).read_text()))
 
 
 class SigkillAfterSigterm(unittest.TestCase):
-    """The agent-heavy.py sequence: SIGTERM, then SIGKILL 2 s later, while heavy waits on a blocked SSH call."""
+    """Caller shutdown: SIGTERM, then SIGKILL 2 s later, while heavy waits on a blocked SSH call."""
 
     def test_the_receipt_survives_the_sigkill(self):
         with tempfile.TemporaryDirectory(prefix='caller-end-kill-') as folder:
@@ -191,8 +201,7 @@ class RetryReceipt(unittest.TestCase):
         be.transport_facts = {'ssh_reconnects': 16, 'ssh_unreachable_s': 600.0, 'host_load1': 160.0,
                               'host_ncpu': 14, 'host_load_max': 166.3, 'host_overload': True}
         rec = {'class': 'compute', 'command_exit': 255}
-        with mock.patch.dict(heavy._INFRA_ATTEMPT, {'index': 0, 'limit': 2, 'root_job': 'J1',
-                                                   'failed_hosts': set()}, clear=True), \
+        with mock.patch.object(heavy, '_INFRA_ATTEMPT', heavy.retry.Attempts(index=0, limit=2, root_job='J1')), \
                 mock.patch.object(heavy, 'infra_health'), mock.patch.object(heavy, 'log_job'), \
                 mock.patch.object(heavy, 'queue_note'):
             with self.assertRaises(heavy.InfraRetry):

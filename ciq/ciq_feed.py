@@ -2,14 +2,13 @@
 """ciq_feed: the files that the queue and its readers share with a caller host on the other side of a slow link
 (the queue on one host; the watcher and the land tools on a laptop).
 
-The queue reads only local files and never waits for another host. This program, a service of its own
-(ciq-feed.service), keeps those files fresh. Each step has a time limit; a step that fails is tried again on the next
+The queue reads only local files and never waits for another host. This program keeps those files fresh. Each step has a time limit; a step that fails is tried again on the next
 round; the readers then act on the age of the data (no fresh free day starts = the provider's day window stays
 closed, as before).
 
     ciq_feed.py run [--once] [--config FILE] [--status FILE]
     ciq_feed.py status [--status FILE]
-A second instance with its own --config and --status keeps the watcher's mirror (units/watcher-feed.service): its
+A second instance with its own --config and --status keeps the watcher's mirror: its
 slow first copies and its many rows never delay the 30 s rows of the queue's own feed.
     ciq_feed.py config-merge FILE [FILE ...]   merge the keys of JSON files into feed.json (the old file is kept)
 
@@ -31,9 +30,9 @@ Steps (config keys, all optional; defaults for the laptop):
   (and its log) is on linux1.
 - pull_refs: files that the rows of a mirrored JSONL file name (the base timing of a landing gate).
 A row may carry "tag": the status file repeats it with the row's period, so a reader can judge only its own inputs
-(the watcher reads the rows tagged "watcher": host-env.mjs inputFeedAge).
+(the watcher reads the rows tagged "watcher").
 
-Python 3.10 or later, standard library only. It needs `ssh` and `rsync` and an ssh host alias with a shell on the other host.
+Python 3.9, standard library only. It needs `ssh` and `rsync` and an ssh host alias with a shell on the other host.
 """
 import json
 import os
@@ -43,16 +42,15 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from heavy_home import heavy_home
+import ciq_site
+REAL_HOME = ciq_site.REAL_HOME
 import sampler      # noqa: E402  (own_connection: the ssh options of a connection of this process's own)
-REAL_HOME = heavy_home()
 BASE = os.environ.get("CIQ_DIR") or os.path.join(REAL_HOME, ".local", "share", "ciq")
 FEEDS = os.path.join(BASE, "feeds")
 CONFIG = os.path.join(BASE, "feed.json")
 STATUS = os.path.join(FEEDS, "feed-status.json")
 SSH = os.environ.get("CIQ_FEED_SSH") or "/usr/bin/ssh"
 RSYNC = os.environ.get("CIQ_FEED_RSYNC") or "/usr/bin/rsync"
-import ciq_site
 WATCH_REL = os.path.join(ciq_site.get("paths.watcher_live"), "launchd-watch.log")
 LEGACY_CALLER = ciq_site.get("hosts.legacy_caller")
 

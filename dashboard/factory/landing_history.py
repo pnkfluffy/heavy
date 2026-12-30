@@ -1,5 +1,14 @@
 """GitHub PR heads and landing history for Factory."""
+from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Iterator, Mapping
+
+from typing import cast
+
+from model import Json, Obj, Row, must, obj, objs, raw, record, text
+
+
+_LEDGER = "ledger"
 
 OPEN_QUERY = """
 query($owner: String!, $repo: String!, $branch: String!, $after: String) {
@@ -42,165 +51,159 @@ query($owner: String!, $repo: String!, $branch: String!, $ref: String!,
 """
 
 
-def open_snapshot(gh, repo, branch):
+def _graphql_args(query: str, repo: str, branch: str) -> list[str]:
     owner, name = repo.split("/", 1)
-    args = ["api", "graphql", "-f", "query=" + OPEN_QUERY, "-f", "owner=" + owner,
+    return ["api", "graphql", "-f", "query=" + query, "-f", "owner=" + owner,
             "-f", "repo=" + name, "-f", "branch=" + branch]
-    matches, cursor = {}, None
+
+
+def open_snapshot(gh: Callable[[list[str]], object], repo: str, branch: str) -> Row:
+    args = _graphql_args(OPEN_QUERY, repo, branch)
+    matches: dict[str, set[int]] = {}
+    cursor = None
     while True:
-        response = gh(args + (["-f", "after=" + cursor] if cursor else []))["data"]["repository"]["pullRequests"]
-        for row in response.get("nodes", []):
-            if row:
-                matches.setdefault(row["headRefOid"], set()).add(row["number"])
-        cursor = next_cursor(response)
-        if not cursor:
+        response = record(obj(gh(args + (["-f", "after=" + cursor] if cursor else []))), "data", "repository", "pullRequests")
+        for row in filter(None, objs(response.get("nodes"))):
+            matches.setdefault(cast(str, row["headRefOid"]), set()).add(cast(int, row["number"]))
+        if not (cursor := next_cursor(response)):
             return {"heads": {sha: next(iter(prs)) for sha, prs in matches.items() if len(prs) == 1}}
 
 
-def combine(sources, cache):
+def combine(sources: Iterable[str], cache: Mapping[str, Obj]) -> Row | None:
     snapshots = [cache.get(key, {}) for key in sources]
     if not any(snapshots):
         return None
-    rows = {}
-    for source in snapshots:
-        for row in source.get("rows", ()):
-            repo = source["repo"]
-            key = (repo.lower(), row["number"], row["sha"] if row["number"] is None else None)
-            rows[key] = dict(row, repo=repo)
-    return {"rows": sorted(rows.values(), key=lambda row: row["mergedAt"], reverse=True),
-            "at": min(source.get("at") or 0 for source in snapshots),
-            "err": next((source["err"] for source in snapshots if source.get("err")), None)}
+    rows = {(repo.lower(), pr, row["sha"] if pr is None else None): dict(cast(Row, row), repo=repo)
+            for source in snapshots for row in objs(source.get("rows"))
+            for repo, pr in ((cast(str, source["repo"]), row["number"]),)}
+    return {"rows": raw(sorted(rows.values(), key=_merged, reverse=True)),
+            "at": min(must(source.get("at") or 0) for source in snapshots),
+            "err": raw(next((err for source in snapshots if (err := source.get("err"))), None))}
 
 
-def next_cursor(connection):
-    info = connection["pageInfo"]
+def next_cursor(connection: Obj) -> str | None:
+    info = obj(connection["pageInfo"])
     if not info["hasNextPage"]:
         return None
-    if not info["endCursor"]:
+    if not (cursor := info["endCursor"]):
         raise ValueError("missing GitHub page cursor")
-    return info["endCursor"]
+    return cast(str, cursor)
 
 
-def pull_rows(connection, since, parse, clean):
-    for row in connection["nodes"]:
-        at = parse(row["mergedAt"])
-        if at is not None and at >= since:
-            yield {"number": row["number"], "title": clean(row["title"])[:120],
-                   "createdAt": parse(row["createdAt"]), "mergedAt": at, "headRefName": row.get("headRefName"),
-                   "sha": (row.get("mergeCommit") or {}).get("oid")}
+def _merged(row: Obj) -> float:
+    return must(row["mergedAt"])
 
 
+def pull_rows(connection: Obj, since: float, parse: Callable[[object], float | None],
+              clean: Callable[[object], str]) -> Iterator[Row]:
+    for row in objs(connection["nodes"]):
+        if (at := parse(row["mergedAt"])) is not None and at >= since:
+            yield {"number": raw(row["number"]), "title": clean(row["title"])[:120],
+                   "createdAt": parse(row["createdAt"]), "mergedAt": at, "headRefName": raw(row.get("headRefName")),
+                   "sha": raw(record(row, "mergeCommit").get("oid"))}
 
-def read(gh, repo, branch, cutoff, now, previous, parse, clean):
-    """Fetch one project's missing history and return a complete snapshot for the window."""
-    owner, name = repo.split("/", 1)
-    usable = (previous.get("head") and previous.get("since", now) <= cutoff
-              and cutoff <= previous.get("at", 0) <= now and isinstance(previous.get("rows"), list))
-    anchor = previous["head"] if usable else None
-    pull_since = max(cutoff, previous["at"] - 60) if usable else cutoff
-    pulls = {row["number"]: row for row in previous["rows"]
-             if row.get("number") is not None and row["mergedAt"] >= cutoff} if usable else {}
-    direct = {}
-    head = None
-    first_parent = None
-    reached_anchor = False
-    commit_rows = {}
-    pull_after = commit_after = None
-    more_pulls = more_commits = True
 
-    while more_pulls or more_commits:
-        args = ["api", "graphql", "-f", "query=" + QUERY, "-f", "owner=" + owner, "-f", "repo=" + name,
-                "-f", "branch=" + branch, "-f", "ref=" + (head or "refs/heads/" + branch),
-                "-F", "pulls=" + str(more_pulls).lower(), "-F", "commits=" + str(more_commits).lower()]
-        if more_pulls and pull_after:
-            args += ["-f", "pullAfter=" + pull_after]
-        if more_commits and commit_after:
-            args += ["-f", "commitAfter=" + commit_after]
-        data = gh(args)["data"]["repository"]
+def _walk(pending: dict[str, Obj], direct: dict[object, Row], parent: str | None, anchor: str | None,
+          branch: str, cutoff: float, parse: Callable[[object], float | None], clean: Callable[[object], str]) -> str | None:
+    while parent is not None and parent != anchor and (row := pending.pop(parent, None)) is not None:
+        at = must(parse(row["committedDate"]))
+        if at < cutoff:
+            return None
+        prs = objs(record(row, "associatedPullRequests")["nodes"])
+        if not any(pr["mergedAt"] and pr["baseRefName"] == branch for pr in prs):
+            direct[parent] = {"number": None, "sha": parent, "createdAt": None,
+                              "title": clean(row["messageHeadline"])[:120], "mergedAt": at}
+        parents = objs(record(row, "parents")["nodes"])
+        parent = cast(str, parents[0]["oid"]) if parents else None
+    return parent
 
-        if more_pulls:
-            response = data["pullRequests"]
+
+def read(gh: Callable[[list[str]], object], repo: str, branch: str, cutoff: float, now: float,
+         previous: Obj, parse: Callable[[object], float | None], clean: Callable[[object], str]) -> Row:
+    base = _graphql_args(QUERY, repo, branch)
+    anchor, old_at, old = text(previous.get("head")), must(previous.get("at", 0)), previous.get("rows")
+    anchor = anchor if anchor and must(previous.get("since", now)) <= cutoff <= old_at <= now and isinstance(old, list) else ""
+    saved = objs(cast(object, old)) if anchor else []
+    pull_since = max(cutoff, old_at - 60) if anchor else cutoff
+    pulls = {row["number"]: cast(Row, row) for row in saved if row["number"] is not None and _merged(row) >= cutoff}
+    direct: dict[object, Row] = {}
+    pending: dict[str, Obj] = {}
+    head = parent = None
+    pull_after: str | None = ""
+    commit_after: str | None = ""
+    while pull_after is not None or commit_after is not None:
+        args = base + ["-f", "ref=" + (head or "refs/heads/" + branch),
+                       "-F", "pulls=" + str(pull_after is not None).lower(), "-F", "commits=" + str(commit_after is not None).lower()]
+        cursors = (("pullAfter", pull_after), ("commitAfter", commit_after))
+        args += [arg for key, cursor in cursors if cursor for arg in ("-f", f"{key}={cursor}")]
+        data = record(obj(gh(args)), "data", "repository")
+        if pull_after is not None:
+            response = obj(data["pullRequests"])
             pulls.update((row["number"], row) for row in pull_rows(response, pull_since, parse, clean))
             cursor = next_cursor(response)
-            oldest = parse(response["nodes"][-1]["updatedAt"]) if response["nodes"] else None
-            more_pulls = bool(cursor and oldest is not None and oldest >= pull_since)
-            if more_pulls and cursor == pull_after:
+            nodes = objs(response["nodes"])
+            oldest = parse(nodes[-1]["updatedAt"]) if nodes else None
+            next_pull = cursor if oldest is not None and oldest >= pull_since else None
+            if next_pull is not None and next_pull == pull_after:
                 raise ValueError("repeated GitHub pull request cursor")
-            pull_after = cursor
-
-        if more_commits:
-            target = data["object"]
-            history = target["history"]
+            pull_after = next_pull
+        if commit_after is not None:
+            target = obj(data["object"])
+            target_head = cast(str, target["oid"])
+            history = record(target, "history")
             if head is None:
-                head = first_parent = target["oid"]
-            elif head != target["oid"]:
+                head = parent = target_head
+            elif head != target_head:
                 raise ValueError("GitHub branch head moved during pagination")
-            commit_rows.update((row["oid"], row) for row in history["nodes"])
-            while first_parent in commit_rows and first_parent != anchor:
-                row = commit_rows.pop(first_parent)
-                at = parse(row["committedDate"])
-                if at < cutoff:
-                    first_parent = None
-                    break
-                if not any(pr["mergedAt"] and pr["baseRefName"] == branch
-                           for pr in row["associatedPullRequests"]["nodes"]):
-                    direct[row["oid"]] = {"number": None, "sha": row["oid"], "createdAt": None,
-                                           "title": clean(row["messageHeadline"])[:120], "mergedAt": at}
-                parents = row["parents"]["nodes"]
-                first_parent = parents[0]["oid"] if parents else None
-            reached_anchor = bool(anchor and first_parent == anchor)
+            pending.update((cast(str, row["oid"]), row) for row in objs(history["nodes"]))
+            parent = _walk(pending, direct, parent, anchor or None, branch, cutoff, parse, clean)
             cursor = next_cursor(history)
-            more_commits = bool(first_parent and not reached_anchor)
-            if more_commits and (not cursor or cursor == commit_after):
+            more = parent and parent != anchor
+            if more and (not cursor or cursor == commit_after):
                 raise ValueError("incomplete GitHub first-parent history")
-            commit_after = cursor
+            commit_after = cursor if more else None
 
-    if reached_anchor:
-        for row in previous["rows"]:
-            if row.get("number") is None and row["mergedAt"] >= cutoff:
-                direct.setdefault(row["sha"], row)
-    merge_shas = {row["sha"] for row in pulls.values()}
+    for row in saved if parent == anchor else ():
+        if row["number"] is None and _merged(row) >= cutoff:
+            direct.setdefault(row["sha"], cast(Row, row))
+    merge_shas = {cast("str | None", row["sha"]) for row in pulls.values()}
     rows = [*pulls.values(), *(row for sha, row in direct.items() if sha not in merge_shas)]
-    return {"head": head, "since": cutoff, "at": now,
-            "rows": sorted(rows, key=lambda r: r["mergedAt"], reverse=True)}
+    return {"head": head, "since": cutoff, "at": now, "rows": raw(sorted(rows, key=_merged, reverse=True))}
 
 
-def landing_request(kind, pull, asked):
-    """When a merged PR asked to land, from the source of the top table's "ready → landed"; None when not known.
-    pulls: the PR opened; ledger: the land request that landed; jobs: the land call of the landing commit."""
+def landing_request(kind: str | None, pull: Obj, asked: Obj) -> float | None:
     if kind == "pulls":
-        return pull.get("createdAt")
-    if kind == "ledger":
-        return (asked.get("ledger") or {}).get(pull["number"])
-    if kind == "jobs":
-        sha = (pull.get("sha") or "")[:12]
-        return (asked.get("jobs") or {}).get(sha) if sha else None
-    return None
+        return cast("float | None", pull.get("createdAt"))
+    key = pull["number"] if kind == _LEDGER else text(pull.get("sha"))[:12]
+    source = cast("Mapping[object, float]", record(asked, kind or ""))
+    return source.get(key) if key else None
 
 
-def merge_row(line, repo, pr, title, merged, opened, sha, landing):
+def merge_row(line: str, repo: str | None, pr: Json, title: str, merged: float, opened: float | None,
+              sha: Json, landing: float | None) -> Row:
     opened = opened if opened is not None and opened <= merged else None
-    if landing is not None and landing > merged:
-        landing = None
-    elif landing is not None and opened is not None:
-        landing = max(landing, opened)
+    if landing is not None:
+        landing = None if landing > merged else max(landing, opened if opened is not None else landing)
     return {"line": line, "repo": repo, "pr": pr, "title": title, "merged_at": merged,
             "opened_at": opened, "landing_at": landing, "sha": sha}
 
 
-def merge_rows(now, cutoff, merged_prs, app, app_repo, ledger, titles, kinds=None, asked=None):
-    kinds, asked, rows = kinds or {}, asked or {}, {}
+def merge_rows(now: float, cutoff: float, merged_prs: Mapping[str, Obj], app: str, app_repo: str | None,
+               ledger: Iterable[tuple[float, object, Json]], titles: Mapping[int, str | None],
+               kinds: Mapping[str, str], asked: Obj) -> list[Row]:
+    rows: dict[tuple[str, str, object], Row] = {}
     for line, history in merged_prs.items():
-        for pull in history.get("rows", ()):
-            pr, merged = pull["number"], pull["mergedAt"]
+        for pull in objs(history.get("rows")):
+            pr, merged = raw(pull["number"]), _merged(pull)
             if pr is None or not cutoff <= merged <= now:
                 continue
-            repo = pull.get("repo")
+            repo = cast("str | None", pull.get("repo"))
             rows[line, (repo or "").lower(), pr] = merge_row(
-                line, repo, pr, pull["title"], merged, pull.get("createdAt"), pull.get("sha"),
-                landing_request(kinds.get(line), pull, asked))
+                line, repo, pr, cast(str, pull["title"]), merged, cast("float | None", pull.get("createdAt")),
+                raw(pull.get("sha")), landing_request(kinds.get(line), pull, asked))
+    requested = cast("Mapping[object, float]", record(asked, _LEDGER))
     for merged, pr, sha in ledger:
         if cutoff <= merged <= now:
             rows.setdefault((app, (app_repo or "").lower(), pr), merge_row(
-                app, app_repo, pr, titles.get(pr) or "", merged, None, sha, (asked.get("ledger") or {}).get(pr)))
-    return sorted(rows.values(), key=lambda row: (-row["merged_at"], row["line"], row["pr"]))
+                app, app_repo, raw(pr), titles.get(cast(int, pr)) or "", merged, None, sha, requested.get(pr)))
+    return sorted(rows.values(), key=lambda row: (-must(row["merged_at"]), text(row["line"]), cast(int, row["pr"])))

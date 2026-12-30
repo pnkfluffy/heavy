@@ -95,7 +95,7 @@ class Defaults(unittest.TestCase):
 
 
 class FakeFleet(unittest.TestCase):
-    """Acceptance 90659: a fleet with other host names and a demo project work with config only."""
+    """A fleet with other host names and a demo project work with config only."""
 
     def test_valid(self):
         fleet, _ = fake()
@@ -308,7 +308,7 @@ class UnknownNames(unittest.TestCase):
 
 
 class StrictValues(unittest.TestCase):
-    """Domain 5 audit C6, C13, C15, C16: a value that only looks right is refused."""
+    """A value that only looks right is refused."""
 
     def test_every_numeric_machine_field_refuses_bool_and_infinity(self):
         for key in ("cores", "mem_gb", "disk_floor_gb", "max_used_pct", "priority"):
@@ -378,7 +378,24 @@ class AgentWork(unittest.TestCase):
 
     def test_a_missing_section_gives_the_defaults(self):
         self.assertEqual(fleet_config.agent_work({}), {"ci_lanes": frozenset(self.CI), "remote_for": frozenset(self.REMOTE)})
+        self.assertEqual((fleet_config.agent_offload({}), fleet_config.agent_scope({})),
+                         (None, ((("MemorySwapMax", 0),), None)))
+        self.assertEqual(fleet_config.agent_slice({}), ["MemorySwapMax=0"])
         self.assertEqual(fake()[0].check(), [])
+
+    def test_scope_and_slice_swap_cap_defaults_and_overrides(self):
+        self.assertEqual(fleet_config.agent_scope({"agent_work": {"scope": {"memory_max_gib": 24}}}),
+                         ((("MemoryMax", 24 << 30), ("MemorySwapMax", 0)), None))
+        self.assertEqual(fleet_config.agent_scope({"agent_work": {"scope": {"memory_max_gib": 24, "memory_swap_max_gib": 2}}}),
+                         ((("MemoryMax", 24 << 30), ("MemorySwapMax", 2 << 30)), None))
+        self.assertEqual(fleet_config.agent_slice({"agent_work": {"slice": {
+            "cpu_weight": 20, "cpu_quota_percent": 1600, "memory_high_gib": 35.75, "memory_max_gib": 36, "memory_swap_max_gib": 0}}}),
+            ["CPUWeight=20", "CPUQuota=1600%", "MemoryHigh=36608M", "MemoryMax=36G", "MemorySwapMax=0"])
+        self.assertEqual(fleet_config.agent_slice({"agent_work": {"slice": {"memory_swap_max_gib": 0.5}}}),
+                         ["MemorySwapMax=512M"])
+        for bad in ({"cpu_weight": 0}, {"memory_max_gib": 0}, {"memory_swap_max_gib": -1}, {"bogus": 1}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fleet_config.agent_slice({"agent_work": {"slice": bad}})
 
     def test_the_repo_config_and_the_example_carry_the_defaults(self):
         for path in (installed("routing"), os.path.join(ROOT, "config", "routing.example.json")):

@@ -1,20 +1,22 @@
-"""A small JSON Schema checker for the subset that factory.v2.schema.json uses (standard library only).
+"""Validate factory config with the listed JSON Schema keywords and reject unknown keywords."""
+from __future__ import annotations
 
-Supported: boolean schemas, $ref to #/$defs/..., type, const, enum, properties, required,
-additionalProperties, propertyNames, items, minItems, uniqueItems, minLength, pattern, minimum,
-exclusiveMinimum, maximum, allOf, anyOf, oneOf. Annotation keys ($schema, $id, title, description, x-owner) are ignored.
-Any other keyword is an error in the schema, so the schema cannot use a keyword that this file skips.
-"""
 import json
 import math
 import re
+from collections.abc import Callable, Iterable
+from functools import lru_cache
+from typing import Union, cast, final
 
-ANNOTATIONS = {'$schema', '$id', 'title', 'description', 'x-owner', '$defs'}
-KEYWORDS = {'$ref', 'type', 'const', 'enum', 'properties', 'required', 'additionalProperties', 'propertyNames',
-            'items', 'minItems', 'uniqueItems', 'minLength', 'pattern', 'minimum', 'exclusiveMinimum', 'maximum',
-            'allOf', 'anyOf', 'oneOf'}
+Location = tuple[Union[str, int], ...]
+Errors = list[tuple[str, str]]
+Schema = dict[str, object]
+
+KEYWORDS = {'$schema', '$id', '$defs', 'title', 'description', 'x-owner', '$ref', 'type', 'const', 'enum',
+            'properties', 'required', 'additionalProperties', 'propertyNames', 'items', 'minItems', 'uniqueItems',
+            'minLength', 'pattern', 'minimum', 'exclusiveMinimum', 'maximum', 'allOf', 'anyOf', 'oneOf'}
 ECMA_TOKEN = re.compile(r'\\.|\[(?:\\.|[^\]\\])*\]|\$', re.S)
-TYPES = {
+TYPES: dict[str, Callable[[object], bool]] = {
     'object': lambda v: isinstance(v, dict),
     'array': lambda v: isinstance(v, list),
     'string': lambda v: isinstance(v, str),
@@ -29,118 +31,126 @@ class SchemaError(Exception):
     """The schema itself uses a keyword or a reference that this checker does not support."""
 
 
-def ecma(pattern):
-    """The pattern for Python's re with its ECMA-262 (JSON Schema) meaning: `$` is the end of the string only, where
-    Python's `$` also matches before a final newline. Escapes and character classes are kept as written."""
+@lru_cache(maxsize=512)
+def ecma(pattern: str) -> str:
+    """Give unescaped `$` outside character classes its ECMA-262 meaning: strict end of string."""
     return ECMA_TOKEN.sub(lambda m: r'\Z' if m.group() == '$' else m.group(), pattern)
 
 
-def where(path):
-    return '/' + '/'.join(str(part) for part in path) if path else '/'
+def where(path: Location) -> str:
+    return '/' + '/'.join(map(str, path))
 
 
-def same(a, b):
+def same(a: object, b: object) -> bool:
     """JSON equality: 1 and True differ."""
-    return type(a) is type(b) and a == b or (isinstance(a, (int, float)) and not isinstance(a, bool)
-                                             and isinstance(b, (int, float)) and not isinstance(b, bool) and a == b)
+    return (type(a) is type(b) or TYPES['number'](a) and TYPES['number'](b)) and a == b
 
 
+@final
 class Checker:
-    def __init__(self, schema):
+    def __init__(self, schema: object) -> None:
         self.root = schema
-        self.patterns = {}
 
-    def resolve(self, ref):
+    def resolve(self, ref: str) -> object:
         if not ref.startswith('#/'):
             raise SchemaError('only local references are supported: ' + ref)
         node = self.root
         for part in ref[2:].split('/'):
             if not isinstance(node, dict) or part not in node:
                 raise SchemaError('unresolved reference: ' + ref)
-            node = node[part]
+            node = cast(Schema, node)[part]
         return node
 
-    def regex(self, pattern):
-        if pattern not in self.patterns:
-            self.patterns[pattern] = re.compile(ecma(pattern))
-        return self.patterns[pattern]
+    def regex(self, pattern: str) -> re.Pattern[str]:
+        return re.compile(ecma(pattern))
 
-    def errors(self, value, schema=None, path=()):
-        """A list of (path, message), empty when the value is valid."""
-        schema = self.root if schema is None else schema
-        if schema is True:
-            return []
-        if schema is False:
-            return [(where(path), 'is not allowed here')]
-        unknown = set(schema) - KEYWORDS - ANNOTATIONS
-        if unknown:
+    def errors(self, value: object, schema: object = None, path: Location = ()) -> Errors:
+        active = self.root if schema is None else schema
+        if isinstance(active, bool):
+            return [] if active else [(where(path), 'is not allowed here')]
+        active = cast(Schema, active)
+        if unknown := set(active) - KEYWORDS:
             raise SchemaError('unsupported keywords at ' + where(path) + ': ' + ', '.join(sorted(unknown)))
-        out = []
-        if '$ref' in schema:
-            out += self.errors(value, self.resolve(schema['$ref']), path)
-        if 'type' in schema:
-            kinds = schema['type'] if isinstance(schema['type'], list) else [schema['type']]
-            if not any(TYPES[kind](value) for kind in kinds):
+        out = self.errors(value, self.resolve(cast(str, active['$ref'])), path) if '$ref' in active else []
+        if 'type' in active:
+            kind = cast(Union[list[str], str], active['type'])
+            kinds = kind if isinstance(kind, list) else [kind]
+            if not any(TYPES[name](value) for name in kinds):
                 return out + [(where(path), 'must be ' + ' or '.join(kinds) + ', not ' + json.dumps(value)[:60])]
-        if 'const' in schema and not same(value, schema['const']):
-            out.append((where(path), 'must be ' + json.dumps(schema['const'])))
-        if 'enum' in schema and not any(same(value, option) for option in schema['enum']):
-            out.append((where(path), 'must be one of ' + ', '.join(json.dumps(o) for o in schema['enum'])
-                        + ', not ' + json.dumps(value)[:60]))
+        at = where(path)
+        if 'const' in active and not same(value, active['const']):
+            out.append((at, 'must be ' + json.dumps(active['const'])))
+        if 'enum' in active:
+            options = cast(list[object], active['enum'])
+            if not any(same(value, option) for option in options):
+                out.append((at, 'must be one of ' + ', '.join(map(json.dumps, options)) + ', not ' + json.dumps(value)[:60]))
+        return out + self.value_errors(value, active, path) + self.form_errors(value, active, path)
+
+    def value_errors(self, value: object, schema: Schema, path: Location) -> Errors:
         if isinstance(value, str):
-            if len(value) < schema.get('minLength', 0):
-                out.append((where(path), 'must not be empty' if schema['minLength'] == 1 else 'is too short'))
-            if 'pattern' in schema and not self.regex(schema['pattern']).search(value):
-                out.append((where(path), json.dumps(value)[:80] + ' does not match ' + schema['pattern']))
+            minimum = cast(int, schema['minLength']) if 'minLength' in schema else 0
+            errors = [(where(path), 'must not be empty' if minimum == 1 else 'is too short')] if len(value) < minimum else []
+            if 'pattern' in schema and not self.regex(pattern := cast(str, schema['pattern'])).search(value):
+                errors.append((where(path), json.dumps(value)[:80] + ' does not match ' + pattern))
+            return errors
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            if 'minimum' in schema and value < schema['minimum']:
-                out.append((where(path), 'must be at least ' + str(schema['minimum'])))
-            if 'exclusiveMinimum' in schema and not value > schema['exclusiveMinimum']:
-                out.append((where(path), 'must be greater than ' + str(schema['exclusiveMinimum'])))
-            if 'maximum' in schema and value > schema['maximum']:
-                out.append((where(path), 'must be at most ' + str(schema['maximum'])))
+            return numeric_errors(value, schema, path)
         if isinstance(value, list):
-            if len(value) < schema.get('minItems', 0):
-                out.append((where(path), 'needs at least ' + str(schema['minItems']) + ' item(s)'))
-            if schema.get('uniqueItems'):
-                seen = []
-                for item in value:
-                    if any(same(item, other) for other in seen):
-                        out.append((where(path), 'has a repeated item ' + json.dumps(item)[:60]))
-                    seen.append(item)
-            if 'items' in schema:
-                for index, item in enumerate(value):
-                    out += self.errors(item, schema['items'], path + (index,))
+            return self.item_errors(cast(list[object], value), schema, path)
         if isinstance(value, dict):
-            for name in schema.get('required', ()):
-                if name not in value:
-                    out.append((where(path), 'needs key "' + name + '"'))
-            properties = schema.get('properties', {})
-            for name, item in value.items():
-                if 'propertyNames' in schema:
-                    out += [(where(path + (name,)), 'key name ' + message)
-                            for _, message in self.errors(name, schema['propertyNames'], path)]
-                if name in properties:
-                    out += self.errors(item, properties[name], path + (name,))
-                elif 'additionalProperties' in schema:
-                    extra = schema['additionalProperties']
-                    if extra is False:
-                        out.append((where(path), 'unknown key "' + name + '"'))
-                    else:
-                        out += self.errors(item, extra, path + (name,))
-        for sub in schema.get('allOf', ()):
-            out += self.errors(value, sub, path)
-        if 'anyOf' in schema:
-            branches = [self.errors(value, sub, path) for sub in schema['anyOf']]
-            if all(branches):
-                out += min(branches, key=len)
-        if 'oneOf' in schema:
-            branches = [self.errors(value, sub, path) for sub in schema['oneOf']]
-            matched = [b for b in branches if not b]
-            if len(matched) > 1:
-                out.append((where(path), 'matches more than one form'))
-            elif not matched:
-                best = min(branches, key=len)
-                out += best if len(best) <= 2 else [(where(path), 'matches none of the allowed forms; nearest: '
-                                                     + best[0][1])]
+            return self.property_errors(cast(Schema, value), schema, path)
+        return []
+
+    def item_errors(self, value: list[object], schema: Schema, path: Location) -> Errors:
+        minimum = cast(int, schema['minItems']) if 'minItems' in schema else 0
+        out = [(where(path), f'needs at least {minimum} item(s)')] if len(value) < minimum else []
+        if 'uniqueItems' in schema and schema['uniqueItems']:
+            out.extend((where(path), 'has a repeated item ' + json.dumps(item)[:60])
+                       for index, item in enumerate(value) if any(same(item, value[prior]) for prior in range(index)))
+        if 'items' in schema:
+            out.extend(error for index, item in enumerate(value)
+                       for error in self.errors(item, schema['items'], path + (index,)))
         return out
+
+    def property_errors(self, value: Schema, schema: Schema, path: Location) -> Errors:
+        at = where(path)
+        out = [(at, 'needs key "' + name + '"') for name in cast(Iterable[str], schema.get('required', ()))
+               if name not in value]
+        properties = cast(Schema, schema['properties']) if 'properties' in schema else {}
+        extra = schema['additionalProperties'] if 'additionalProperties' in schema else True
+        for name, item in value.items():
+            child = path + (name,)
+            if 'propertyNames' in schema:
+                out.extend((where(child), 'key name ' + message)
+                           for _, message in self.errors(name, schema['propertyNames'], path))
+            if name not in properties and extra is False:
+                out.append((at, 'unknown key "' + name + '"'))
+            else:
+                out += self.errors(item, properties[name] if name in properties else extra, child)
+        return out
+
+    def form_errors(self, value: object, schema: Schema, path: Location) -> Errors:
+        out = [error for sub in cast(Iterable[object], schema.get('allOf', ()))
+               for error in self.errors(value, sub, path)]
+        for key in ('anyOf', 'oneOf'):
+            if key not in schema:
+                continue
+            branches = [self.errors(value, sub, path) for sub in cast(list[object], schema[key])]
+            matched = branches.count([])
+            if matched == 0:
+                best = min(branches, key=len)
+                out += best if key == 'anyOf' or len(best) <= 2 else [
+                    (where(path), 'matches none of the allowed forms; nearest: ' + best[0][1])]
+            elif key == 'oneOf' and matched > 1:
+                out.append((where(path), 'matches more than one form'))
+        return out
+
+
+def numeric_errors(value: int | float, schema: Schema, path: Location) -> Errors:
+    bounds: tuple[tuple[str, str, Callable[[int | float], bool]], ...] = (
+        ('minimum', 'must be at least ', lambda limit: value < limit),
+        ('exclusiveMinimum', 'must be greater than ', lambda limit: not value > limit),
+        ('maximum', 'must be at most ', lambda limit: value > limit),
+    )
+    return [(where(path), message + str(schema[key])) for key, message, violates in bounds
+            if key in schema and violates(cast(Union[int, float], schema[key]))]

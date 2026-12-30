@@ -1,133 +1,138 @@
-"""Read job labels, never process environments, from the local Heavy caller.
+"""Label Heavy jobs from queue-state or legacy Linux caller metadata."""
+from __future__ import annotations
 
-New callers publish selected identity fields in queue-state. Older callers can
-be identified from their command options and snapshot seed marker on Linux.
-No admission or timing field is changed.
-"""
-import json
 import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import time
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping
+from os import PathLike
+from typing import Union, cast
 
 import factory_config as config
-import sys as _s, pathlib as _p; _s.path.append(str(next(d / "router" for d in _p.Path(__file__).resolve().parents if (d / "router" / "site_names.py").is_file()))); from site_names import T  # noqa: E402,E702  (real names: the site file's names)
-
+import site_names
 from ciq_journal import Journal
+from model import Json, Obj, Row, must, obj, raw, read_json_file, record, text
 
+T = cast("Callable[[str], str]", site_names.T)
+GateTarget = Union[int, str, None]
+GateTargets = dict[tuple[str, str], set[GateTarget]]
 BATCH_HISTORY = 24 * 3600
 GATE_TASK = re.compile(r"(?:cr-pr-gate-|pr-gate:([\w.-]+/[\w.-]+):)([\w.-]+)", re.ASCII)
 GATE_TASK_PR = re.compile(r"(.+)-pr-([1-9][0-9]{0,9})", re.ASCII)
 GATE_KEY = re.compile(r"([\w-]+):(?:public-tests\+)?([0-9a-f]{40})(?:\+[0-9a-f]{40})*")
+GATE_TARGET = re.compile(r"PR ([1-9][0-9]{0,9}):|(\S+?): ")
 AGENT_GATE_SHARD = re.compile(r"(?:^|/|\s)verify-local\.py --shard [1-4]/4(?:\s|$)")
 
 
-def gate_task(task, published=False):
-    """(owner/repo or None, suite, PR or None) of a gate job's task name, or None for any other task. Only the qualified
-    form pr-gate:<owner/repo>:<suite>-pr-<N> names a PR, and only when the caller published none: a suite id may end in
-    -pr-<N> itself (audit J3). The one parser of gate task names; shape.gate_pr reads PRs through it (audit J5)."""
+def gate_task(task: object, published: bool = False) -> tuple[str | None, str, int | None] | None:
+    """Parse gate tasks. Only qualified names can supply a PR absent from queue-state."""
     match = GATE_TASK.fullmatch(str(task or ""))
     if not match:
         return None
-    slug, suite = match.groups()
+    slug, suite = match[1], match[2]
     named = slug and not published and GATE_TASK_PR.fullmatch(suite)
     return (slug, named[1], int(named[2])) if named else (slug, suite, None)
 
 
-def gate_targets(path):
-    try:
-        posted = json.loads(path.read_text()).get("posted", {})
-    except (OSError, ValueError, AttributeError):
-        return {}
-    targets = {}
-    for row in posted.values() if isinstance(posted, dict) else ():
-        if not isinstance(row, dict) or row.get("state") not in ("pending", "rechecking"):
+def gate_targets(path: str | PathLike[str]) -> GateTargets:
+    posted = record(obj(read_json_file(path)), "posted")
+    targets: defaultdict[tuple[str, str], set[GateTarget]] = defaultdict(set)
+    for row in map(obj, posted.values()):
+        if row.get("state") not in ("pending", "rechecking"):
             continue
         # a PR target says "..."; a branch-head target says "main: ..." (its branch)
         said = str(row.get("detail") or row.get("description"))
-        pr = re.match(r"PR ([1-9][0-9]{0,9}):", said)
-        target = int(pr[1]) if pr else (re.match(r"(\S+?): ", said) or [None, None])[1]
+        label = GATE_TARGET.match(said)
+        target = (int(label[1]) if label[1] else label[2]) if label else None
         keys, _, selection = str(row.get("key") or "").partition(" selection:")
         tokens = keys.split()
-        for index, token in enumerate(tokens):
-            match = GATE_KEY.fullmatch(token)
+        selected = selection.split(",")
+        for index, match in enumerate(map(GATE_KEY.fullmatch, tokens)):
             if match is None:
                 continue
             suite, tree = match.groups()
             if index == 0 and any(re.fullmatch(r"tests:[0-9a-f]{16}", token) for token in tokens[1:]):
-                targets.setdefault(("tests", tree[:12]), set()).add(target)
+                targets["tests", tree[:12]].add(target)
             names = [suite, "dashboard", "router-mac"] if suite == "router" else [suite]
             for name in names:
-                if not selection or name in selection.split(","):
-                    targets.setdefault((name, tree[:12]), set()).add(target)
-    return targets
+                if not selection or name in selected:
+                    targets[name, tree[:12]].add(target)
+    return dict(targets)
 
 
-def repo_map(projects):
-    return {project["github"].replace("/", "__"): name for name, project in projects.items() if project.get("github")}
+def repo_map(projects: Mapping[str, Obj]) -> dict[str, str]:
+    return {repo.replace("/", "__"): name for name, project in projects.items()
+            if (repo := cast("str | None", project.get("github")))}
 
 
-def repo_of(root, repos=None):
+def repo_of(root: str | Path, repos: dict[str, str] | None = None) -> str | None:
     root = Path(root)
     try:
         marker = root / ".heavy-seed.json"
         if marker.is_file():
-            root = Path(json.loads(marker.read_text())["worktree"])
+            root = Path(cast(str, obj(read_json_file(marker))["worktree"]))
         url = subprocess.run(["git", "-C", str(root), "remote", "get-url", "origin"],
                              capture_output=True, text=True, timeout=2).stdout.strip()
-        for repo in repos if repos is not None else repo_map(config.PROJECTS):
-            if url.removesuffix(".git").endswith(repo.replace("__", "/")):
-                return repo
+        candidates = repos if repos is not None else repo_map(config.PROJECTS)
+        return next((repo for repo in candidates if url.removesuffix(".git").endswith(repo.replace("__", "/"))), None)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        pass
-    return None
+        return None
 
 
 QUEUE_NUMBERS = ("cpu", "waited", "late", "ran", "paused_s", "active_wait_s")
 QUEUE_TEXTS = ("job", "lane", "task", "project", "repo", "cmd", "why", "class", "host")
 
 
-def queue_row_ok(row):
-    """A CIQ status row the Factory can read: number fields finite numbers or absent, text fields text or absent, and
-    paused with paused_s (pauses.mark writes both). Any other row is dropped and counted, never the answer (audit S14)."""
-    number = lambda v: v is None or (type(v) in (int, float) and math.isfinite(v))
-    return (isinstance(row, dict) and all(number(row.get(k)) for k in QUEUE_NUMBERS)
-            and all(isinstance(row.get(k), (str, type(None))) for k in QUEUE_TEXTS) and ("paused" in row) == ("paused_s" in row))
+def queue_row_ok(row: object) -> bool:
+    """Validate CIQ field types and require paused and paused_s to appear together."""
+    values = obj(row)
+    numbers = (values.get(key) for key in QUEUE_NUMBERS)
+    return (isinstance(row, dict) and all(v is None or type(v) in (int, float) and math.isfinite(cast(float, v)) for v in numbers)
+            and all(isinstance(values.get(key), (str, type(None))) for key in QUEUE_TEXTS)
+            and ("paused" in values) == ("paused_s" in values))
 
 
 class Reader:
-    def __init__(self, state, worker_task=None, proc="/proc", batch_events=None, *, gate_root=None, gate_default_repo=None):
-        self.state, self.proc = Path(state), Path(proc)
-        self.worker_task = worker_task or (lambda worker: None)
-        self.cache = {}
-        self.repos = repo_map(config.PROJECTS)
-        self.batch_events = Journal(batch_events, accept=lambda row: isinstance(row.get("merge_batch"), dict)) if batch_events else None
-        self.batch_ids = {}
-        self.gate_root, self.gate_default_repo = gate_root, gate_default_repo
-        self.gate_cache, self.gate_revisions = {}, {}
+    def __init__(self, state: str | PathLike[str], worker_task: Callable[[int], Json] | None = None,
+                 proc: str | PathLike[str] = "/proc", batch_events: str | PathLike[str] | None = None, *,
+                 gate_root: Path | None = None, gate_default_repo: str | None = None) -> None:
+        self.state: Path = Path(state)
+        self.proc: Path = Path(proc)
+        no_task: Callable[[int], None] = lambda _worker: None
+        self.worker_task: Callable[[int], Json] = worker_task or no_task
+        self.cache: dict[str, Row] = {}
+        self.repos: dict[str, str] = repo_map(config.PROJECTS)
+        accept: Callable[[Row], bool] = lambda row: isinstance(row.get("merge_batch"), dict)
+        self.batch_events: Journal | None = Journal(batch_events, accept=accept) if batch_events else None
+        self.batch_ids: dict[str, tuple[float, Json]] = {}
+        self.gate_root: Path | None = gate_root
+        self.gate_default_repo: str | None = gate_default_repo
+        self.gate_cache: dict[Path, tuple[tuple[int, int, int], GateTargets]] = {}
+        self.gate_revisions: dict[tuple[str, int, str], str] = {}
 
-    def identity(self, row):
-        pid, key = row.get("pid"), row.get("job")
+    def identity(self, row: Obj) -> Row:
+        pid, key = row.get("pid"), cast("str | None", row.get("job"))
         if not isinstance(pid, int) or pid <= 0 or not key:
             return {}
-        try:
-            record = json.loads((self.state / f"{pid}.json").read_text())
-            if not isinstance(record, dict):
-                record = {}
-            if record.get("job") and record.get("job") != key:
-                return {}  # PID belongs to a different local job; do not use it as a fallback
-            if record.get("job") == key and record.get("pid") == pid:
-                found = {k: record[k] for k in ("repo", "project", "task", "caller_job", "worker", "pr") if record.get(k)}
-                if "pr" in record and not record["pr"]:
-                    found["pr"] = None   # the caller published no PR: a branch-head gate run (HEAVY_GATE_PR unset)
-                return found
-        except (OSError, ValueError, TypeError):
-            pass
-        if key in self.cache:
-            return self.cache[key]
-        record = {}
+        published = cast(Row, obj(read_json_file(self.state / f"{pid}.json")))
+        published_job = published.get("job")
+        if published_job and published_job != key:
+            return {}
+        if published_job == key and published.get("pid") == pid:
+            return {k: published[k] or None for k in ("repo", "project", "task", "caller_job", "worker", "pr")
+                    if k in published and (published[k] or k == "pr")}
+        if (found := self.cache.get(key)) is not None:
+            return found
+        found = self._legacy_identity(pid, row)
+        if found:
+            self.cache[key] = found
+        return found
+
+    def _legacy_identity(self, pid: int, row: Obj) -> Row:
         try:
             process = self.proc / str(pid)
             with (process / "cmdline").open("rb") as stream:
@@ -139,47 +144,36 @@ class Reader:
             if not str(root).endswith(str(row.get("project") or "")):
                 return {}  # legacy status carries the cwd suffix; exclude reused/remote PIDs
             repo = repo_of(root, self.repos)
-            if repo:
-                record.update(repo=repo, project=self.repos[repo])
             options = args[:args.index("--")] if "--" in args else args
-            if "--task" in options:
-                i = options.index("--task")
-                if i + 1 < len(options):
-                    record["task"] = options[i + 1]
-            owners = re.findall(r"/task-(\d+)(?=/|$)", str(root))
-            if owners:
-                record["caller_job"] = int(owners[-1])
+            task = next((value for flag, value in zip(options, options[1:]) if flag == "--task"), None)
+            owners = list(re.finditer(r"/task-(\d+)(?=/|$)", str(root)))
             worker = re.search(T(r"/{agent}-w(\d+)/"), str(root))
-            if worker:
-                record["worker"] = worker.group(1)
-                task = self.worker_task(int(worker.group(1)))
-                if task:
-                    record["caller_job"] = task
+            fields: Row = {"repo": repo or None, "project": self.repos[repo] if repo else None, "task": task,
+                           "caller_job": int(owners[-1][1]) if owners else None, "worker": worker[1] if worker else None}
+            found: Row = {name: value for name, value in fields.items() if value is not None}
+            if worker and (caller := self.worker_task(int(worker[1]))):
+                found["caller_job"] = caller
         except (OSError, ValueError, RuntimeError):
             return {}
-        if record:
-            self.cache[key] = record
-        return record
+        return found
 
-    def read_batch_ids(self, status):
+    def read_batch_ids(self, status: Obj) -> None:
         if self.batch_events is None:
             return
         live = {row.get("job") for state in ("running", "waiting")
-                for row in status.get(state) or () if row.get("lane") == "batch"}
-        at = status.get("at", float("inf"))
-        since = status.get("at", time.time()) - BATCH_HISTORY
-        for stamp, event in self.batch_events.update(since):
-            key = event.get("job")
-            if key and (key in live or stamp > at):
-                self.batch_ids[key] = (stamp, event["merge_batch"])
+                for row in cast("Iterable[Obj]", status.get(state) or ()) if row.get("lane") == "batch"}
+        at = must(status.get("at", float("inf")))
+        since = must(status.get("at", time.time())) - BATCH_HISTORY
+        self.batch_ids.update({key: (stamp, event["merge_batch"]) for stamp, event in self.batch_events.update(since)
+                               if (key := cast("str | None", event.get("job"))) and (key in live or stamp > at)})
         # A submit can arrive between the status response and this log read.
         self.batch_ids = {key: value for key, value in self.batch_ids.items() if key in live or value[0] > at}
 
-    def native_gate_pr(self, row, task, heads):
+    def native_gate_pr(self, row: Obj, task: str, heads: Obj) -> Json:
         pid = row.get("pid")
         if not heads or type(pid) is not int or pid <= 0:
             return None
-        key = (row["job"], pid, task)
+        key = (cast(str, row["job"]), pid, task)
         revision = self.gate_revisions.get(key)
         if revision is None:
             try:
@@ -195,67 +189,68 @@ class Reader:
             if result.returncode or not re.fullmatch(r"[0-9a-f]{40}", revision):
                 return None
             self.gate_revisions[key] = revision
-        return heads.get(revision)
+        return raw(heads.get(revision))
 
-    def gate_identity(self, row, archive, heads):
+    def gate_identity(self, row: Obj, archive: object, heads: Obj) -> Row:
         task = str(row.get("task") or "")
         enrolled = {repo.lower(): repo for repo in self.repos}
         reported = str(row.get("repo") or "").replace("/", "__")
         reported = enrolled.get(reported.lower(), reported)
         project = self.repos.get(reported)
-        if project == T("{agent}") and row.get("lane") == "gate":
-            if task == T("{agent}-related-gate") or AGENT_GATE_SHARD.search(row.get("cmd") or ""):
-                identity = {"project": project, "factory_gate": "verify"}
-                if not row.get("pr") and (pr := self.native_gate_pr(row, task, heads)):
-                    identity["pr"] = pr
-                return identity
-
+        pr = row.get("pr")
+        if (project == T("{agent}") and row.get("lane") == "gate"
+                and (task == T("{agent}-related-gate") or AGENT_GATE_SHARD.search(text(row.get("cmd"))))):
+            native = None if pr else self.native_gate_pr(row, task, heads)
+            return dict(project=project, factory_gate="verify", **({"pr": native} if native else {}))
         parsed = gate_task(task, "pr" in row)
         if not parsed:
             return {}
         slug, suite, named = parsed
-        qualified = slug and enrolled.get(slug.lower().replace("/", "__"), slug.replace("/", "__"))
+        slug = slug.replace("/", "__") if slug else None
+        qualified = enrolled.get(slug.lower(), slug) if slug else None
         if qualified and (qualified not in self.repos or project and reported != qualified):
             return {}
-        if project and (row.get("pr") or not self.gate_root):
-            return dict(project=project, factory_gate=suite, **({"pr": named} if named else {}))
+        identity: Row = {"project": project, "factory_gate": suite} if project else {}
+        if identity and (pr or not self.gate_root):
+            return dict(identity, pr=named) if named else identity
+        repo = qualified or (reported if project else None)
+        names = (Path(str(archive or "")).name, self.checkout_name(row))
+        found = self._matching_archives((repo,) if repo else self.repos, suite, names, bool(qualified))
+        if len(found) != 1:
+            return identity
+        repo, candidates = next(iter(found.items()))
+        target = {} if pr else self._archive_target(candidates, named, "pr" in row)
+        return {"repo": repo, "project": self.repos[repo], "factory_gate": suite, **target}
 
-        tree = None
-        # the gate runs each suite in its archive folder <suite>-<tree>-<random>; Heavy reports the project, so read the folder
+    @staticmethod
+    def _archive_target(candidates: set[GateTarget], named: int | None, branch_head: bool) -> Row:
+        if named:
+            return {"pr": named}
+        if branch_head:
+            branches = [target for target in candidates if isinstance(target, str)]
+            return {"gate_head": branches[0]} if len(branches) == 1 else {}
+        values = candidates - {None}
+        return {"pr": pr} if len(values) == 1 and isinstance(pr := next(iter(values)), int) else {}
+
+    def _matching_archives(self, repos: Iterable[str], suite: str, names: tuple[str, str | None],
+                           qualified: bool) -> dict[str, set[GateTarget]]:
         prefix = r"tests(?:-\d+)?" if suite == "tests" else re.escape(suite)
-        for name in (Path(str(archive or "")).name, self.checkout_name(row)):
-            tree = tree or re.fullmatch(prefix + r"-([0-9a-f]{12})(?:\.[0-9a-f]{7})*-[\w-]+", name or "")
-        found = {}
-        for repo, name in self.repos.items():
-            if qualified and repo != qualified or project and repo != reported:
-                continue
+        pattern = re.compile(prefix + r"-([0-9a-f]{12})(?:\.[0-9a-f]{7})*-[\w-]+")
+        tree = next((match[1] for name in names if (match := pattern.fullmatch(name or ""))), None)
+        found: dict[str, set[GateTarget]] = {}
+        for repo in repos:
             parts = repo.split("__", 1)
             if len(parts) != 2 or any(not re.fullmatch(r"[\w.-]+", part) or part in (".", "..") for part in parts):
                 continue
             candidates = None
             if tree and self.gate_root is not None:
                 root = self.gate_root if repo == self.gate_default_repo else self.gate_root.joinpath("repos", *parts)
-                candidates = self.archive_targets(root / "results.json").get((suite, tree[1]))
+                candidates = self.archive_targets(root / "results.json").get((suite, tree))
             if qualified or candidates:
-                found[repo] = name, candidates or set()
-        if len(found) == 1:
-            repo, (name, candidates) = next(iter(found.items()))
-            prs = {c for c in candidates if isinstance(c, int)}
-            branches = {c for c in candidates if isinstance(c, str)}
-            identity = {"repo": repo, "project": name, "factory_gate": suite}
-            if row.get("pr"):
-                return identity
-            if named:
-                identity["pr"] = named
-            elif "pr" in row:   # published without a PR: a branch-head run
-                if len(branches) == 1:
-                    identity["gate_head"] = next(iter(branches))
-            elif len(prs) == 1 and not branches:
-                identity["pr"] = next(iter(prs))
-            return identity
-        return {"project": project, "factory_gate": suite} if project else {}
+                found[repo] = candidates or set()
+        return found
 
-    def checkout_name(self, row):
+    def checkout_name(self, row: Obj) -> str | None:
         pid = row.get("pid")
         if type(pid) is not int or pid <= 0:
             return None
@@ -264,7 +259,7 @@ class Reader:
         except OSError:
             return None
 
-    def archive_targets(self, path):
+    def archive_targets(self, path: Path) -> GateTargets:
         try:
             st = path.stat()
             stamp = st.st_mtime_ns, st.st_size, st.st_ino
@@ -275,7 +270,7 @@ class Reader:
             cached = self.gate_cache[path] = stamp, gate_targets(path)
         return cached[1]
 
-    def enrich(self, status, projects=None, open_prs=None):
+    def enrich(self, status: Row, projects: Mapping[str, Obj] | None = None, open_prs: Obj | None = None) -> Row:
         self.read_batch_ids(status)
         if projects is not None:
             repos = repo_map(projects)
@@ -283,21 +278,24 @@ class Reader:
                 self.repos = repos
                 self.cache.clear()
         agent = (config.PROJECTS if projects is None else projects).get(T("{agent}"), {})
-        source = config.pr_source_key(agent["github"], agent["branch"]) if agent.get("github") and agent.get("branch") else None
-        snapshot = (open_prs or {}).get(source, {})
-        heads = snapshot.get("heads", {}) if not snapshot.get("err") else {}
-        live = set()
-        result = dict(status, bad_rows=0)
+        github, branch = text(agent.get("github")), text(agent.get("branch"))
+        source = config.pr_source_key(github, branch) if github and branch else None
+        snapshot = obj((open_prs or {}).get(cast(str, source)))
+        heads: Obj = record(snapshot, "heads") if not snapshot.get("err") else {}
+        live: set[str | None] = set()
+        result: Row = dict(status, bad_rows=0)
         for state in ("running", "waiting"):
-            rows = []
-            for row in status.get(state) or []:
+            rows: list[Json] = []
+            for value in cast("Iterable[object]", status.get(state) or []):
+                row = cast(Row, value)
                 if not queue_row_ok(row) or not queue_row_ok(enriched := dict(row, **self.identity(row))):
-                    result["bad_rows"] += 1
+                    result["bad_rows"] = cast(int, result["bad_rows"]) + 1
                     continue
-                live.add(row.get("job"))
+                key = cast("str | None", row.get("job"))
+                live.add(key)
                 enriched.update(self.gate_identity(enriched, row.get("project"), heads))
-                if row.get("lane") == "batch" and not row.get("merge_batch") and row.get("job") in self.batch_ids:
-                    enriched["merge_batch"] = self.batch_ids[row["job"]][1]
+                if row.get("lane") == "batch" and not row.get("merge_batch") and key in self.batch_ids:
+                    enriched["merge_batch"] = self.batch_ids[key][1]
                 rows.append(enriched)
             result[state] = rows
         self.cache = {key: val for key, val in self.cache.items() if key in live}

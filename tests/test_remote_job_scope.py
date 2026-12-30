@@ -45,7 +45,8 @@ def setUpModule():
     start("ended", "(%s); sleep 0.5; exit 7" % daemon("ended"), **contained)
     start("uncontained", "exit 3", job_containment={"enabled": False})
     start("orphan", looping("orphan"), lease_s=LEASE_S)
-    start("abandoned", daemonizing("abandoned"), owned_storage=True, **contained)
+    start("abandoned", daemonizing("abandoned"), owned_storage=True,
+          memory_guard_floor=None, **contained)     # owned_storage waits while the host is short of memory
     start("crashed", daemonizing("crashed"), **contained)
     start("crashed-open", looping("crashed-open"), job_containment={"enabled": False})
     start("trapped", "trap 'exit 0' TERM; " + looping("trapped"), **contained)
@@ -227,10 +228,8 @@ class KernelScope(unittest.TestCase):
                 plain = subprocess.run(show, env=env, stdin=subprocess.DEVNULL, capture_output=True)
                 child = subprocess.Popen(scope.gate(show), env=env, stdin=scope.stdin, stdout=subprocess.PIPE)
                 scope.adopt(child, env)
-                code = child.wait(timeout=10)
-                gated = child.stdout.read()
-                child.stdout.close()
-                self.assertEqual((code, gated), (0, plain.stdout))
+                gated = child.communicate(timeout=10)[0]
+                self.assertEqual((child.returncode, gated), (0, plain.stdout))
                 if show[0] == "/usr/bin/env":
                     self.assertIn(b"npm_config_//registry/:_authToken=b\0", gated)
         missing = subprocess.Popen(scope.gate(["/no/such/command"]), env=env, stdin=scope.stdin,

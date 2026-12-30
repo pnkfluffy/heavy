@@ -22,6 +22,9 @@ import select
 import shutil
 import fcntl
 import json
+import fleet
+import io_state
+import locks
 import os
 import re
 import shlex
@@ -110,14 +113,14 @@ class Outcome:
     verdict: Literal["green", "red"]
     rerun_host: str
     same_host: bool
-    per_unit: dict[str, str]
+    per_unit: dict[str, str | None]
     narrowed: bool
     failed_elsewhere: bool = False   # every unit passed, but the rerun exited non-zero (a file past the cap, setup)
 
 
 def mode_for(cfg: dict, project: str) -> Mode:
     """routing.json rerun.mode: {"default": "shadow", "<project>": "on"}. A missing or unknown value is shadow."""
-    modes = (cfg.get("rerun") or {}).get("mode") or {}
+    modes = fleet.section(cfg, "rerun").get("mode") or {}
     if not isinstance(modes, dict):
         modes = {"default": modes}
     value = modes.get(project, modes.get("default", "shadow"))
@@ -228,7 +231,7 @@ def plan(first: First, results: list[dict], history: Callable[[str], float | Non
     if len(env[UNITS_ENV].encode("utf-8")) > MAX_UNITS_ENV_BYTES:
         return Skip("unit-limit", len(units))
     predicted = _predicted_s(units, history, first, narrowed)
-    prefer = float((cfg.get("rerun") or {}).get("prefer_wait_s", PREFER_WAIT_S))
+    prefer = float(fleet.section(cfg, "rerun").get("prefer_wait_s", PREFER_WAIT_S))
     if first.lane == "gate" or first.kind in PREFLIGHT_KINDS:
         budget = GATE_BUDGET_S - elapsed_s
         if predicted > budget:
@@ -250,13 +253,14 @@ def decide(plan: Plan, second: Second | None) -> Outcome | Skip:
         return Skip("killed" if second is not None and second.stop == "killed" else "no-host")
     if second.exit is None:
         return Skip({"timeout": "budget", "killed": "killed"}.get(second.stop, "error"))
-    seen = {r["file"]: r["outcome"] for r in second.results}
-    per_unit = {}
+    seen: dict[str, str | None] = {}
+    for row in second.results:
+        seen[row["file"]] = row.get("outcome") if row["file"] not in seen else None
+    per_unit: dict[str, str | None] = {}
     for unit in plan.units:
-        per_unit[unit.name] = seen.get(unit.name) or ("pass" if second.exit == 0 else "fail")
-    names = {u.name for u in plan.units}
-    narrowed = plan.narrowed or bool(plan.env) and bool(seen) and set(seen) <= names
-    passed = all(outcome in ("pass", "skip") for outcome in per_unit.values())
+        per_unit[unit.name] = seen.get(unit.name) if unit.name not in per_unit else None
+    narrowed = plan.narrowed or bool(plan.env) and bool(seen) and seen.keys() <= per_unit.keys()
+    passed = 0 < len(per_unit) == sum(outcome == "pass" for outcome in per_unit.values())
     elsewhere = passed and second.exit != 0
     return Outcome(verdict="green" if passed and not elsewhere else "red", rerun_host=second.host,
                    same_host=second.host == plan.avoid, per_unit=per_unit, narrowed=narrowed, failed_elsewhere=elsewhere)
@@ -274,6 +278,8 @@ def log_lines(first: First, facts: dict, plan: Plan | Skip, outcome: Outcome | S
             "lane": first.lane, "task": facts.get("task"), "mode": mode}
     if skip is not None and skip.unit_count is not None:
         base["unit_count"] = skip.unit_count
+    if second is not None and second.host is None and isinstance(second.job, str) and second.job.strip() not in ("", first.job):
+        base["child"] = second.job
     if isinstance(outcome, Outcome):
         ending = "pass" if outcome.verdict == "green" else "fail"
     else:
@@ -288,7 +294,7 @@ def log_lines(first: First, facts: dict, plan: Plan | Skip, outcome: Outcome | S
             rerun_outcome = outcome.per_unit[unit.name] if isinstance(outcome, Outcome) else None
             line["rerun"] = {"job": second.job, "host": second.host, "outcome": rerun_outcome, "seconds": second.seconds,
                              "wait_s": second.wait_s, "same_host": second.host == first.host}
-            if rerun_outcome in ("pass", "skip") and not outcome.failed_elsewhere:
+            if rerun_outcome == "pass" and not outcome.failed_elsewhere:
                 line["verdict"] = "green"
         lines.append(line)
     return lines
@@ -299,19 +305,16 @@ def summary(first: First, outcome: Outcome | Skip, mode: Mode) -> str:
     tail = "; shadow: the exit code stays %d" % first.exit if mode == "shadow" else ""
     if isinstance(outcome, Skip):
         return "[heavy] rerun skipped (%s)%s" % (outcome.reason, tail)
-    passed = sum(1 for o in outcome.per_unit.values() if o in ("pass", "skip"))
     return "[heavy] rerun on %s%s: %d of %d failed files passed; %s%s" % (
-        outcome.rerun_host, " (same host)" if outcome.same_host else "", passed, len(outcome.per_unit),
-        outcome.verdict, tail)
+        outcome.rerun_host, " (same host)" if outcome.same_host else "",
+        sum(o == "pass" for o in outcome.per_unit.values()), len(outcome.per_unit), outcome.verdict, tail)
 
 
 def append_log(path: str, lines: list[dict]) -> None:
     if not lines:
         return
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    with open(path, "a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        stream.write("".join(json.dumps(line, sort_keys=True) + "\n" for line in lines))
+    locks.append(path, "".join(json.dumps(line, sort_keys=True) + "\n" for line in lines))
 
 
 DROP_OPTIONS = {"--pull": 1, "--pull-changed": 0, "--proof": 0, "--proof-max-age": 1, "--proof-fresh": 0,
@@ -364,15 +367,6 @@ def joins_batch(environ) -> bool:
         return json.loads(environ["HEAVY_RERUN"]).get("mode") == "on"
     except (ValueError, AttributeError):
         return False
-
-
-def read_json(path):
-    try:
-        with open(path) as stream:
-            value = json.load(stream)
-        return value if isinstance(value, dict) else {}
-    except (OSError, ValueError):
-        return {}
 
 
 def read_tail(path: str, max_bytes: int = TAIL_BYTES) -> list[dict]:
@@ -431,7 +425,7 @@ def after(h, code: int) -> int:
 
 
 def _rerun(h, code, seed, rec):
-    cfg, site = h.load_cfg(), read_json(h.INSTALLED_CONFIG)    # the mode: only the site's routing.json, no caller's copy
+    cfg, site = h.load_cfg(), io_state.read_object(h.INSTALLED_CONFIG)    # the mode: only the site's routing.json, no caller's copy
     host = str(rec.get("host") or "")
     mode = mode_for(site, seed["project"])
     if code == 0 and mode == "on":
@@ -439,7 +433,7 @@ def _rerun(h, code, seed, rec):
     first = First(job=rec["job"], host=host, exit=code, argv=tuple(seed["argv"]), kind=seed["kind"], lane=seed["lane"],
                   project=seed["project"], wall_s=float((rec.get("resources") or {}).get("wall_s") or rec.get("duration_s") or 0),
                   infra=rec.get("attempt_class") == "infra" or rec.get("command_ended") is not True,
-                  mac=host in (cfg.get("machines") or {}))
+                  mac=host in fleet.section(cfg, "machines"))
     the_plan = plan(first, h._REF_JOB.get("last_results") or [], history_p90(read_tail(h.TEST_RESULTS_LOG)), site, mode,
                     time.time() - seed["started"])
     facts = {"repo": rec.get("repo"), "tree": (rec.get("tree") or {}).get("id"), "task": seed.get("task")}
@@ -452,17 +446,47 @@ def _rerun(h, code, seed, rec):
             "cwd": h._REF_JOB.get("orig_cwd") or seed["cwd"],     # a --ref checkout is gone by launch; --ref stays
             "log": log, "results": h.TEST_RESULTS_LOG, "jobs": h.LOG, "attached": mode == "on",
             "argv": ([sys.executable, os.path.realpath(h.__file__)] + (["--class", "browser"] if browser else [])
-                     + child_options(seed["options"], the_plan, h.agent_inplace.VALUED) + the_plan.argv)}
+                     + child_options(seed["options"], the_plan, h.heavy_cli.VALUED) + the_plan.argv)}
     env = {k: v for k, v in os.environ.items() if k != "HEAVY_ATTEMPT_FILE"}
     old = queue_old(h.ciq_client)
     if old:
         append_log(log, skipped(spec, "queue-old", old))
         return code
+    if mode == "shadow" and not h._REF_JOB.get("orig_cwd"):
+        why = ephemeral_folder(spec["cwd"], seed.get("root") or h._GATE_JOB.get("root"))
+        if why:
+            append_log(log, skipped(spec, "tree-gone", why))
+            return code
     if mode == "shadow":
         _PENDING.append((first.job, spec, env))
         return code
     end_queue_job(h)                    # on: the failed first job leaves CIQ; the rerun job holds the batch's turn
     return _attached(h, first, spec, env)
+
+
+def ephemeral_folder(cwd: str, root: str | None = None) -> str | None:
+    """Reason a detached shadow rerun cannot rely on cwd after the caller exits, or None for a Git work tree.
+    A non-Git snapshot folder (.heavy-seed.json with no .git) or plain non-Git copy is owned by the caller
+    and commonly removed as soon as heavy returns."""
+    target = root or cwd
+    if not target or not os.path.isdir(target):
+        return "folder is already gone"
+    if os.path.isfile(os.path.join(target, ".heavy-seed.json")) and not os.path.lexists(os.path.join(target, ".git")):
+        return "snapshot folder (.heavy-seed.json, no .git) may be removed when the caller exits"
+    if root is not None:
+        if not os.path.lexists(os.path.join(root, ".git")):
+            return "non-Git folder (no .git at root) may be removed when the caller exits"
+        return None
+    path = os.path.realpath(target)
+    while True:
+        if os.path.isfile(os.path.join(path, ".heavy-seed.json")) and not os.path.lexists(os.path.join(path, ".git")):
+            return "snapshot folder (.heavy-seed.json, no .git) may be removed when the caller exits"
+        if os.path.lexists(os.path.join(path, ".git")):
+            return None
+        parent = os.path.dirname(path)
+        if parent == path:
+            return "non-Git folder (no .git) may be removed when the caller exits"
+        path = parent
 
 
 def queue_old(client) -> str | None:
@@ -502,10 +526,10 @@ def _attached(h, first, spec, env):
     if result.get("summary"):
         sys.stderr.write(result["summary"] + "\n")
     path = os.environ.get("HEAVY_ATTEMPT_FILE")
-    record = read_json(path) if path else {}
+    record = io_state.read_object(path) if path else {}
     if record.get("job") == first.job and result.get("record"):
         record["rerun"] = result["record"]
-        h.write_json_atomic(os.path.abspath(path), record)
+        io_state.write_json(os.path.abspath(path), record)
     return 0 if result.get("verdict") == "green" else first.exit
 
 
@@ -595,7 +619,7 @@ def reclaim(data: str, fd: int) -> None:
         except OSError:
             pass                         # its line was written
         else:
-            value = read_json(pending + ".lost")
+            value = io_state.read_object(pending + ".lost")
             detail = "its supervisor ended with no line; the rerun started %s" % record.get("t")
             append_log(value.get("log") or "", [dict(line, ending="lost", skipped="lost", detail=detail)
                                                 for line in value.get("lines") or ()])
@@ -615,9 +639,7 @@ def prepare(spec: dict, data: str, fd: int) -> dict:
     killed = log_lines(_first(spec), spec["facts"], _plan(spec), Skip("killed"), Second(None, None, None, stop="killed"),
                        spec["mode"], now_iso())
     pending = os.path.join(folder, PENDING_FILE)
-    with open(pending + ".new", "w") as stream:
-        json.dump({"log": spec["log"], "lines": killed}, stream)
-    os.rename(pending + ".new", pending)
+    io_state.write_json(pending, {"log": spec["log"], "lines": killed})
     return spec
 
 
@@ -702,6 +724,7 @@ def _plan(spec):
 
 
 STOP = {"why": None}      # the supervisor's stop reason: its signal handlers and the attached EOF set "killed"
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
 def _die_with_parent():
@@ -730,7 +753,7 @@ def run_child(argv: list[str], env: dict, cwd: str, deadline_s: float, attempt_p
             if why:
                 break
             time.sleep(poll_s)
-            if host_at is None and read_json(attempt_path).get("host"):
+            if host_at is None and io_state.read_object(attempt_path).get("host"):
                 host_at = time.monotonic()
     finally:
         if child.poll() is None:
@@ -740,11 +763,11 @@ def run_child(argv: list[str], env: dict, cwd: str, deadline_s: float, attempt_p
             except OSError:
                 pass
     why = why or STOP["why"]             # a stop of the unit: the client can end first, before the loop sees STOP
-    record = read_json(attempt_path)
+    record = io_state.read_object(attempt_path)
     if host_at is None and record.get("host"):
         host_at = time.monotonic()
     ended = record.get("terminal") is True and isinstance(record.get("exit"), int)
-    if not ended and why is None and (child.returncode or 0) < 0:
+    if not ended and why is None and (child.returncode < 0 or child.returncode - 128 in STOP_SIGNALS):
         why = "killed"
     if not ended and record.get("host") and record.get("job") and (child.returncode or 0) < 0:
         cancel_remote(record["host"], record["job"])
@@ -766,21 +789,37 @@ def finish(spec: dict, second: Second | None) -> tuple[Outcome | Skip, list[dict
     """Decide the rerun and write its line once (write_once). second None: the caller's folder was gone before the
     client started. A detached rerun syncs the caller's folder after the caller ended: when that folder is gone
     (an agent's job checkout is removed at its exit), a rerun that did not pass is tree-gone; when its work tree
-    is not the first run's, it decides nothing (tree-changed)."""
+    is not the first run's, it decides nothing (tree-changed). An attached pass needs a successful job record
+    even for a gate archive without a tree ID."""
     if second is not None and second.job:
         rows = [row for row in read_tail(spec["results"]) if row.get("job") == second.job]
         second = Second(second.job, second.host, second.exit, rows, second.seconds, second.wait_s, second.stop)
     the_plan = _plan(spec)
     outcome = decide(the_plan, second) if second is not None else Skip("tree-gone")
     green, killed = isinstance(outcome, Outcome) and outcome.verdict == "green", getattr(outcome, "reason", "") == "killed"
+    tree = spec["facts"].get("tree")
+    require_job = green and spec["attached"]
+    job = None
     if not green and not killed and not os.path.isdir(spec["cwd"]):
         outcome = Skip("tree-gone")
-    elif isinstance(outcome, Outcome) and spec["facts"].get("tree"):
-        trees = [(row.get("tree") or {}).get("id") for row in read_tail(spec["jobs"]) if row.get("job") == second.job]
-        if trees and trees[-1] != spec["facts"]["tree"]:
+    elif isinstance(outcome, Outcome) and (tree or require_job):
+        job = next((row for row in reversed(read_tail(spec["jobs"])) if row.get("job") == second.job), None)
+        recorded_tree = job.get("tree", {}) if job else {}
+        if not isinstance(recorded_tree, dict):
+            outcome = Skip("error")
+        elif require_job and (not job or job.get("host") != second.host or job.get("retrying")
+                              or job.get("attempt_class") != "success" or job.get("command_ended") is not True
+                              or any(type(job.get(k)) is not int or job[k] != 0 for k in ("exit", "command_exit"))):
+            outcome = Skip("error")
+        elif job and recorded_tree.get("id") != tree:
             outcome = Skip("tree-changed")
     lines = log_lines(_first(spec), spec["facts"], the_plan, outcome, second, spec["mode"], now_iso())
-    return outcome, lines if write_once(spec, lines) else []
+    if not write_once(spec, lines):
+        return outcome, []
+    if isinstance(outcome, Outcome) and outcome.verdict == "green" and tree and job:
+        import failure_records
+        failure_records.confirmed_rerun(os.path.dirname(spec["log"]), spec["first"]["job"])
+    return outcome, lines
 
 
 def watch_supervisor(environ) -> None:
@@ -823,7 +862,7 @@ def claim_pending(pending: str) -> bool:
             os.rename(pending, pending + ".claimed")
         except OSError:
             return False
-        value = read_json(pending + ".claimed")
+        value = io_state.read_object(pending + ".claimed")
         append_log(value.get("log") or "", value.get("lines") or [])
         return True
 
@@ -876,10 +915,8 @@ def supervisor_main() -> int:
 
 
 def stop_on_signals():
-    def stop(signum, frame):
-        STOP["why"] = "killed"
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(signum, stop)
+    for signum in STOP_SIGNALS:
+        signal.signal(signum, lambda signum, frame: STOP.update(why="killed"))
 
 
 def _detach_streams():

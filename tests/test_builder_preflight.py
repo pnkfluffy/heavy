@@ -10,21 +10,22 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'router'))
 import heavy
-import land_dry_policy as policy
+import agent_placement as policy
 import sys as _s, pathlib as _p; _s.path.append(str(next(d / "router" for d in _p.Path(__file__).resolve().parents if (d / "router" / "site_names.py").is_file()))); from site_names import T  # noqa: E402,E702  (real names: the site file's names)
 
 
 class BuilderPreflight(unittest.TestCase):
     def setUp(self):
         self.cfg = json.loads((ROOT / 'config/routing.json').read_text())
-        self.task = 'author-preflight-units-15-3483639'
+        self.task = 'author-preflight-units-1-123'
 
 
     def test_builder_work_keeps_the_requested_platform_without_a_suite_rule(self):
         job = {'task': self.task, 'named_lane': 'work'}
-        self.assertEqual(policy.constraints(self.task, self.cfg, 'work', 'darwin'), 'darwin')
-        self.assertEqual(policy.constraints(self.task, self.cfg, 'work', 'linux'), 'linux')
-        self.assertIsNone(policy.execution_rule(job, self.cfg))
+        kind = policy.dry_kind(job['task'], self.cfg)
+        self.assertEqual(policy.dry_platform(kind, 'work', 'darwin', local=False), 'darwin')
+        self.assertEqual(policy.dry_platform(kind, 'work', 'linux', local=False), 'linux')
+        self.assertIsNone(policy.dry_rule(kind, self.cfg))
 
     def test_identity_persists_selected_labels_and_preserves_queue_state(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(heavy, 'DATA', folder):
@@ -45,11 +46,8 @@ class BuilderPreflight(unittest.TestCase):
             heavy.write_job_state('running', T('{mini1}'))
             self.assertEqual(json.loads(path.read_text())['caller_job'], 'caller-1')
 
-    def test_real_main_demotes_before_queue_publication(self):
+    def test_main_sets_project_and_repo(self):
         source = Path(heavy.__file__).read_text()
-        self.assertLess(source.index("if land_dry_policy.builder_matches(declared_task):"),
-                        source.index('lane_problem = queue_lane_problem'))
-        self.assertLess(source.index('preland = hotfix = release = False'), source.index('write_job_state("queued")', source.index('preland = hotfix = release = False')))
         self.assertIn("project=rec['project']", source)
         self.assertIn('rec["repo"] = rec.get("repo") or job_repo_key(root)', source)
 

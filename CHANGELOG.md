@@ -1,9 +1,59 @@
 # Changelog
 
-Heavy is v0. Config and interfaces can still change. `v0.1.0` is the only tag, and `main` is ahead of it: the
-Quick start clones `main`. This file lists what changed on `main`, newest first. Numbers link to pull requests.
+Heavy is v0. Config and interfaces can still change. `v0.1.0` is the only tag, and `main` is ahead of it. This file
+lists what changed on `main`, newest first.
 
 ## Unreleased
+
+### Added
+
+- `ciq`: `placement.reserve_by_host` in `~/.local/share/ciq/policy.json` keeps CPU and memory of a host free for the person who works there. A job on a
+  quiet host still runs. The memory part needs `"sampler": true`.
+- On macOS, set `remote.hold_file` in `site.json` to a map of host names to absolute file paths. Jobs run at background priority while the file on that host is less than 30 seconds old.
+- `router/mini_watch.py` alerts after two checks with no answer from the queue. This is off until you set
+  `queue_watch.host` and `queue_watch.link_host` in `site.json` and `mini_alerts.enabled` in `routing.json`. Waiting jobs print
+  `the queue does not answer since ...; waiting`.
+- `router/unit_watch.py` watches failed systemd user units and repeats an open alert every 24 hours.
+- Job records hold the Git tree ID of the snapshot, the class of an infrastructure failure, and the platform that the
+  runner saw.
+- Dashboard: the Gate tab (adapted from public PR 39 by Marius Mirzac) shows recorded gate checks per project, pass
+  rate, nearest-rank p50/p90 time to a verdict, unstable tests, and live running gate checks (with or without `ciq`).
+- Dashboard: the Time river tab shows how each job ended (`ok`, `cancelled`, `infra` or `fail`), its queue wait and a
+  drawer with details. Drawer rows show one symbol for each need of a job.
+
+### Changed
+
+- The PR gate looks at GitHub every 2 seconds with conditional requests, which use no quota when nothing changed. It
+  starts at once on `SIGUSR1` or a change of its wake file, and makes a full pass every 60 seconds. Earlier versions waited for the full pass.
+- The runner answers as soon as a job starts, prints or ends, and sends the end-of-job readings with the exit. Before,
+  the caller asked once per second and made extra SSH calls.
+- After a job's result, the caller cleans up for at most 2 seconds.
+- A LAN address in a `Match exec` SSH rule that does not answer is tried once a minute, not on each SSH call.
+- Heavy compares the trees of a long Git history in groups of 256. Before, it read unchanged folders again for each
+  tree.
+- `ciq`: a job of a higher lane that waits for CPU on a host holds that host against lower lanes.
+- Dashboard: a job is slow above 2 times its usual time, and late above 4 times and at least 300 seconds. Running and
+  waiting jobs use the same rule.
+
+### Fixed
+
+- `ciq` makes its socket again when the file is lost, and keeps its connected clients. It checks every 2 seconds. It
+  stops only if another live queue holds the path for more than 60 seconds.
+- `ciq`: a turn or batch offer that ran out stays closed after a clock change. A damaged `closed.json` keeps closed
+  hosts closed. A broken journal row or provider number no longer stops a reader. A batch start is saved before the
+  answer goes out.
+- `ciq` starts when `system.json` comes from `heavy host add` and names no `primary`. Before: `KeyError: 'primary'`.
+- The end of a job no longer stops a process that got a reused process number, `sshd`, a runner or another live job. A
+  process with an open file in the job's own folder is still stopped.
+- An edit in the same second as the previous one is part of the job tree.
+- A rerun of failed files needs one explicit pass for each failed test.
+- The dependency scan stays inside the repository and understands Docker workdir options.
+- Placement reads older history again after `jobs.log` rotates or shrinks.
+- `COMPUTE_GIT_SYNC=0` also skips the comparison base that Heavy derives from Git.
+- `sh tests/run.sh` removes the site file that it makes in `ciq/testdata`.
+
+## Main of 2026-12-11 and 2026-12-12
+
 
 ### Added
 
@@ -29,8 +79,7 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   at its planned `seconds`. It works before any machine is added. The word `gate` is now Heavy's own:
   `heavy --local gate` runs a command of that name. After `heavy project add -- <cmd>` writes a starter file on a
   machine with no Heavy config, its `next:` line names `heavy gate` (was `heavy --local <cmd>`).
-- `bin/heavy`, a link to `router/heavy.py`, runs this checkout's `heavy` from any folder, also through a second
-  link.
+- At that release, `bin/heavy` linked to `router/heavy.py`. It is now a Python launcher.
 
 ### Fixed
 
@@ -55,7 +104,7 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
   this repository.
 - Default output leaves out `not Pro: ...`, the peak reservation note and the runner's `commit-git {json}` line;
   `heavy where -v` shows the notes, and the runner keeps its report in `results/<job>.git-state.json`.
-  `heavy help all` names `~/.config/compute/system.json` and no owner machines.
+  `heavy help all` names `~/.config/compute/system.json` without naming site machines.
 - The README lead says that Heavy runs a job on the least busy machine you own, "this one, then more over SSH".
 - The README `Add machines` section now follows "What Heavy does": the two-machine commands and their output are
   above line 85. A new `Scale notes` part says what Heavy does with caches, shards and `-e` values, and "What Heavy
@@ -128,25 +177,25 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 
 ### Added
 
-- `heavy demo` runs the offline demo from any folder. ([#5](https://github.com/pnkfluffy/heavy/pull/5))
+- `heavy demo` runs the offline demo from any folder. (#5)
 - `heavy status`, `heavy where <cmd>`, `heavy --local <cmd>` and `heavy project add -- <cmd>` work before any
-  machine is added, and each prints the next step. ([#9](https://github.com/pnkfluffy/heavy/pull/9))
+  machine is added, and each prints the next step. (#9)
 - The README shows the dashboard demo: a bad merge found, bisected and reverted.
-  ([#2](https://github.com/pnkfluffy/heavy/pull/2))
+  (#2)
 
 ### Changed
 
 - `python3 ciq/ciq.py status` on a machine where no queue has ever run exits 0 and says how to start one (was 1).
-  A queue folder with no live socket still exits 1. ([#9](https://github.com/pnkfluffy/heavy/pull/9))
+  A queue folder with no live socket still exits 1. (#9)
 - `sh examples/demo/hooks.sh` with no argument prints its usage and exits 0 (was 2).
-  ([#9](https://github.com/pnkfluffy/heavy/pull/9))
+  (#9)
 - The README opens with the logo, one sentence, and a three-command Quick start.
-  ([#5](https://github.com/pnkfluffy/heavy/pull/5), [#9](https://github.com/pnkfluffy/heavy/pull/9))
+  (#5, #9)
 
 ### Fixed
 
 - The first five minutes work on an empty machine: `heavy --version`, `ciq.py --help`, both demos and the
-  dashboard run with no config. ([#3](https://github.com/pnkfluffy/heavy/pull/3))
+  dashboard run with no config. (#3)
 
 ## v0.1.0 (2026-12-08)
 
@@ -157,4 +206,4 @@ Quick start clones `main`. This file lists what changed on `main`, newest first.
 ### Fixed
 
 - The synthetic `heavy where` tests mock the host disk and memory probes.
-  ([#1](https://github.com/pnkfluffy/heavy/pull/1))
+  (#1)

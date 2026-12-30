@@ -18,7 +18,7 @@ class GateOptions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, COMPUTE_ROUTING_CONFIG=str(ROUTER.parent / "config" / "routing.example.json"),
                        HEAVY_STATE_DIR=tmp)
-            out = subprocess.check_output([sys.executable, "-B", str(ROUTER / "heavy.py"), "help", "all"],
+            out = subprocess.check_output([sys.executable, "-B", str(ROUTER / "heavy.py"), "--help"],
                                           text=True, env=env)
         for flag in ("--single-attempt", "--healthy-host", "--gate-wait-seconds"):
             self.assertIn(flag, out)

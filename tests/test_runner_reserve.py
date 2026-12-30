@@ -1,6 +1,4 @@
-"""on linux1 Linux runner containers come before heavy overflow jobs.
-A runner went to a mini because the Linux host had 2.8 CPUs of room under its granted cap 22, filled by heavy
-overflow jobs from the full Macs. A job that is not a runner launch now leaves one large runner's room free."""
+"""Leave room on the Linux host for a large runner when placing overflow jobs."""
 import json
 import os
 import sys
@@ -72,7 +70,7 @@ class IdleNeedAll(unittest.TestCase):
 
     def job(self, cpus=2.5, **extra):
         return dict({"cpus": cpus, "class": "compute", "tiny": False, "strict_pin": False,
-                     "whole_host_holder": False, "short": False, "suite": False, "runner": False}, **extra)
+                     "short": False, "suite": False, "runner": False}, **extra)
 
 
 

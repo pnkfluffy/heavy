@@ -1,6 +1,4 @@
-"""the memory line (85 % of RAM) names its biggest holder, and old swap does not keep a
-host closed. Two minis refused every job at 100 % and 112 % with 2.2 and 6.5 of 10 cores busy: each Colima VM
-had grown to about 10 GB, and one host's number counted swap that macOS keeps for hours."""
+"""Identify the largest memory user and ignore old swap when deciding if a host has room."""
 import json
 import os
 import sys

@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 import cli
-from engine import projects, rules
+from engine import projects
 
 FILE = {
     'version': 2, 'project': 'app', 'type': 'direct', 'owner': {'name': 'App'},
@@ -67,19 +67,13 @@ class Load(Fixture):
         self.site['enrolled']['app']['verified'] = 'refs/heads/verified'
         self.assertEqual(projects.load('app', self.site).verified, 'refs/heads/verified')
 
-    def test_the_file_names_the_type_and_the_site_type_is_read_only_with_the_rule_off(self):
+    def test_the_project_file_must_name_its_type_even_when_the_site_has_one(self):
         self.site['enrolled']['app']['type'] = 'direct'
         self.write({key: value for key, value in FILE.items() if key != 'type'})
         self.assertEqual(self.refused()[0], [('E-TYPE', '/type')])
-        with mock.patch.dict(rules.RULES, {'config.typeRequired': False}), \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(projects.load('app', self.site).type, 'direct')
-        self.assertEqual(err.getvalue(), 'type-source=site project=app type=direct\n')
         self.write({**FILE, 'type': 'batch', 'batch': {'suites': [{'id': 'all', 'run': ['/bin/sh', 'gate.sh'],
                                                                   'timeoutSeconds': 600}]}})
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(projects.load('app', self.site).type, 'batch')
-        self.assertEqual(err.getvalue(), '')
+        self.assertEqual(projects.load('app', self.site).type, 'batch')
 
     def test_a_project_that_is_not_enrolled_is_refused_with_the_enrolled_names(self):
         problems, message = self.refused('other')

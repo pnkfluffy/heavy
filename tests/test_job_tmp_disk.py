@@ -76,7 +76,7 @@ class ChromiumSocketRoom(unittest.TestCase):
                 self.assertEqual(len(os.fsencode(temp)), 24)
                 path = temp + self.NEST + cr_remote.CHROMIUM_SOCKET_TAIL
                 self.assertLessEqual(len(os.fsencode(path)), cr_remote.UNIX_SOCKET_PATH_MAX)
-        # The f22a run: TMPDIR /var/tmp/crj-<job>/tmp was 36 bytes and the socket path 108.
+        # A long TMPDIR /var/tmp/crj-<job>/tmp was 36 bytes and the socket path 108.
         old = "/var/tmp/crj-20260101085019-2bab/tmp/project1-actions-42739-0-0/org.chromium.Chromium.kA4EIr/SingletonSocket"
         self.assertEqual(len(old), 108)
         self.assertGreaterEqual(cr_remote.CALLER_TEMP_NEST_BYTES, len("/project1-actions-42739-0-0"))
@@ -113,7 +113,8 @@ class ChromiumSocketRoom(unittest.TestCase):
 class ShortRootReap(unittest.TestCase):
     def test_reap_finds_the_job_of_a_short_root_and_keeps_live_ones(self):
         base = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, base, True)
-        with mock.patch.object(cr_remote, "LINUX", True), mock.patch.object(cr_remote, "BASE", base):
+        with mock.patch.object(cr_remote, "LINUX", True), mock.patch.object(cr_remote, "BASE", base), \
+                mock.patch.object(cr_remote, "contains_mount", return_value=False):
             done, live = "20000101000000-0006", "20000101000000-0007"
             for job in (done, live):
                 root = os.path.join(base, cr_remote.short_job_root_name(job))

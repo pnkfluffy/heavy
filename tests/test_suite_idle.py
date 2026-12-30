@@ -1,10 +1,4 @@
-"""admission that matches real use.
-
-1. suite_idle (rollout audit B25): a suite needs its peak reservation in
-   measured idle CPU. Before, mini1's load1 target (1.5 x cores) admitted Agent's 5.2-CPU suite with 0.9 idle cores.
-2. The history's family bucket: a command new to a repo or class is charged by its runs elsewhere, not by the class
-   default (unittest stages and verify-local.py were charged 3.5-4.5 CPUs and used 0.7-1.0).
-"""
+"""Require measured idle CPU for the peak reservation. Reuse family history for new projects."""
 import json
 import os
 import sys
@@ -28,7 +22,7 @@ def host(**extra):
 
 def job(**extra):
     return dict({"cpus": 5.2, "class": "compute", "tiny": False, "strict_pin": False,
-                 "whole_host_holder": False, "short": False, "suite": True}, **extra)
+                 "short": False, "suite": True}, **extra)
 
 
 class SuiteIdle(unittest.TestCase):

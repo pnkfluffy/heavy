@@ -1,0 +1,44 @@
+/* Gate tab theme aligned with the Factory dashboard tokens (dark by default, phone-first). */
+:root {
+  color-scheme: dark;
+  --ground: #0e0f12; --card: #17191e; --fg: #e9ebef; --mute: #9aa0ac; --faint: #6c7280; --line: #262931;
+  --soft: #1f222a; --pick: #232836;
+  --blue: #4d98fe; --green: #4cc38a; --amber: #f5b83d; --red: #ff5e57; --grey: #8b8d98; --violet: #9e7bf5;
+  --good-bg: #122d20; --bad-bg: #3a1719; --warn-bg: #36280d; --info-bg: #14253f; --grey-bg: #252830;
+  --radius: 12px;
+  --mix: #17191e; --grid: #23262d; --grid-base: #30333b; --axis: #8b919d; --band: #ffffff; --tip: #22252d; --tip-line: #343844;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { max-width: 100%; overflow-x: clip; }
+body { margin: 0; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Display", Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif; background: var(--ground); color: var(--fg); -webkit-font-smoothing: antialiased; }
+a { color: inherit; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; min-width: 0; }
+.card h2 { font-size: 13px; font-weight: 650; margin: 0; }
+.card .sub { color: var(--mute); font-size: 12px; margin: 2px 0 0; }
+.card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+.num { font-variant-numeric: tabular-nums; }
+.pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; background: var(--grey-bg); color: var(--mute); }
+.pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.pill.good { background: var(--good-bg); color: var(--green); }
+.pill.bad { background: var(--bad-bg); color: var(--red); }
+.pill.warn { background: var(--warn-bg); color: var(--amber); }
+.pill.info { background: var(--info-bg); color: var(--blue); }
+.pill.plain::before { display: none; }
+.seg { display: inline-flex; background: var(--soft); border: 1px solid var(--line); border-radius: 9px; padding: 2px; max-width: 100%; flex-wrap: wrap; gap: 2px; }
+.seg button { border: 0; background: none; color: var(--mute); font: inherit; font-size: 12px; padding: 5px 10px; border-radius: 7px; cursor: pointer; white-space: nowrap; }
+.seg button:hover { color: var(--fg); }
+.seg button[aria-pressed="true"] { background: #2c303a; color: var(--fg); font-weight: 600; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: none; }
+.dot.live { background: var(--green); animation: pulse 1.4s infinite; }
+@keyframes pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .dot.live { animation: none; } }
+.empty { color: var(--mute); padding: 18px 0; text-align: center; margin: 0; }
+
+.tip { position: absolute; z-index: 5; pointer-events: none; min-width: 150px; max-width: min(290px, calc(100vw - 24px)); background: var(--tip); border: 1px solid var(--tip-line); border-radius: 10px; padding: 9px 11px; box-shadow: 0 8px 20px -4px rgb(0 0 0 / .45); }
+.tip-title { margin: 0 0 6px; font-size: 11px; color: var(--mute); overflow-wrap: anywhere; }
+.tip-row { display: flex; align-items: center; gap: 8px; font-size: 12px; margin-top: 3px; }
+.tip-row .sw { width: 8px; height: 8px; border-radius: 3px; flex: none; }
+.tip-label { flex: 1; color: var(--mute); overflow-wrap: anywhere; }
+.fin { background: linear-gradient(180deg, color-mix(in srgb, var(--c), #fff 13%), var(--c)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c), #000 22%), inset 0 1px 0 rgb(255 255 255 / .28), 0 1px 1.4px rgb(0 0 0 / .25); }
+svg .axis { fill: var(--axis); font-size: 11px; }

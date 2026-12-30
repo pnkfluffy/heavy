@@ -1,183 +1,183 @@
-"""S6 bisect: find the landing that turned each red spec red.
-
-Port of the App kit's bisect (scripts/ci/kit/bisect.mjs at feat/app 5a0a4aad), which is the more
-general of the two old engines: a per-spec search over the first-parent landings from the green base to the
-red tip, parallel probes and results reused from earlier runs (`cache`).
-
-points: first-parent commits, oldest first; points[0] is the green base, points[-1] the red tip.
-start: the window base index (the search starts with lo=start, hi=tip; lo is not known to pass yet).
-A probe answers {spec: passed | failed | flaky | absent | missing} for one commit, or None (infrastructure).
-`failed` means failed twice (the probe re-runs a failure once); `flaky` at a commit other than the tip
-counts as passed. Final states: culprit, pre-existing (red at the green base), flaky, infrastructure.
-Two-sided evidence (rules.json bisect.*): the culprit failed twice at its commit and passed at its parent;
-the revert stage (S7) confirms both sides again before it acts.
+"""Find each red spec's first-parent culprit with parallel probes and cached results.
+A flaky result below the tip counts as a pass. Revert confirms the red culprit and green parent.
 """
-from concurrent.futures import ThreadPoolExecutor
-import json
+from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from math import floor
+from typing import Literal, TypedDict, cast
+
+Result = Literal['passed', 'failed', 'flaky', 'absent', 'missing']
+Status = Literal['searching', 'culprit', 'pre-existing', 'infrastructure', 'flaky']
 FINAL = ('culprit', 'pre-existing', 'infrastructure', 'flaky')
+_ORDER: dict[Result | None, int] = {'flaky': 0, 'failed': 1, 'passed': 2, 'absent': 2, 'missing': 3, None: 3}
+_UNAVAILABLE = {None: 'ended without a result', 'missing': 'did not report the spec'}
+_REPORTED: tuple[Result, ...] = ('flaky', 'failed', 'passed', 'absent')
+_SearchDetails = TypedDict('_SearchDetails', {'culprit': str, 'parent': str, 'flakyAt': str, 'failedAt': str,
+                                             'reason': str, 'passSource': str, 'failSource': str}, total=False)
+
+
+class Search(_SearchDetails):
+    status: Status
+    lo: int
+    hi: int
+    loKnown: bool
+
+
+Plan = TypedDict('Plan', {'index': int, 'sha': str, 'specs': list[str]})
+
+
+class Probe(Plan):
+    id: int
+    round: int
+    results: dict[str, Result] | None
+
+
+State = TypedDict('State', {'points': list[str], 'start': int, 'rounds': int, 'probes': list[Probe],
+                            'specs': dict[str, Search]})
+Culprit = TypedDict('Culprit', {'sha': str, 'parent': str, 'specs': list[str]})
+Cache = dict[tuple[str, str], Result]
 
 
 class BisectError(ValueError):
     pass
 
 
-def initial_state(points, start, specs):
-    if not isinstance(points, list) or len(points) < 2 or not isinstance(start, int) or not 0 <= start < len(points) - 1:
+def initial_state(points: list[str], start: int, specs: Iterable[str]) -> State:
+    if not isinstance(cast(object, points), list) or not isinstance(cast(object, start), int) or not 0 <= start < len(points) - 1:
         raise BisectError('bisect needs a base before the tip')
-    if not specs or not all(isinstance(s, str) and s for s in specs):
+    if not specs or not all(isinstance(cast(object, s), str) and s for s in specs):
         raise BisectError('invalid red specs')
     return {'points': list(points), 'start': start, 'rounds': 0, 'probes': [],
             'specs': {s: {'status': 'searching', 'lo': start, 'hi': len(points) - 1, 'loKnown': False} for s in specs}}
 
 
-def _observed(state, index, result, source):
-    if result == 'flaky' and index != len(state['points']) - 1:
-        return 'passed', source + ', passed on its rerun'
-    return result, source
+def _phase(state: State, index: int, result: Result | None) -> Literal['flaky', 'failed', 'passed', 'missing']:
+    if result == 'absent' or result == 'flaky' and index != len(state['points']) - 1:
+        return 'passed'
+    return result or 'missing'
 
 
-def apply(state, spec, index, raw, origin):
+def _fail(item: Search, index: int, points: list[str], source: str) -> None:
+    lo, hi = item['lo'], item['hi']
+    if index == lo and not item['loKnown']:
+        if lo > 0:
+            item.update(hi=lo, lo=0, loKnown=False)
+        else:
+            item.update(status='pre-existing', failedAt=points[index])
+    elif lo < index < hi:
+        item.update(hi=index, failSource=source)
+    elif index == hi:
+        item.setdefault('failSource', source)
+
+
+def apply(state: State, spec: str, index: int, raw: Result, origin: str) -> None:
     item = state['specs'][spec]
     if item['status'] != 'searching':
         return
-    result, source = _observed(state, index, raw, origin)
-    if result == 'flaky':
-        item.update(status='flaky', flakyAt=state['points'][index],
-                    reason='flaky at %s (%s)' % (state['points'][index][:8], source))
+    phase, points = _phase(state, index, raw), state['points']
+    if phase == 'flaky':
+        item.update(status='flaky', flakyAt=points[index], reason=f'flaky at {points[index][:8]} ({origin})')
         return
-    if result == 'failed':
-        if index == item['lo'] and not item['loKnown']:
-            if item['lo'] > 0:
-                item.update(hi=item['lo'], lo=0, loKnown=False)
-            else:
-                item.update(status='pre-existing', failedAt=state['points'][index])
-        elif item['lo'] < index < item['hi']:
-            item.update(hi=index, failSource=source)
-        elif index == item['hi']:
-            item.setdefault('failSource', source)
-    elif result in ('passed', 'absent'):
-        label = source + ', spec absent at this commit' if result == 'absent' else source
-        if index == item['lo']:
-            item.update(loKnown=True, passSource=label)
-        elif item['lo'] < index < item['hi']:
-            item.update(lo=index, loKnown=True, passSource=label)
-    if item['status'] == 'searching' and item['loKnown'] and item['hi'] - item['lo'] == 1:
-        item.update(status='culprit', culprit=state['points'][item['hi']], parent=state['points'][item['lo']])
+    if phase == 'failed':
+        _fail(item, index, points, origin)
+    elif phase == 'passed' and item['lo'] <= index < item['hi']:
+        note = {'flaky': ', passed on its rerun', 'absent': ', spec absent at this commit'}.get(raw, '')
+        item.update(lo=index, loKnown=True, passSource=origin + note)
+    if item['loKnown'] and item['hi'] - item['lo'] == 1:
+        item.update(status='culprit', culprit=points[item['hi']], parent=points[item['lo']])
 
 
-def _kind(state, index, result):
-    return _observed(state, index, result, '')[0]
+def _cache_order(state: State, index: int, raw: Result) -> tuple[int, int]:
+    phase = _phase(state, index, raw)
+    return _ORDER[phase], -index if phase == 'passed' else index
 
 
-def apply_cache(state, known):
-    """known: {(sha, spec): result}. Flaky first, then failures, then passes from the newest down."""
-    changed = True
-    while changed:
-        changed = False
-        for spec, item in state['specs'].items():
-            if item['status'] != 'searching':
-                continue
-            before = json.dumps(item, sort_keys=True)
-            hits = [(i, known[(state['points'][i], spec)]) for i in range(item['lo'], item['hi'] + 1)
-                    if (state['points'][i], spec) in known]
-            for i, r in [h for h in hits if _kind(state, *h) == 'flaky']:
-                apply(state, spec, i, r, 'cache')
-            for i, r in [h for h in hits if _kind(state, *h) == 'failed']:
-                apply(state, spec, i, r, 'cache')
-            for i, r in sorted([h for h in hits if _kind(state, *h) in ('passed', 'absent')], key=lambda h: -h[0]):
-                apply(state, spec, i, r, 'cache')
-            if json.dumps(item, sort_keys=True) != before:
-                changed = True
+def apply_cache(state: State, known: Cache) -> None:
+    """Apply tip flakes, then failures, then passes from the newest down."""
+    points = state['points']
+    for name, item in state['specs'].items():
+        while item['status'] == 'searching':
+            lo, hi = item['lo'], item['hi']
+            hits: list[tuple[int, Result]] = [(i, result) for i in range(lo, hi + 1)
+                                            if (result := known.get((points[i], name))) in _REPORTED]
+            for i, result in sorted(hits, key=lambda hit: _cache_order(state, *hit)):
+                apply(state, name, i, result, 'cache')
+            if item['lo'] >= lo:
+                break
 
 
-def plan_round(state, parallel):
-    active = [(s, item) for s, item in state['specs'].items() if item['status'] == 'searching']
-    chosen = []
-    for _, item in active:
-        if not item['loKnown'] and len(chosen) < parallel and item['lo'] not in chosen:
-            chosen.append(item['lo'])
-    groups = {}
-    for _, item in active:
-        if item['hi'] - item['lo'] - 1 > 0:
-            groups['%d:%d' % (item['lo'], item['hi'])] = (item['lo'], item['hi'])
-    for lo, hi in sorted(groups.values(), key=lambda g: (-(g[1] - g[0]), g[0])):
-        free = parallel - len(set(chosen))
-        if free <= 0:
+def plan_round(state: State, parallel: int) -> list[Plan]:
+    eligible: dict[str, range] = {}
+    chosen: set[int] = set()
+    gaps: set[tuple[int, int]] = set()
+    active = ((name, row) for name, row in state['specs'].items() if row['status'] == 'searching')
+    for name, row in active:
+        lo, hi, known = row['lo'], row['hi'], row['loKnown']
+        eligible[name] = range(lo + bool(known), max(lo + 1, hi))
+        gaps.add((lo, hi))
+        if not known and len(chosen) < parallel:
+            chosen.add(lo)
+    for lo, hi in sorted(gaps, key=lambda gap: (gap[0] - gap[1], gap[0])):
+        count = min(parallel - len(chosen), hi - lo - 1)
+        if count <= 0:
             break
-        count = min(free, hi - lo - 1)
-        for k in range(1, count + 1):
-            index = lo + _round_half_up(k * (hi - lo) / (count + 1))
-            if index not in chosen:
-                chosen.append(index)
-    out = []
-    for index in sorted(set(chosen)):
-        specs = sorted(s for s, item in active
-                       if (index == item['lo'] and not item['loKnown']) or item['lo'] < index < item['hi'])
-        if specs:
-            out.append({'index': index, 'sha': state['points'][index], 'specs': specs})
-    return out
+        chosen.update(lo + floor(k * (hi - lo) / (count + 1) + 0.5) for k in range(1, count + 1))
+    return [Plan(index=index, sha=state['points'][index], specs=specs) for index in sorted(chosen)
+            if (specs := sorted(name for name, interval in eligible.items() if index in interval))]
 
 
-def _round_half_up(value):
-    """JavaScript Math.round."""
-    import math
-    return int(math.floor(value + 0.5))
+def _result(answer: Mapping[str, object], name: str) -> Result:
+    raw = answer.get(name)
+    return cast(Result, next((result for result in _REPORTED if raw == result), 'missing'))
 
 
-def run(state, probe, cache=(), parallel=1, max_rounds=50):
-    """Drive the search. probe(sha, specs) -> {spec: result} or None. cache: [(sha, spec, result)]. The probes of
-    one round run at the same time."""
-    known = {}
+def _round(state: State, planned: list[Plan], probe: Callable[[str, list[str]], Mapping[str, object] | None],
+           known: Cache) -> None:
+    state['rounds'] += 1
+    with ThreadPoolExecutor(max_workers=len(planned)) as pool:
+        answers = list(pool.map(probe, (item['sha'] for item in planned), (item['specs'] for item in planned)))
+    batch = [Probe(id=pid, round=state['rounds'], sha=item['sha'], index=item['index'], specs=item['specs'],
+                   results=None if answer is None else {s: _result(answer, s) for s in item['specs']})
+             for pid, (item, answer) in enumerate(zip(planned, answers), len(state['probes']) + 1)]
+    state['probes'].extend(batch)
+    observations: list[tuple[Probe, str, Result | None]] = [
+        (row, name, None if results is None else results[name])
+        for row in batch for results in (row['results'],) for name in row['specs']]
+    known.update(((row['sha'], name), result) for row, name, result in observations
+                 if result in ('passed', 'failed', 'flaky'))
+    for row, name, result in sorted(observations, key=lambda hit: _ORDER[_phase(state, hit[0]['index'], hit[2])]):
+        if result is not None and result != 'missing':
+            apply(state, name, row['index'], result, f"probe {row['id']}")
+        elif (target := state['specs'][name])['status'] == 'searching':
+            target.update(status='infrastructure', reason=f"probe at {row['sha'][:8]} {_UNAVAILABLE[result]}")
+
+
+def run(state: State, probe: Callable[[str, list[str]], Mapping[str, object] | None],
+        cache: Iterable[tuple[str, str, Result]] = (), parallel: int = 1, max_rounds: int = 50) -> State:
+    """Drive the search. Probes in a round run together."""
+    known: Cache = {}
     for sha, spec, result in cache:
         key = (sha, spec)
-        known[key] = result if key not in known or known[key] == result else 'flaky'
+        known[key] = result if known.get(key, result) == result else 'flaky'
     for _ in range(max_rounds):
         apply_cache(state, known)
-        planned = plan_round(state, max(1, parallel))
-        if not planned:
-            break
-        state['rounds'] += 1
-        applied = []
-        with ThreadPoolExecutor(max_workers=len(planned)) as pool:
-            answers = list(pool.map(lambda item: probe(item['sha'], item['specs']), planned))
-        for item, answer in zip(planned, answers):
-            results = None if answer is None else {
-                s: (answer.get(s) if answer.get(s) in ('passed', 'failed', 'flaky', 'absent') else 'missing') for s in item['specs']}
-            pid = len(state['probes']) + 1
-            state['probes'].append({'id': pid, 'round': state['rounds'], 'sha': item['sha'], 'index': item['index'],
-                                    'specs': item['specs'], 'results': results})
-            for s, r in (results or {}).items():
-                if r not in ('missing', 'absent'):
-                    known[(item['sha'], s)] = r
-            applied.append((item, results, pid))
-        for wanted in (('flaky',), ('failed',), ('passed', 'absent')):
-            for item, results, pid in applied:
-                for s, r in (results or {}).items():
-                    if _kind(state, item['index'], r) in wanted:
-                        apply(state, s, item['index'], r, 'probe %d' % pid)
-        for item, results, pid in applied:
-            for s in item['specs']:
-                target = state['specs'][s]
-                if target['status'] != 'searching':
-                    continue
-                if results is None:
-                    target.update(status='infrastructure', reason='probe at %s ended without a result' % item['sha'][:8])
-                elif results[s] == 'missing':
-                    target.update(status='infrastructure', reason='probe at %s did not report the spec' % item['sha'][:8])
-    else:
-        raise BisectError('bisect did not finish in %d rounds' % max_rounds)
-    open_specs = [s for s, item in state['specs'].items() if item['status'] not in FINAL]
-    if open_specs:
-        raise BisectError('bisect ended without a final state for ' + ', '.join(open_specs))
-    return state
+        if not (planned := plan_round(state, max(1, parallel))):
+            open_specs = [s for s, item in state['specs'].items() if item['status'] not in FINAL]
+            if open_specs:
+                raise BisectError('bisect ended without a final state for ' + ', '.join(open_specs))
+            return state
+        _round(state, planned, probe, known)
+    raise BisectError('bisect did not finish in %d rounds' % max_rounds)
 
 
-def culprits(state):
-    groups = {}
+def culprits(state: State) -> list[Culprit]:
+    groups: dict[str, Culprit] = {}
     for spec, item in state['specs'].items():
         if item['status'] != 'culprit':
             continue
-        group = groups.setdefault(item['culprit'], {'sha': item['culprit'], 'parent': item['parent'], 'specs': []})
-        group['specs'].append(spec)
-    return sorted(groups.values(), key=lambda g: state['points'].index(g['sha']))
+        found = cast(Mapping[str, str], item)
+        sha = found['culprit']
+        groups.setdefault(sha, {'sha': sha, 'parent': found['parent'], 'specs': []})['specs'].append(spec)
+    return sorted(groups.values(), key=lambda group: state['points'].index(group['sha']))

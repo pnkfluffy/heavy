@@ -1,4 +1,4 @@
-"""Tests of overflow.py (the provider overflow rule), overflow_plugin.py (the plugin loader), the queue's use of both,
+"""Tests of overflow.py (the provider overflow rule), the plugin loader, the queue's use of both,
 wire API 2 and the equivalence replay.
 Neutral names: provider `lease1`, account `acme`. Run: python3 -m unittest -v test_overflow"""
 import os as _os
@@ -17,6 +17,7 @@ import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import ciq_site; ciq_site.isolate_tests()    # before the import of a queue module
 import ciq
 import ciq_client
 import overflow
@@ -25,7 +26,7 @@ overflow_plugin = overflow         # the plugin loader: the section "plugin load
 
 P, A = "lease1", "acme"
 TARGETS = {"hotfix": 10, "gate": 60, "revert": 60, "release": 60, "work": 10, "batch": 300}
-LINES = ["cpu", "mem", "disk", "whole", "class", "copy", "inel", "closed"]
+LINES = ["cpu", "mem", "disk", "class", "copy", "inel", "closed"]
 
 
 def source(account=A, kind="included", max_age=365, price=0):
@@ -42,8 +43,7 @@ BLOCK = {
         "plugin": {"module": "lease1_provider", "path": "/nonexistent/lease1"}, "config": "/nonexistent/lease1.json",
         "label": "Lease1",
         "limits": {"day_starts": {"open_at": 20, "close_under": 10, "sample_max_age_s": 300}}}},
-    "rules": [{"provider": P, "shapes": ["|"], "lanes": TARGETS, "when": {"local_refusals": LINES},
-               "job": {"whole_host": False}}],
+    "rules": [{"provider": P, "shapes": ["|"], "lanes": TARGETS, "when": {"local_refusals": LINES}}],
 }
 
 
@@ -55,7 +55,7 @@ def block(funding=None, why=None, **changes):
 
 def facts(**extra):
     base = {"job": "j", "lane": "work", "shape": "o__r|t", "submitted": 1000.0, "due": 1300.0, "urgent": False,
-            "capable": [P], "whole": False, "turn": [],
+            "capable": [P], "turn": [],
             "rule": False, "home_fallback": False, "usable": [], "has_hosts": True, "hosts": {"mini1": "cpu"},
             "included": [A, 5, 1000.0], "window": {"open": True, "why": "30 free day starts"}}
     base.update(extra)
@@ -119,7 +119,7 @@ class Block(unittest.TestCase):
                          "funding source acme-included has no receipt check or sample")
 
     def test_a_source_that_may_cost_money_makes_the_whole_provider_unavailable(self):
-        """Review: the queue applies heavy's price rule (providers/plugin.check_funding): the receipt
+        """The queue applies heavy's price rule (providers/plugin.check_funding): the receipt
         check of every source must ask a price that is exactly the number 0; otherwise the provider is unavailable
         (not only that source skipped), so no job gets a go that heavy would refuse."""
         free, paid = source(), dict(source(account="bcme"), id="bcme-included")
@@ -149,12 +149,11 @@ class Block(unittest.TestCase):
 
 
 REAL_HOME = __import__("pwd").getpwuid(os.getuid()).pw_dir        # a worker's $HOME may be another folder
-LIVE_POLICY = os.environ.get("CIQ_POLICY", os.path.join(REAL_HOME, ".local", "share", "ciq", "policy.json"))
+LIVE_POLICY = os.environ.get("CIQ_POLICY", "")         # only by name: no test opens the folder of the live queue
 
 
 class Translate(unittest.TestCase):
-    """Live-config pin (stripped from the public export): the live policy, migrated by the CI admin's policy-migrate.py,
-    is the reviewed block policy-overflow-new.json (the values of the old cloudvm_cost block: same behaviour)."""
+    """Reserved for site policy migration tests."""
 
 
 
@@ -175,7 +174,7 @@ class Branches(unittest.TestCase):
         self.assertEqual(got["facets"], {"eligible": True, "limit": None, "due_in_s": -90.0, "at_line": True})
 
     def test_instant_capacity_overflow_requires_included_hours_and_keeps_limits(self):
-        now = 1001.0
+        now = 1010.0
         wants = facts(local_capacity_wait=True, included=[A, 5, now])
         self.assertTrue(overflow.decide(wants, self.block, now)["go"])
         self.assertFalse(overflow.decide(dict(wants, usable=["mini1"]), self.block, now)["go"])
@@ -204,11 +203,9 @@ class Branches(unittest.TestCase):
             self.assertEqual(self.decide(hosts={"mini1": "cpu", "mini2": reason})["why"],
                              "eligible host capacity lines not confirmed")
 
-    def test_ineligible_and_whole_host(self):
+    def test_ineligible(self):
         self.assertEqual(self.decide(capable=[])["why"], "the job cannot run on Lease1")
         self.assertEqual(self.decide(capable=["other"])["why"], "the job cannot run on Lease1")
-        got = self.decide(whole=True)
-        self.assertEqual((got["go"], got["facets"]["eligible"], got["facets"]["limit"]), (False, False, None))
 
     def test_limits(self):
         cases = [
@@ -357,7 +354,7 @@ class Plugin(unittest.TestCase):
                          "plugin import failed: ImportError: no such module: sibling")
 
     def test_an_endpoint_plugin_is_refused_in_v1(self):
-        """Decision after the review: v1 has module plugins only. An endpoint block is unavailable at
+        """v1 has module plugins only. An endpoint block is unavailable at
         once, with no network call (the endpoint kind needs a total deadline, loopback or a token and no redirects
         first: future work)."""
         with unittest.mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network call")) as opened:
@@ -421,7 +418,7 @@ class QueueUse(unittest.TestCase):
         reply = q.report(job, {"mini1": fit(cpu_at=now)}, now, cpu_gate=True)
         self.assertEqual((reply["overflow_go"], reply["turn"]), (None, ["mini1"]))
 
-    def test_cpu_gate_batch_uses_the_configured_delay_and_other_lanes_go_at_once(self):
+    def test_cpu_gate_batch_uses_the_configured_delay_and_other_lanes_wait_their_own(self):
         q = queue()
         q.policy["overflow_providers"]["rules"][0]["lanes"]["batch"] = 120
         blocked = {"mini1": no()}
@@ -429,7 +426,8 @@ class QueueUse(unittest.TestCase):
         self.assertIsNone(q.report(batch, blocked, self.NOW + 119, cpu_gate=True)["overflow_go"])
         self.assertEqual(q.report(batch, blocked, self.NOW + 120, cpu_gate=True)["overflow_go"]["provider"], P)
         release = self.job(q, "release", "release", age=0)
-        self.assertEqual(q.report(release, blocked, self.NOW, cpu_gate=True)["overflow_go"]["provider"], P)
+        self.assertIsNone(q.report(release, blocked, self.NOW + 59, cpu_gate=True)["overflow_go"])
+        self.assertEqual(q.report(release, blocked, self.NOW + 60, cpu_gate=True)["overflow_go"]["provider"], P)
 
     def test_an_old_client_without_the_new_keys_gets_no_go(self):
         q = queue()
@@ -519,7 +517,7 @@ class QueueUse(unittest.TestCase):
         self.assertEqual(q.status(self.NOW + 6)["overflow_providers"]["providers"][P]["why"], "availability: no log")
 
 class ExplicitMoney(unittest.TestCase):
-    """Decision 2 (after M3): explicit provider-only jobs and proof-set shards get the queue's money checks; each check
+    """Explicit provider-only jobs and proof-set shards get the queue's money checks; each check
     is counted by class and path."""
 
     def test_explicit_limit(self):
@@ -671,7 +669,7 @@ class Client(unittest.TestCase):
 
 
 # Recorded passes of the old trace (old key: the capable flag named after the provider id) and one of the new trace
-# (`capable`); their answers were made by the old overflow.py (fe54e2ff).
+# (`capable`); their answers were made by an earlier version of overflow.py.
 class FakeQuotePlug:
     """A plug socket for the quote shadow: answers each request line by `answer(request)` (a reply dict, "never" = read
     and do not answer, or "slow" = answer after 1 s) and keeps every request it read."""
@@ -888,7 +886,7 @@ class QuoteShadow(unittest.TestCase):
 
     def test_the_split_answer_equals_the_queue_answer_on_the_recorded_passes(self):
         """decide() with the plug's money answer in place of the queue's own gives the recorded answers when the plug
-        answers as the queue's money checks did (inventory/plug_replay.py runs this on the live pass files)."""
+        answers as the queue's money checks did."""
         force = overflow.in_force(BLOCK, {P: {"funding": FUNDING, "why": None}})
         for row in REPLAY_PASSES:
             one = replay_facts(row["facts"], P)
@@ -906,7 +904,6 @@ REPLAY_PASSES = [
     {"t":1795446070.0,"ev":"overflow_pass","v":1,"inputs":"i5","facts":{"job":"j5","lane":"work","shape":"org__beta|unit","submitted":1795446000.0,"due":1795446300.0,"urgent":False,"today":None,"lease1":True,"whole":False,"protocol":True,"slow_vm_retry":False,"turn":[],"rule":False,"home_fallback":False,"usable":[],"has_hosts":True,"hosts":{"mini1":"down"},"included":["acme",5.0,1795446020.0],"window":{"open":True,"why":"30 free day starts (open; closes under 10)"},"holders":[],"runs":None,"policy":"d1"},"out":{"go":False,"why":"eligible host capacity lines not confirmed","first":False,"limit":None,"provider":None,"funding":None,"facets":{"eligible":True,"limit":None,"due_in_s":-60.0,"at_line":False}}},
     {"t":1795446070.0,"ev":"overflow_pass","v":1,"inputs":"i6","facts":{"job":"j6","lane":"work","shape":"org__beta|unit","submitted":1795446000.0,"due":1795446300.0,"urgent":False,"today":None,"lease1":True,"whole":False,"protocol":True,"slow_vm_retry":False,"turn":[],"rule":False,"home_fallback":True,"usable":[],"has_hosts":True,"hosts":{"mini1":"cpu"},"included":["acme",5.0,1795446020.0],"window":{"open":True,"why":"30 free day starts (open; closes under 10)"},"holders":[],"runs":None,"policy":"d1"},"out":{"go":False,"why":"eligible host capacity lines not confirmed","first":False,"limit":None,"provider":None,"funding":None,"facets":{"eligible":True,"limit":None,"due_in_s":-60.0,"at_line":True}}},
     {"t":1795446070.0,"ev":"overflow_pass","v":1,"inputs":"i7","facts":{"job":"j7","lane":"work","shape":"org__beta|unit","submitted":1795446000.0,"due":1795446300.0,"urgent":False,"today":None,"lease1":False,"whole":False,"protocol":True,"slow_vm_retry":False,"turn":[],"rule":False,"home_fallback":False,"usable":[],"has_hosts":True,"hosts":{"mini1":"cpu"},"included":["acme",5.0,1795446020.0],"window":{"open":True,"why":"30 free day starts (open; closes under 10)"},"holders":[],"runs":None,"policy":"d1"},"out":{"go":False,"why":"the job cannot run on Lease1","first":False,"limit":None,"provider":None,"funding":None,"facets":{"eligible":False,"limit":None,"due_in_s":-60.0,"at_line":True}}},
-    {"t":1795446070.0,"ev":"overflow_pass","v":1,"inputs":"i8","facts":{"job":"j8","lane":"work","shape":"org__beta|unit","submitted":1795446000.0,"due":1795446300.0,"urgent":False,"today":None,"lease1":True,"whole":True,"protocol":True,"slow_vm_retry":False,"turn":[],"rule":False,"home_fallback":False,"usable":[],"has_hosts":True,"hosts":{"mini1":"cpu"},"included":["acme",5.0,1795446020.0],"window":{"open":True,"why":"30 free day starts (open; closes under 10)"},"holders":[],"runs":None,"policy":"d1"},"out":{"go":False,"why":"the job cannot run on Lease1","first":False,"limit":None,"provider":None,"funding":None,"facets":{"eligible":False,"limit":None,"due_in_s":-60.0,"at_line":True}}},
     {"t":1795446070.0,"ev":"overflow_pass","v":1,"inputs":"i10","facts":{"job":"j10","lane":"work","shape":"org__beta|unit","submitted":1795446000.0,"due":1795446300.0,"urgent":False,"today":None,"lease1":True,"whole":False,"protocol":True,"slow_vm_retry":False,"turn":[],"rule":False,"home_fallback":False,"usable":[],"has_hosts":True,"hosts":{"mini1":"cpu"},"included":None,"window":{"open":True,"why":"30 free day starts (open; closes under 10)"},"holders":[],"runs":None,"policy":"d1"},"out":{"go":False,"why":"Lease1 overflow needs fresh positive Acme included hours","first":False,"limit":"Lease1 overflow needs fresh positive Acme included hours","provider":None,"funding":None,"facets":{"eligible":True,"limit":"Lease1 overflow needs fresh positive Acme included hours","due_in_s":-60.0,"at_line":True}}},
     {"t":1795446070.0,"ev":"overflow_pass","v":1,"inputs":"i11","facts":{"job":"j11","lane":"work","shape":"org__beta|unit","submitted":1795446000.0,"due":1795446300.0,"urgent":False,"today":None,"lease1":True,"whole":False,"protocol":True,"slow_vm_retry":False,"turn":[],"rule":False,"home_fallback":False,"usable":[],"has_hosts":True,"hosts":{"mini1":"cpu"},"included":["acme",0,1795446000.0],"window":{"open":True,"why":"30 free day starts (open; closes under 10)"},"holders":[],"runs":None,"policy":"d1"},"out":{"go":False,"why":"Lease1 overflow needs fresh positive Acme included hours","first":False,"limit":"Lease1 overflow needs fresh positive Acme included hours","provider":None,"funding":None,"facets":{"eligible":True,"limit":"Lease1 overflow needs fresh positive Acme included hours","due_in_s":-60.0,"at_line":True}}},
     {"t":1795446070.0,"ev":"overflow_pass","v":1,"inputs":"i12","facts":{"job":"j12","lane":"work","shape":"org__beta|unit","submitted":1795446000.0,"due":1795446300.0,"urgent":False,"today":None,"lease1":True,"whole":False,"protocol":True,"slow_vm_retry":False,"turn":[],"rule":False,"home_fallback":False,"usable":[],"has_hosts":True,"hosts":{"mini1":"cpu"},"included":["other",5,1795446000.0],"window":{"open":True,"why":"30 free day starts (open; closes under 10)"},"holders":[],"runs":None,"policy":"d1"},"out":{"go":False,"why":"Lease1 overflow needs fresh positive Acme included hours","first":False,"limit":"Lease1 overflow needs fresh positive Acme included hours","provider":None,"funding":None,"facets":{"eligible":True,"limit":"Lease1 overflow needs fresh positive Acme included hours","due_in_s":-60.0,"at_line":True}}},
@@ -936,8 +933,7 @@ def replay_answer(decision):
 
 
 class Replay(unittest.TestCase):
-    """Equivalence replay on recorded passes (the tool overflow_replay.py of the job's build folder: 30,610 live
-    passes, 0 differences): the new rule gives the recorded answers of the old overflow.py on every facet."""
+    """Replay recorded decisions and compare each field with the expected result."""
 
     def test_the_recorded_passes_replay_without_a_difference(self):
         force = overflow.in_force(BLOCK, {P: {"funding": FUNDING, "why": None}})

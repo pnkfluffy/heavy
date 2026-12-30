@@ -9,6 +9,7 @@ usage: heavy [opts] <cmd...>        run on the best host (compute class unless t
        heavy --version              print the Heavy version (no config needed)
        heavy status                 load / mem / running jobs on every host
        heavy log [N]                last N job records
+       heavy log --failures [JOB|--all]  failure JSON lines for 90 days (default last 20)
        heavy where <cmd...>         print which host would be chosen, run nothing
        heavy config show [KEY]      the effective routing config, one leaf per line (`config sources`: with its layer)
        heavy seed-marker DIR --worktree WT [--commit SHA]  mark a non-Git snapshot folder DIR as built from WT
@@ -17,8 +18,8 @@ usage: heavy [opts] <cmd...>        run on the best host (compute class unless t
                      ~/.config/compute/system.json (default: this machine as local at localhost)
        heavy project add [OWNER/REPO] [--replace] [-- CMD...]  enroll the repository of this checkout; with CMD,
                      write a starter .ci/factory.json (router/onboard.py)
-       heavy gate [--tree DIR] [--limit SECONDS]  run the checks of .ci/factory.json here, now: no SSH, no GitHub
-                     (router/local_gate.py; `heavy gate --help` for the exit codes)
+       heavy gate [--tree DIR] [--limit SECONDS]  run the checks of .ci/factory.json here on personal accounts
+                     On managed accounts Heavy ignores HEAVY_HOME and sends gate through normal job placement.
 opts:  --probe-run     run a diagnostic without cached capability exclusions or a derived Git base
        --retry-infra N  retry other infrastructure failures up to N times (or COMPUTE_RETRY_INFRA).
                         SSH loss before a command result gets one attempt on a different host.
@@ -45,7 +46,8 @@ opts:  --probe-run     run a diagnostic without cached capability exclusions or 
        --git-state   with --ref or --remote-ref: require a private Git HEAD/index for the selected commit
        --git-base ORIGIN_REF  copy a fetched origin tracking ref and its merge base; repeatable with --ref or --remote-ref
        --proof       last stdout line: HEAVY-PROOF v1 tree=.. commit=.. verdict=pass|fail|none ...; a stored pass of the
-                     same tree, command and env class is reused (--proof-max-age S, default 86400; --proof-fresh)
+                     same tree, command and env class is reused unless pulling outputs or using --proof-fresh
+                     (--proof-max-age S, default 86400)
        --remote-ref COMMIT  run the tree of COMMIT (40 hex) with no tree on this machine: the job host or outside runner checks
                      it out of its Git mirror and checks its tree id; no fallback upload (exit 75 reason=...)
        --input LOCAL=REL  with --remote-ref: write file LOCAL at REL in the tree before the command (SHA-256 checked;
@@ -53,11 +55,12 @@ opts:  --probe-run     run a diagnostic without cached capability exclusions or 
 """
 import base64
 from collections import Counter
+from typing import Optional, cast
 import zlib
 import select
 import threading
 import functools
-import re, os, sys, json, time, subprocess, hashlib, shlex, fcntl, signal, fnmatch, socket, tempfile, datetime, random, shutil, math, glob, stat
+import re, os, sys, json, time, subprocess, hashlib, shlex, fcntl, signal, pwd, fnmatch, socket, tempfile, datetime, random, shutil, math, glob, stat
 
 sys.dont_write_bytecode = True
 
@@ -84,6 +87,37 @@ def version_line():
         described = ""
     return "heavy %s (%s)" % (release, described) if described else "heavy " + release
 
+
+import io_state
+
+
+def managed_account():
+    """A damaged installation must not enable local gates or a caller-selected home."""
+    try:
+        account = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return False
+    path = os.path.join(account, ".config", "compute", "site.json")
+    if not os.path.lexists(path):
+        return False
+    if not os.path.isfile(path):
+        return True
+    try:
+        with open(path, encoding="utf-8") as stream:
+            site = json.load(stream)
+    except (OSError, ValueError, RecursionError):
+        return True
+    if not isinstance(site, dict):
+        return True
+    agent = site.get("agent_env")
+    key = agent.get("worker_id") if isinstance(agent, dict) else None
+    return isinstance(key, str) and bool(key.strip())
+
+
+# Site settings, the queue client and the SSH state all choose their home at import time.
+MANAGED_ACCOUNT = managed_account()
+if MANAGED_ACCOUNT:
+    os.environ.pop("HEAVY_HOME", None)
 
 import site_config
 
@@ -128,13 +162,19 @@ RUN_HELP = ("run any command on the best host: heavy <cmd...>",
 
 
 def configured():
+    if MANAGED_ACCOUNT:
+        return True
     path = site_routing_path()
     return os.path.isfile(path) or site_config.system().sibling(path) is not None
 
 
 def quick_help():
     if configured():
-        return QUICK_HELP
+        text = QUICK_HELP.replace("Dashboard:", "Gate options: --single-attempt, --healthy-host, --gate-wait-seconds N\nDashboard:")
+        if MANAGED_ACCOUNT:
+            return text.replace("run the gate checks of this checkout here, now: no SSH, no GitHub",
+                                "use fleet placement on this managed account (HEAVY_HOME is ignored)")
+        return text
     return QUICK_HELP.replace(*HOST_ADD_HELP).replace(*RUN_HELP).replace(*DASHBOARD_HELP)
 
 
@@ -149,7 +189,10 @@ def standalone(args):
         import no_hosts
         import onboard
         return onboard.main(args, no_hosts.state(os.path.dirname(INSTALLED_CONFIG), configured()))
-    if args[:1] == ["gate"]:
+    if args[:1] == ["demo"]:
+        demo = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "examples", "demo", "run.sh")
+        os.execv("/bin/sh", ["sh", demo, *args[1:]])
+    if args[:1] == ["gate"] and not MANAGED_ACCOUNT:
         import local_gate
         return local_gate.main(args[1:])
     return None
@@ -175,7 +218,7 @@ try:
     THIN_TASK_PREFIX = site_config.get("projects.thin_task_prefix", data=site)
     SITE_REQUIREMENTS = tuple(site_config.get("projects.requirements", data=site))
     REVERT_GATE_ENV = site_config.get("projects.revert_gate_env", data=site)
-    CALLER_LABELS = site_config.table("projects.caller_labels", data=site)
+    CALLER_LABELS = cast(dict[str, str], site_config.table("projects.caller_labels", data=site))
     E2E_DB = site_config.get("projects.e2e_db", data=site)
     BROWSER_WORDS = list(site_config.get("projects.browser_words", data=site))
     AGENT_ENV = site_config.table("agent_env", data=site)
@@ -192,13 +235,19 @@ import home_work
 from placement import Cost, History, capability_command, command_family, identity, infer_kind, percentile, positive, read_history, stale_capability_notes, down_hosts, excluded_message, DOWN_GIVE_UP_S, PREFER_NOT_REASON, prefer_other_hosts, rerun_preference
 from placement import capability_block as placement_capability_block, host_node_version, job_capabilities, local_placement_block, merge_gate_verdicts, node_nowhere, node_requirement_block
 import long_job
-from remote import command_timing, copy_stage, gate_admission, heavy_home, job_scope, mirror_cache, node_heap, nested_heavy
+from remote import cleanup_pass, command_timing, copy_stage, gate_admission, heavy_home, job_scope, mirror_cache, node_heap, nested_heavy
 import headroom_runtime
 import project_git
 import gate_paths
 import agent_inplace
+import agent_suite
+import heavy_cli
+import retry
+import fleet
+import job_record
+from typed import assert_never
 from caller_scope import caller_identity, gate_repo
-import land_dry_policy
+import agent_placement
 import outside
 import outside_job
 import peak_admission
@@ -211,22 +260,22 @@ import rerun, test_results
 import release_lease
 CIQ_PROTO = (2, 3)      # queue protocols heavy works with (ciq PROTO); deploy.py and CIQ deploy.sh check the pair
 try:                                   # the one queue (ciq); every call fails open
-    sys.path.insert(1, os.path.join(REAL_HOME, ".local", "share", "ciq", "current"))
+    sys.path.insert(1, os.path.join(site_config.REAL_HOME, ".local", "share", "ciq", "current"))
     import ciq_client
 except Exception:
     ciq_client = None
 import ssh_transport
 import local_host
+import locks
 import log_rotation
 from infra_policy import HealthStore, classify as classify_infra
 import copy_back
 from output_stage import OutputStage
-from proof_stream import ProofReceiver, _atomic_json as write_durable_proof_manifest
+from proof_stream import ProofProtocolError, ProofReceiver, _atomic_json as write_durable_proof_manifest
 from staging_budget import Budget, DEFAULT_CAP, DEFAULT_RESERVATION, prune_proof_manifests
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 
 import fleet_config
-
 DATA = os.path.join(REAL_HOME, ".local", "share", "compute-router")
 LOG = os.path.join(DATA, "jobs.log")
 # Measured Node heap budgets per command family ({"families_gib": {family: GiB}}), state of this host, not config.
@@ -270,6 +319,7 @@ RELEASE_LEASE = release_lease.hold(release_lease.__file__, HEAVY_SOURCE)
 REMOTE_SCRIPT = os.path.join(os.path.dirname(HEAVY_SOURCE), "remote", "cr_remote.py")
 LOCAL_RUN = os.path.join(DATA, "running")
 REGISTRATION_TRASH = os.path.join(REAL_HOME, ".Trash")
+# Share state by passwd home. HEAVY_STATE_DIR overrides it.
 CACHE = os.environ.get("HEAVY_STATE_DIR") or os.path.join(REAL_HOME, ".cache", "heavy")
 SSH_CONFIG = os.path.join(REAL_HOME, ".ssh", "config")
 
@@ -286,19 +336,15 @@ def ensure_cache():
     no group or other access. A wrong mode on our own folder is fixed; anything else raises StateDirError."""
     folder = CACHE
     if folder in _CACHE_CHECKED:
-        try:
+        with suppress(OSError):
             if stat.S_ISDIR(os.lstat(folder).st_mode):
                 return folder
-        except OSError:
-            pass
         _CACHE_CHECKED.discard(folder)
     if not os.path.isabs(folder):
         raise StateDirError("heavy: state folder %r is not an absolute path (HEAVY_STATE_DIR)" % folder)
     os.makedirs(os.path.dirname(folder), mode=0o700, exist_ok=True)
-    try:
+    with suppress(FileExistsError):
         os.mkdir(folder, 0o700)
-    except FileExistsError:
-        pass
     try:
         fd = os.open(folder, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
     except OSError as error:
@@ -327,35 +373,26 @@ RSYNC = "/opt/homebrew/bin/rsync" if os.path.exists("/opt/homebrew/bin/rsync") e
 QUIET = False
 VERBOSE = False
 _QUEUE_REGISTRATION = None
-_INFRA_ATTEMPT = {"index": 0, "failed_hosts": set(), "root_job": None}
+_INFRA_ATTEMPT = retry.Attempts()
 _CALLER_IDENTITY = {}
 _STAGING_LEASES = []
 if os.environ.get("HEAVY_INFRA_CONTEXT"):
-    try:
+    with suppress(ValueError, TypeError, KeyError, OSError):
         _saved = json.loads(os.environ["HEAVY_INFRA_CONTEXT"])
-        if isinstance(_saved, dict) and _saved.get("pin_notice_pid") == os.getpid():
-            _INFRA_ATTEMPT["pin_notice_sent"] = True
-        if ((os.environ.get("HEAVY_REEXEC_COUNT") or os.environ.get(outside_env("REQUEUE")) == "1")
-                and isinstance(_saved, dict) and _saved.get("index") in (1, 2, 3, 4)):
-            _INFRA_ATTEMPT.update(index=_saved["index"], root_job=_saved.get("root_job"),
-                                  failed_hosts=set(_saved.get("failed_hosts") or []),
-                                  failed_outside_machines=set(_saved.get("failed_outside_machines") or []),
-                                  last_failure=_saved.get("last_failure"), ssh_retry=_saved.get("ssh_retry"), routed_reason=_saved.get("routed_reason"),
-                                  slow_host_retried=bool(_saved.get("slow_host_retried") or _saved.get("home_kill_retried") or _saved.get("home_retry")))
+        _INFRA_ATTEMPT = retry.Attempts.resume(_saved, os.getpid(), reexec=bool(
+            os.environ.get("HEAVY_REEXEC_COUNT") or os.environ.get(outside_env("REQUEUE")) == "1"))
+        if _INFRA_ATTEMPT.index:
             for item in _saved.get("leases", []):
                 budget = Budget(os.path.join(DATA, "attempt-outputs"), LOCAL_RUN)
                 budget.adopt(item["job"], int(item["fd"]))
                 _STAGING_LEASES.append({"budget": budget, "job": item["job"], "thread": None})
-            if _saved.get("last_stage"):
-                _s = _saved["last_stage"]
-                _INFRA_ATTEMPT["last_stage"] = OutputStage(_s["parent"], _s["job"], _s["root"], _s["env"])
-    except (ValueError, TypeError, KeyError, OSError):
-        pass
+            if _s := _saved.get("last_stage"):
+                _INFRA_ATTEMPT.last_stage = OutputStage(_s["parent"], _s["job"], _s["root"], _s["env"])
 
 
 def create_attempt_stage(job, root, env_pulls, cfg):
     """Reserve bounded router-only staging or use normal copy-back."""
-    settings = cfg.get("infra_staging") or {}
+    settings = fleet.section(cfg, "infra_staging")
     try:
         prune_proof_manifests(os.path.join(DATA, "proof-manifests"))
         budget = Budget(os.path.join(DATA, "attempt-outputs"), LOCAL_RUN,
@@ -374,21 +411,22 @@ def create_attempt_stage(job, root, env_pulls, cfg):
         return None
 
 
-def cleanup_attempt_stages():
+POST_RESULT_CLEANUP_S = 2.0
+
+
+def cleanup_attempt_stages(deadline=None):
     for lease in _STAGING_LEASES:
         thread = lease.get("thread")
         if thread is not None and thread.is_alive():
             def release_when_stopped(item=lease, worker=thread):
                 worker.join()
-                try:
+                with suppress(OSError, ValueError, TimeoutError):
                     item["budget"].release(item["job"])
-                except (OSError, ValueError):
-                    pass
             threading.Thread(target=release_when_stopped, daemon=True).start()
             continue
         try:
-            lease["budget"].release(lease["job"])
-        except (OSError, ValueError) as error:
+            lease["budget"].release(lease["job"], deadline=deadline)
+        except (OSError, ValueError, TimeoutError) as error:
             warn("attempt staging cleanup deferred: %s" % type(error).__name__)
     _STAGING_LEASES.clear()
 
@@ -404,37 +442,117 @@ class InfraTerminal(Exception):
 def retry_attempt(rec, cfg, host, reason, started, same_host=False):
     """Record one infrastructure attempt and retry only within the caller's budget."""
     rec.update(host=host, exit=98, attempt_class="infra", attempt_reason=reason,
-               attempt=_INFRA_ATTEMPT["index"] + 1, root_job=_INFRA_ATTEMPT["root_job"])
+               attempt=_INFRA_ATTEMPT.index + 1, root_job=_INFRA_ATTEMPT.root_job)
     if outside_host(host) and rec.get(lk("machine")):
         infra_health(cfg).fail(host + ":" + str(rec[lk("machine")]), rec["class"], reason)
-    allowed = (not _INFRA_ATTEMPT.get("single_attempt") and _INFRA_ATTEMPT["index"] < _INFRA_ATTEMPT["limit"] and
-               (same_host or not rec.get("hard_pin") or rec.get("retry_placement") in ("mac", "other_host"))
-               and host is not None)
-    if not allowed:
+    pinned = bool(rec.get("hard_pin")) and rec.get("retry_placement") != "other_host"
+    if not _INFRA_ATTEMPT.allows(host, same_host=same_host, pinned=pinned):
         return False
-    _INFRA_ATTEMPT["last_failure"] = dict(rec)
+    _INFRA_ATTEMPT.last_failure = dict(rec)
     rec["retrying"] = True
     rec["command_started"] = started
     log_job(rec)
     if outside_host(host):
-        _INFRA_ATTEMPT.setdefault("failed_outside_machines", set()).add(rec.get(lk("machine")))
+        _INFRA_ATTEMPT.failed_outside_machines.add(rec.get(lk("machine")))
     elif not same_host:
-        _INFRA_ATTEMPT["failed_hosts"].add(host)
-    _INFRA_ATTEMPT["index"] += 1
+        _INFRA_ATTEMPT.failed_hosts.add(host)
+    _INFRA_ATTEMPT.index += 1
     sys.stderr.write("[heavy] infra retry %d/%d after %s: %s (%s)\n" %
-                     (_INFRA_ATTEMPT["index"], _INFRA_ATTEMPT["limit"], host, rec["class"], reason))
+                     (_INFRA_ATTEMPT.index, _INFRA_ATTEMPT.limit, host, rec["class"], reason))
     sys.stderr.flush()
     raise InfraRetry()
 
 
 LEASE_FENCE_MARGIN_S = 30
 FENCE_POLL_S = 15
+REMOTE_HOLD_S = 10
+WORK_LANE = "work-detached"
+LANE_SESSIONS = {WORK_LANE: 8 * ssh_transport.SESSIONS_PER_CONNECTION}  # a held exchange keeps one session for its whole job
 PRIOR_CONTAINED, PRIOR_GROUP_ENDED, PRIOR_FENCED, PRIOR_NOT_STARTED = "contained", "group_ended", "fenced", "not_started"
 RUNNER_END_REASONS = {job_scope.LEASE_EXPIRED: "remote client lease expired",
                       job_scope.CANCELLED: "remote job cancelled",
                       job_scope.RUNNER_KILLED: "remote runner was killed",
                       job_scope.RUNNER_ERROR: "Heavy failed on the job host, not your tests: its runner stopped on "
                                               "an error (the line above names it)"}
+
+
+class HoldInterrupted(Exception):
+    """A caller signal came during a held status exchange, so the cancel goes out now instead of after the hold."""
+
+
+def held_exchange(state, holding, call, *args, **kwargs):
+    """Run one detached exchange. A held one runs on a thread that the caller leaves at its signal: the cancel then
+    goes out at once on the transport as it is, and the held exchange ends by itself when the cancel ends the job."""
+    if not holding:
+        return call(*args, **kwargs)
+    box = {}
+
+    def exchange():
+        try:
+            box["reply"] = call(*args, **kwargs)
+        except BaseException as error:
+            box["error"] = error
+    worker = threading.Thread(target=exchange, daemon=True)
+    worker.start()
+    while worker.is_alive():
+        if state["sig"]:
+            raise HoldInterrupted()
+        worker.join(0.05)
+    if "error" in box:
+        raise box["error"]
+    return box["reply"]
+
+
+SSH_MATCH_EXEC = re.compile(r'^(\s*Match\s.*\bexec\s+)"([^"%]+)"(.*)$', re.I | re.S)
+SSH_MATCH_FRESH_S = {True: 30, False: 60}
+
+
+def ssh_match_ok(command, folder):
+    """The result of one `Match exec` probe, reused for SSH_MATCH_FRESH_S seconds."""
+    path = os.path.join(folder, hashlib.sha256(command.encode()).hexdigest()[:24] + ".json")
+    with suppress(OSError, ValueError, KeyError, TypeError):
+        with open(path) as stream:
+            seen = json.load(stream)
+        if 0 <= time.time() - seen["t"] < SSH_MATCH_FRESH_S[bool(seen["ok"])]:
+            return bool(seen["ok"])
+    try:
+        ok = subprocess.run(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    io_state.write_json(path, {"ok": ok, "t": time.time()})
+    return ok
+
+
+def ssh_match_host(match, host):
+    names = re.search(r"\bhost\s+(\S+)", match, re.I)
+    return bool(names) and any(fnmatch.fnmatchcase(host, name) for name in names[1].split(","))
+
+
+def ssh_config_file(host):
+    """SSH_CONFIG for `host`, with each `Match host ... exec "CMD"` naming it whose CMD failed in the last minute read
+    as exec "false". ssh runs such a probe (a LAN address check, 2 s when the address is dead) on every call; this pays
+    it once a minute. A probe that passes stays as written, so ssh still checks it itself. Without such a probe, or
+    on any error, SSH_CONFIG."""
+    try:
+        with open(SSH_CONFIG) as stream:
+            lines = stream.read().splitlines(True)
+        probes = {i: m for i, line in enumerate(lines) if (m := SSH_MATCH_EXEC.match(line)) and ssh_match_host(m[1], host)}
+        if not probes:
+            return SSH_CONFIG
+        folder = os.path.join(CACHE, "ssh-match")
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        text = "".join(m[1] + '"/usr/bin/false"' + m[3] if (m := probes.get(i)) and not ssh_match_ok(m[2], folder)
+                       else line for i, line in enumerate(lines))
+        path = os.path.join(folder, "config-" + hashlib.sha256(host.encode()).hexdigest()[:16])
+        with suppress(OSError):
+            with open(path) as stream:
+                if stream.read() == text:
+                    return path
+        io_state.write_atomic(path, text.encode(), mode=0o600)
+        return path
+    except OSError:
+        return SSH_CONFIG
 
 
 def start_refused(rc):
@@ -497,15 +615,13 @@ def retry_remote_attempt(rec, cfg, backend, job_id, cause, started):
     elif prior == PRIOR_GROUP_ENDED:
         warn("%s on %s ended without a kernel scope proof; a process that left its group may remain" % (job_id, host))
     rec.update(settled)
-    if _INFRA_ATTEMPT.get("ssh_retry"):
-        rec["retry_blocked"] = "SSH failover already used"
-        return False
-    if _INFRA_ATTEMPT.get("single_attempt"):
-        rec["retry_blocked"] = "single attempt requested"
+    blocked = _INFRA_ATTEMPT.failover_refusal()
+    if blocked:
+        rec["retry_blocked"] = blocked
         return False
     receipt = dict(job=job_id, host=host, reason=cause, transport_exit=observed_exit, **settled)
     receipt.update(transport_fields(backend))
-    _INFRA_ATTEMPT.update(ssh_retry=receipt, limit=_INFRA_ATTEMPT["index"] + 1)
+    _INFRA_ATTEMPT.ssh_retry, _INFRA_ATTEMPT.limit = receipt, _INFRA_ATTEMPT.index + 1
     rec.update(ssh_retry=receipt, retry_placement="other_host")
     return retry_attempt(rec, cfg, host, cause, started)
 
@@ -526,32 +642,22 @@ def queue_stop():
 
 def say(msg):
     if not QUIET:
-        try:
+        with suppress(BrokenPipeError):
             sys.stderr.write("[heavy] %s\n" % msg)
             sys.stderr.flush()
-        except BrokenPipeError:
-            pass
-
-
-def verbose_note(msg):
-    """A placement note for `-v`: reservations, the local lane and other internals of the choice."""
-    if VERBOSE:
-        say(msg)
 
 
 def host_pin_notice(reason, *, pin_given=True):
-    if pin_given and not _INFRA_ATTEMPT.get("pin_notice_sent"):
+    if pin_given and not _INFRA_ATTEMPT.pin_notice_sent:
         with suppress(BrokenPipeError):
             print("[heavy] host pin ignored: " + reason, file=sys.stderr, flush=True)
-        _INFRA_ATTEMPT["pin_notice_sent"] = True
+        _INFRA_ATTEMPT.pin_notice_sent = True
 
 
 def warn(msg):
-    try:
+    with suppress(BrokenPipeError):
         sys.stderr.write("[heavy] WARNING: %s\n" % msg)
         sys.stderr.flush()
-    except BrokenPipeError:
-        pass
 
 
 def _deep_merge(dst, src):
@@ -573,14 +679,12 @@ def copy_policy_supported():
 
 def copy_hygiene_policy(cfg, fresh=True):
     """Only this release-owned key bypasses a queued/narrowed config snapshot."""
-    policy = (cfg.get("sync") or {}).get("copy_hygiene", {})
+    policy = fleet.section(cfg, "sync").get("copy_hygiene", {})
     if fresh:
-        try:
+        with suppress(FileNotFoundError):  # Standalone source/tests have no installed routing config.
             with open(INSTALLED_CONFIG) as source:
                 installed = json.load(source)
             policy = (installed.get("sync") or {}).get("copy_hygiene", policy)
-        except FileNotFoundError:
-            pass  # Standalone source/tests have no installed routing config.
     result = dict(mode="off", ignored="shadow", git_state="off", runtime_stray_dirs=[".wrangler"])
     if not isinstance(policy, dict):
         raise RuntimeError("invalid installed copy hygiene policy")
@@ -599,7 +703,7 @@ def refresh_copy_hygiene(cfg):
 def refresh_seed_marker_policy(cfg):
     """Unsigned seed markers are refused unless sync.seed_marker_unsigned is exactly "commit"."""
     import git_seed_common
-    unsigned = (cfg.get("sync") or {}).get("seed_marker_unsigned")
+    unsigned = fleet.section(cfg, "sync").get("seed_marker_unsigned")
     git_seed_common.UNSIGNED_POLICY["mode"] = "commit" if unsigned == "commit" else "refuse"
 
 
@@ -622,9 +726,9 @@ def refresh_git_identity(cfg, extra_env, legacy_value=None, *, fresh=True):
 def config_problems(cfg):
     """Faults of a merged config that change admission by accident -> [text]. Example: an overlay that set only
     machines.<host>.jobs.lane_off; a jobs block switches on the strict job rule (no requirement allowed without
-    requirements_ok), so the host refused every browser job for 20 minutes."""
+    requirements_ok)."""
     out = []
-    hygiene = (cfg.get("sync") or {}).get("copy_hygiene", {})
+    hygiene = fleet.section(cfg, "sync").get("copy_hygiene", {})
     if (not isinstance(hygiene, dict) or hygiene.get("mode", "off") not in ("off", "shadow", "enforce")
             or hygiene.get("ignored", "shadow") not in ("shadow", "keep", "remove")
             or hygiene.get("git_state", "off") not in ("off", "required")):
@@ -703,11 +807,12 @@ def router_code_dir(script, live_dir):
 
 CODE_DIR = router_code_dir(__file__, DATA)
 CODE_FILES = [os.path.join(CODE_DIR, n) for n in
-              ("heavy.py", "placement.py", "file_checkpoint.py", "ssh_transport.py", "headroom_runtime.py",
+              ("heavy.py", "placement.py", "file_checkpoint.py", "ssh_transport.py", "local_host.py", "headroom_runtime.py",
                "infra_policy.py", "copy_back.py", "output_stage.py", "proof_stream.py",
-               "staging_budget.py", "peak_admission.py", "home_work.py", "land_dry_policy.py", "outside.py", "outside_job.py", "long_job.py", "git_seed_common.py", "project_git.py", "gate_paths.py")]
+               "staging_budget.py", "peak_admission.py", "home_work.py", "agent_placement.py", "outside.py", "outside_job.py", "long_job.py", "git_seed_common.py", "project_git.py", "gate_paths.py",
+               "typed.py", "heavy_cli.py", "retry.py", "fleet.py", "job_record.py", "failure_records.py", "locks.py", "io_state.py")]
 CODE_FILES.extend([REMOTE_SCRIPT, *(os.path.join(CODE_DIR, "remote", name)
-                                    for name in ("node_heap.py", "nested_heavy.py", "gate_admission.py", "command_timing.py", "mirror_cache.py", "copy_stage.py", "job_scope.py", "heavy_home.py"))])
+                                    for name in ("node_heap.py", "nested_heavy.py", "gate_admission.py", "command_timing.py", "mirror_cache.py", "copy_stage.py", "job_scope.py", "cleanup_pass.py", "heavy_home.py"))])
 
 
 REEXEC_MAX = 20
@@ -717,10 +822,7 @@ _CODE_HASHES = {}      # path -> ((mtime_ns, size, ino), sha1): a file is read a
 
 
 def code_stamp():
-    """The CONTENT of heavy's code files (sha1 each). A stamp of (mtime, size) changed with every deploy (each
-    deploy builds a new release folder, also for config-only changes: 11 deploys in two hours) and re-executed
-    every waiting client. A re-exec leaves the queue and repeats the slow start; one long job (nice 19, caller at
-    load 55) waited 2.5 h and one of its starts took 60 min."""
+    """Hash contents so a config-only deploy does not make waiting clients leave the queue."""
     out = {}
     for path in CODE_FILES:
         try:
@@ -752,7 +854,7 @@ def retire_hold(directory, trash=None):
     if not directory:
         return None
     import pwd, uuid
-    trash = trash or os.path.join(REAL_HOME, '.local', 'share', 'Trash', 'files')
+    trash = trash or os.path.join(site_config.REAL_HOME, '.local', 'share', 'Trash', 'files')
     try:
         os.makedirs(trash, mode=0o700, exist_ok=True)
         target = os.path.join(trash, outside_plug() + '-held-output-' + uuid.uuid4().hex)
@@ -763,35 +865,28 @@ def retire_hold(directory, trash=None):
 
 
 def infra_context():
-    """HEAVY_INFRA_CONTEXT of a re-exec: the used infra retry budget, the failed hosts and outside machines, the staging leases."""
-    stage = _INFRA_ATTEMPT.get("last_stage")
+    """HEAVY_INFRA_CONTEXT of a re-exec: the used retry budget, the failed hosts, and the staging leases if it adopts them."""
+    stage = _INFRA_ATTEMPT.last_stage
     stage_state = (dict(parent=os.path.dirname(stage.directory), job=os.path.basename(stage.directory), root=stage.destination,
                         env=[(remote, local, is_file) for remote, _, is_file, local in stage.env]) if stage else None)
     leases = []
-    for item in _STAGING_LEASES:
+    for item in _STAGING_LEASES if _INFRA_ATTEMPT.index else ():
         handle = item["budget"].handles.get(item["job"])
         if handle is not None:
             os.set_inheritable(handle.fileno(), True)
             leases.append({"job": item["job"], "fd": handle.fileno()})
-    return json.dumps(dict(index=_INFRA_ATTEMPT["index"], root_job=_INFRA_ATTEMPT["root_job"], leases=leases,
-        failed_hosts=list(_INFRA_ATTEMPT["failed_hosts"]), failed_outside_machines=list(_INFRA_ATTEMPT.get("failed_outside_machines", ())),
-        last_failure=_INFRA_ATTEMPT.get("last_failure"), last_stage=stage_state,
-        ssh_retry=_INFRA_ATTEMPT.get("ssh_retry"), slow_host_retried=_INFRA_ATTEMPT.get("slow_host_retried"),
-        routed_reason=_INFRA_ATTEMPT.get("routed_reason")))
+    return _INFRA_ATTEMPT.context(leases, stage_state, os.getpid())
 
 
 def requeue_outside(lr, stage, queued_at, owned_host_only=False, refusal=False, marks=None):
-    """Return an outside attempt that did not run the command to its end to admission with its original queue time.
-    Never returns. owned_host_only, or the last counted requeue (outside_job.count_requeue): the next asks no plug.
-    marks: more environment of the new process. Every requeue of an outside start goes through here: it leaves this
-    attempt (its running mark, its lane mark) and starts heavy again."""
+    """Re-exec with the original queue time and extra marks. The requeue limit leaves only owned hosts eligible."""
     queue_note("%s requeue stage=%s" % (outside_plug(), stage), {}, quiet=True)
-    not_before = max(outside_job.refusals(os.environ)[1], time.monotonic() + outside_job.REFUSAL_BACKOFF_S)
+    not_before = max(outside_job.refusals(os.environ)[1], outside_job.retry_clock() + outside_job.REFUSAL_BACKOFF_S)
     env = dict(os.environ, **{outside_env("REQUEUE"): "1", "HEAVY_REEXEC_QUEUED_AT": str(queued_at),
                               outside_job.NOT_BEFORE_ENV: repr(not_before)}, **(marks or {}))
     if owned_host_only or not refusal and outside_job.count_requeue(env):
         env[outside_env("OWNED_HOST_ONLY")] = "1"
-    if _INFRA_ATTEMPT["index"]:
+    if _INFRA_ATTEMPT.index or _INFRA_ATTEMPT.pin_notice_sent:
         env["HEAVY_INFRA_CONTEXT"] = infra_context()
     with suppress(OSError):
         os.unlink(lr)
@@ -823,15 +918,13 @@ def slow_boxes(plug=None):
 
 def gate_guard_settings(cfg):
     """The outside_guard settings when enabled is true, else None: a job that needs the guard then stays local."""
-    guard = cfg.get("outside_guard")
-    if not isinstance(guard, dict) or guard.get("enabled") is not True:
+    guard = fleet.section(cfg, "outside_guard")
+    if guard.get("enabled") is not True:
         return None
     out = dict(GATE_GUARD_DEFAULTS)
     for key, default in GATE_GUARD_DEFAULTS.items():
-        try:
+        with suppress(TypeError, ValueError):
             out[key] = type(default)(guard.get(key, default))
-        except (TypeError, ValueError):
-            pass
     return out
 
 
@@ -893,20 +986,9 @@ def gate_guard_command_limit(settings, expected):
     return settings["command_min_s"] * settings["command_factor"], None
 
 
-def _gate_guard_read(path):
-    try:
-        with open(path) as stream:
-            state = json.load(stream)
-        if isinstance(state, dict):
-            return state
-    except (OSError, ValueError):
-        pass
-    return {}
-
-
 def gate_guard_stopped(path=None):
     """True while the guard state file says stopped. A missing or broken file means not stopped."""
-    return _gate_guard_read(path or gate_guard_state()).get("stopped") is True
+    return io_state.read_object(path or gate_guard_state()).get("stopped") is True
 
 
 def gate_guard_update(kind, job, machine, reason, settings, path=None, now=None):
@@ -914,9 +996,8 @@ def gate_guard_update(kind, job, machine, reason, settings, path=None, now=None)
     path = path or gate_guard_state()
     now = time.time() if now is None else now
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        old = _gate_guard_read(path)
+    with locks.held(path + ".lock"):
+        old = io_state.read_object(path)
         state = {"passed": 0, "infra_in_a_row": 0, "stopped": False, "stopped_reason": None, "stopped_at": None, "last": []}
         for key in ("passed", "infra_in_a_row", "red", "red_seen"):
             if isinstance(old.get(key), int) and not isinstance(old.get(key), bool):
@@ -943,10 +1024,7 @@ def gate_guard_update(kind, job, machine, reason, settings, path=None, now=None)
             stopped_now = True
             state.update(stopped=True, stopped_at=round(now, 2),
                          stopped_reason="%d %s-only failures in a row (last: %s)" % (state["infra_in_a_row"], outside_plug(), reason))
-        tmp = path + ".%d.tmp" % os.getpid()
-        with open(tmp, "w") as out:
-            json.dump(state, out)
-        os.replace(tmp, path)
+        io_state.write_json(path, state)
     return state, stopped_now
 
 
@@ -956,7 +1034,7 @@ RED_FINAL_AUDIT_ENV = outside_env("AUDIT")
 def gate_guard_red_settings(cfg):
     """outside_guard.red_final -> {"sample_every": n} when enabled is true, else None (a red result from outside is
     never final: the earlier rule)."""
-    rule = (cfg.get("outside_guard") or {}).get("red_final") if isinstance(cfg.get("outside_guard"), dict) else None
+    rule = fleet.section(cfg, "outside_guard").get("red_final")
     if not isinstance(rule, dict) or rule.get("enabled") is not True:
         return None
     try:
@@ -984,18 +1062,14 @@ def gate_guard_red_decide(red, kind, rc, phases, copied, path=None):
         return None
     path = path or gate_guard_state()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        state = _gate_guard_read(path)
+    with locks.held(path + ".lock"):
+        state = io_state.read_object(path)
         if state.get("red_final_off"):
             return None
         seen = state.get("red_seen")
         seen = (seen if isinstance(seen, int) and not isinstance(seen, bool) else 0) + 1
         state["red_seen"] = seen
-        tmp = path + ".%d.tmp" % os.getpid()
-        with open(tmp, "w") as out:
-            json.dump(state, out)
-        os.replace(tmp, path)
+        io_state.write_json(path, state)
     return "sample" if seen % red["sample_every"] == 0 else "final"
 
 
@@ -1006,9 +1080,8 @@ def gate_guard_audit(plug, outside_job_id, outside_rc, machine, mini_job, mini_r
     try:
         path = path or gate_guard_state(plug)
         result = "agree" if mini_rc == 1 else "disagree" if mini_rc == 0 else "unknown"
-        with open(path + ".lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            state = _gate_guard_read(path)
+        with locks.held(path + ".lock"):
+            state = io_state.read_object(path)
             audit = state.get("audit") if isinstance(state.get("audit"), dict) else {}
             audit[result] = int(audit.get(result) or 0) + 1
             audit["last"] = (list(audit.get("last") or []) + [{
@@ -1018,10 +1091,7 @@ def gate_guard_audit(plug, outside_job_id, outside_rc, machine, mini_job, mini_r
             if result == "disagree" and not state.get("red_final_off"):
                 state["red_final_off"] = "audit pair disagreed: %s job %s (box %s) exit %s, mini job %s exit %s" % (
                     plug, outside_job_id, machine, outside_rc, mini_job, mini_rc)
-            tmp = path + ".%d.tmp" % os.getpid()
-            with open(tmp, "w") as out:
-                json.dump(state, out)
-            os.replace(tmp, path)
+            io_state.write_json(path, state)
         note = "%s red-final audit: %s (job %s box %s exit %s; mini job %s exit %s)" % (
             plug, result, outside_job_id, machine, outside_rc, mini_job, mini_rc)
         if result == "disagree":
@@ -1043,7 +1113,7 @@ def gate_guard_audit_at_end(code, env=None):
         plug, outside_job_id, outside_rc, machine = mark.split(":", 3)
         if not outside_job.NAME.fullmatch(plug):
             return None
-        return gate_guard_audit(plug, outside_job_id, int(outside_rc), machine, _GATE_JOB.get("job"), code)
+        return gate_guard_audit(plug, outside_job_id, int(outside_rc), machine, _GATE_JOB.id, code)
     except (ValueError, TypeError):
         return None
 
@@ -1054,10 +1124,7 @@ def slow_box_append(machine, job, reason, phases, path=None, now=None):
     row = {"ts": datetime.datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"), "t": round(now, 2),
            "machine": machine, "job": job, "reason": reason, "phases": phases or {}}
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a") as out:
-        fcntl.flock(out, fcntl.LOCK_EX)
-        out.write(json.dumps(row) + "\n")
-        fcntl.flock(out, fcntl.LOCK_UN)
+    locks.append(path, json.dumps(row) + "\n")
 
 
 def slow_box_listed(machine, path=None, now=None, window_s=SLOW_BOX_WINDOW_S):
@@ -1065,7 +1132,7 @@ def slow_box_listed(machine, path=None, now=None, window_s=SLOW_BOX_WINDOW_S):
     if not machine or machine == os.environ.get(outside_env("RED_BOX")):       # a red is never confirmed on its own box
         return bool(machine)
     now = time.time() if now is None else now
-    try:
+    with suppress(OSError):
         with open(path or slow_boxes()) as stream:
             for line in stream:
                 try:
@@ -1074,33 +1141,27 @@ def slow_box_listed(machine, path=None, now=None, window_s=SLOW_BOX_WINDOW_S):
                         return True
                 except (ValueError, TypeError, AttributeError):
                     continue
-    except OSError:
-        pass
     return False
 
 
 def gate_guard_account(settings, kind, job, machine, reason, phases):
     """Bookkeeping of one guard-mode outcome. Never raises: a failure here must not fail the job."""
-    try:
+    with suppress(Exception):
         if kind == "slow":
             slow_box_append(machine, job, reason, phases)
             queue_note("%s slow box machine=%s job=%s reason=%s" % (outside_plug(), machine, job, reason), {})
-    except Exception:
-        pass
-    try:
+    with suppress(Exception):
         state, stopped_now = gate_guard_update(kind, job, machine, reason, settings)
         if stopped_now:
             queue_note("%s gate guard stopped: %s; pre-land gates stay on the minis until %s is removed"
                        % (outside_plug(), state.get("stopped_reason"), gate_guard_state()), {})
-    except Exception:
-        pass
 
 
 def requeue_outside_guard(machine, lr, reason, queued_at):
     """Start a not-final outside gate again through the queue: the first Mac that opens or another box
     (HEAVY_OUTSIDE_RED_BOX keeps this box out), after the job's third requeue (the requeue bound) a Mac only.
     queued_at is the original queue time: no outside time is added, so the job keeps its place. Never returns."""
-    queue_note("%s gate not final job=%s reason=%s; requeueing (requeue bound: a Mac only after the third)" % (outside_plug(), _GATE_JOB.get("job", "unknown"), reason), {})
+    queue_note("%s gate not final job=%s reason=%s; requeueing (requeue bound: a Mac only after the third)" % (outside_plug(), (_GATE_JOB.id or "unknown"), reason), {})
     requeue_outside(lr, "gate_guard", queued_at, marks={outside_env("RED_BOX"): str(machine or ""), "COMPUTE_PRO_OK": "0"})
 
 
@@ -1121,18 +1182,14 @@ def reexec_if_code_changed():
         except (OSError, ValueError):
             queued_at = str(time.time())
     say("router code changed on disk; re-entering the queue on the new code (waited %.0fs so far)" % (time.time() - float(queued_at)))
-    try:
+    with suppress(Exception):
         lane_mark(False)
-    except Exception:
-        pass
     env = dict(os.environ, HEAVY_REEXEC_QUEUED_AT=queued_at, HEAVY_REEXEC_COUNT=str(count + 1))
-    if _INFRA_ATTEMPT["index"]:
+    if _INFRA_ATTEMPT.index or _INFRA_ATTEMPT.pin_notice_sent:
         env["HEAVY_INFRA_CONTEXT"] = infra_context()
     for stream in (sys.stdout, sys.stderr):
-        try:
+        with suppress(Exception):
             stream.flush()
-        except Exception:
-            pass
     original = sys.argv[0]
     script = os.path.join(DATA, "heavy.py") if CODE_DIR == DATA and os.path.realpath(original) == original else original
     reexec_heavy([sys.executable, script, *sys.argv[1:]], env)
@@ -1142,15 +1199,8 @@ _CFG_STAMP = {}
 
 
 def config_stamp():
-    out = {}
     path = site_routing_path()
-    for one in filter(None, (path, site_config.system().sibling(path))):
-        try:
-            st = os.stat(one)
-            out[one] = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            out[one] = None
-    return out
+    return {one: site_config.stamp_of(one) for one in filter(None, (path, site_config.system().sibling(path)))}
 
 
 def config_changed_since(stamp):
@@ -1231,10 +1281,10 @@ def job_project(root, cfg):
     """Resolve the configured project name, then origin, then the project folder."""
     key = job_repo_key(root)
     if key:
-        for name, spec in (cfg.get("capability_probes") or {}).items():
+        for name, spec in fleet.section(cfg, "capability_probes").items():
             if isinstance(spec, dict) and key in (spec.get("repos") or []):
                 return name
-        seeds = cfg.get("seeds") or {}
+        seeds = fleet.section(cfg, "seeds")
         if key in (seeds.get("repos") or []):
             for path in seeds.get("periodic_paths", []):
                 if job_repo_key(path) == key:
@@ -1255,7 +1305,7 @@ def gate_identity(env, cfg):
     if not slug:
         return {}
     repo = fleet_config.repo_key(slug.lower())
-    identity = {"repo": repo, "project": cfg.get("project_names", {}).get(repo, slug)}
+    identity = {"repo": repo, "project": fleet.section(cfg, "project_names").get(repo, slug)}
     number = env.get("HEAVY_GATE_PR", "")
     if re.fullmatch(r"[1-9][0-9]{0,9}", number):
         identity["pr"] = int(number)
@@ -1265,7 +1315,7 @@ def gate_identity(env, cfg):
 def record_outside_facts(rec, facts, say_line=True):
     """Copy the phase times and the machine facts of an outside end into the job record and print one line. Never
     raises."""
-    try:
+    with suppress(Exception):
         for name in ("machine", "cpu_model", "copy_in_s"):
             if facts.get(name) not in (None, ""):
                 rec[lk(name)] = facts[name]
@@ -1281,8 +1331,6 @@ def record_outside_facts(rec, facts, say_line=True):
         rec[lk("phases")] = phases
         if say_line:
             sys.stderr.write("[heavy] " + outside_plug() + " phases: %s\n" % ", ".join("%s %.1fs" % (k[:-2] if k.endswith("_s") else k, v) for k, v in phases.items()))
-    except Exception:
-        pass
 
 
 TEST_RESULTS_LOG = os.path.join(DATA, "test-results.jsonl")
@@ -1293,76 +1341,46 @@ def log_test_results(rec, results):
     if len(results) == 1 and results[0]["seconds"] is None:      # one file: the command's own run time
         results[0]["seconds"] = (rec.get("resources") or {}).get("wall_s")
     rows = test_results.records(results, job=rec.get("job"), attempt=rec.get("attempt"), host=rec.get("host"),
-                                load=rec.get("host_load1"), tree=(rec.get("tree") or {}).get("id"))
+                                load=rec.get("host_load1"), tree=(rec.get("tree") or {}).get("id"), platform=rec.get("platform"))
     rec["test_results"] = len(rows)
     try:
-        with open(TEST_RESULTS_LOG, "a") as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
-            stream.write("".join(json.dumps(row) + "\n" for row in rows))
+        locks.append(TEST_RESULTS_LOG, "".join(json.dumps(row) + "\n" for row in rows))
     except OSError as error:
         warn("test results not stored: %s" % type(error).__name__)
+
+def ciq_batch_finished(job, host, batch):
+    """A restarted queue cannot observe the original client connection closing."""
+    if batch and job and host and hasattr(ciq_client, "event"):
+        ciq_client.event("batch_finished", {"id": job, "pid": os.getpid(), "host": host, "merge_batch": batch},
+                         timeout=1.0)
+
 
 def log_job(rec):
     rec.update(_CALLER_IDENTITY, **agent_inplace.routed_fields(_INFRA_ATTEMPT))
     pending = _GATE_JOB.get("tree")
-    if pending is not None and "tree" not in rec and rec.get("job") == _GATE_JOB.get("job"):
+    if pending is not None and "tree" not in rec and rec.get("job") == _GATE_JOB.id:
         rec["tree"] = pending.result(wait=5)
+    evidence = rec.pop("_failure_evidence", (None, None, ()))
     results = rec.pop("_test_results", None)
     if results:
         log_test_results(rec, results)
     _REF_JOB["last_rec"] = dict(rec)                         # the proof line reads the job's last record
     _REF_JOB["last_results"] = results or []                 # the rerun hook reads the last attempt's files
-    if "attempt" in rec:
-        rec.setdefault("attempt_class", "success" if rec.get("exit") == 0 else "command")
-        rec.setdefault("attempt_reason", "completed" if rec.get("exit") == 0 else (rec.get("warning") or "command failed"))
-    if rec.get("disk_reroute") and not (rec.get("reason") or "").startswith("disk-reroute"):
-        rec["reason"] = rec["disk_reroute"] + "; " + (rec.get("reason") or "")
+    job_record.close_row(rec)
     os.makedirs(DATA, mode=0o700, exist_ok=True)
-    with open(LOG, "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        f.write(json.dumps(rec) + "\n")
-        fcntl.flock(f, fcntl.LOCK_UN)
+    locks.append(LOG, json.dumps(rec) + "\n")
+    if rec.get("exit"):
+        import failure_records
+        failure_records.record(DATA, rec, results or (), evidence)
     if rec.get("retrying"):
         return
     if rec.get("job") and not rec.get("dry"):
+        if rec.get("command_ended") is True:
+            ciq_batch_finished(rec["job"], rec.get("host"), rec.get("merge_batch"))
         attempt_terminal(rec["job"], rec.get("host"), rec)       # item 9: the caller reads the end of the attempt
-    try:
-        t = {"ts": rec.get("ts"), "job": rec.get("job"), "host": rec.get("host"), "kind": rec.get("kind"),
-             "project": rec.get("project"), "job_id": rec.get("job_id"), "worker": rec.get("worker"),
-             "class": rec.get("class"), "suite": rec.get("suite"), "preland": rec.get("preland"), "wait_s": rec.get("queued_s"), "run_s": rec.get("duration_s"),
-             "sync_s": rec.get("sync_s"), "exit": rec.get("exit"), "reason": rec.get("reason") or "",   # full reason, not cut
-             "busy": rec.get("busy"), "burst": rec.get("burst"), "busy_parts": rec.get("busy_parts"), "seed": rec.get("seed"),
-             "disk_need_gb": rec.get("disk_need_gb"), "disk_gb": rec.get("disk_gb"),
-             "cmd": (rec.get("cmd") or "")[:160], "task": rec.get("task"),
-             "expected_cost": rec.get("expected_cost"), "resources": rec.get("resources"),
-             "placement": rec.get("placement"), "placement_reason": rec.get("placement_reason")}
-        t.update(resource_kind=rec.get("resource_kind"), reservation_cpus=rec.get("reservation_cpus"),
-                 cpu_reservation_source=rec.get("cpu_reservation_source"))
-        if "command_family" in rec:
-            t["command_family"] = rec["command_family"]
-        for key in ("workload", "test_timeout_files", "execution_timeout", "mac_disk_profile", "merge_batch",
-                    # per test file outcome by host load (CIQ home_family_load)
-                    "test_files", "test_failed_files", "host_load_max", "host_ncpu", "host_overload",
-                    "cpu_mean", "cpu_mean_source",
-                    *command_timing.JOB_TIMING_FIELDS):
-            if key in rec:
-                t[key] = rec[key]
-        for key in map(lk, ("phases", "machine", "warm", "seed", "resources")):     # where the time of an outside run goes
-            if key in rec:
-                t[key] = rec[key]
-        for key in ("repo", "signature_family", "signature_task_shape", "signature_size", "peak_reservation_cpus", "peak_reservation_source",
-                    "peak_reservation_samples", "cpu_family_p90", "cpu_family_p90_pooled", "vitest_workers", "timing_sensitive", "tiny", "short", "short_kind",     # peak model and short lane
-                    "mem_ask_gb", "mem_ask_source", "mem_ask_samples"):                                  # memory ask
-            if key in rec:
-                t[key] = rec[key]
-        if 'signature_repo' in rec:
-            t['repo'] = rec['signature_repo']  # preserve learned peak cohorts, separate from display attribution
-        with open(TIMING_LOG, "a") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            f.write(json.dumps(t) + "\n")
-            fcntl.flock(f, fcntl.LOCK_UN)
-    except Exception:
-        pass
+    with suppress(Exception):
+        t = job_record.timing_row(rec, outside_plug())
+        locks.append(TIMING_LOG, json.dumps(t) + "\n")
 
 
 # Caller hosts. Each copy on a mini records the caller host that owns it (.heavy/owner_host); cleanup.py
@@ -1370,17 +1388,17 @@ def log_job(rec):
 
 
 def is_mac():
-    """True on macOS. The Pro lane (local admission: sysctl, vm_stat, iostat, mach CPU ticks, APFS cp -c,
+    """True on macOS. The caller lane (local admission: sysctl, vm_stat, iostat, mach CPU ticks, APFS cp -c,
     /opt/homebrew) exists only on a macOS caller; on a Linux caller it is off and those calls are not made."""
     return sys.platform == "darwin"
 
 
 def apply_platform(cfg):
-    """On a caller host that is not macOS, the Pro lane, its copies and the local fallback are off,
+    """On a caller host that is not macOS, the caller lane, its copies and the local fallback are off,
     whatever the config says (the jobs go to the minis or an outside runner; an explicit --local still runs here)."""
     if is_mac():
         return cfg
-    lane = dict(cfg.get("local_lane") if isinstance(cfg.get("local_lane"), dict) else {}, enabled=False)
+    lane = dict(fleet.section(cfg, "local_lane"), enabled=False)
     if isinstance(lane.get("copies"), dict):
         lane["copies"] = dict(lane["copies"], enabled=False)
     cfg["local_lane"] = lane
@@ -1395,8 +1413,7 @@ def caller_name(cfg=None):
     if name:
         return name
     host = socket.gethostname().split(".")[0].lower()
-    hosts = ((cfg or {}).get("callers") or {}).get("hosts") if isinstance((cfg or {}).get("callers"), dict) else None
-    for cname, entry in (hosts or {}).items():
+    for cname, entry in fleet.section(fleet.section(cfg or {}, "callers"), "hosts").items():
         if isinstance(entry, dict) and host in [str(h).split(".")[0].lower() for h in entry.get("hostnames") or []]:
             return cname
     return (LEGACY_OWNER if sys.platform == "darwin" else None) or host or "unknown"
@@ -1411,26 +1428,19 @@ def caller_copy_argv(argv, cfg):
 
 def apply_caller_overlay(cfg):
     """Merge this caller host's entry (callers.hosts.<name>) and its host exclusions into the config."""
-    callers = cfg.get("callers")
-    if not isinstance(callers, dict):
+    if not isinstance(cfg.get("callers"), dict):
         return cfg
     name = caller_name(cfg)
-    entry = (callers.get("hosts") or {}).get(name) if isinstance(callers.get("hosts"), dict) else None
-    if isinstance(entry, dict) and isinstance(entry.get("set"), dict):
+    entry = fleet.caller(cfg, name)
+    if isinstance(entry.get("set"), dict):
         _deep_merge(cfg, json.loads(json.dumps(entry["set"])))
-    own_ip = entry.get("tailscale_ip") if isinstance(entry, dict) else None
-    never = list(dict.fromkeys(cfg.get("never_use_hosts") or []))
-    for mname in (entry.get("never_use_hosts_add") or []) if isinstance(entry, dict) else []:
-        if mname not in never:          # hosts this caller has no access to (e.g. guest machines)
-            never.append(mname)
+    own_ip = entry.get("tailscale_ip")
+    never = list(dict.fromkeys([*(cfg.get("never_use_hosts") or []), *(entry.get("never_use_hosts_add") or [])]))
     # A caller entry with "self_host_ok": true may send jobs to its own host over ssh
     # (the agents run as one user; the job host is another user on the same machine).
-    self_ok = isinstance(entry, dict) and entry.get("self_host_ok") is True
-    for mname, machine in (cfg.get("machines") or {}).items():
-        if self_ok:
-            break
-        if mname not in never and (mname == name or (own_ip and isinstance(machine, dict) and machine.get("tailscale_ip") == own_ip)):
-            never.append(mname)
+    if entry.get("self_host_ok") is not True:
+        never += [mname for mname in fleet.section(cfg, "machines") if mname not in never
+                  and (mname == name or (own_ip and fleet.machine(cfg, mname).get("tailscale_ip") == own_ip))]
     if never != list(cfg.get("never_use_hosts") or []):
         cfg["never_use_hosts"] = never
     cfg["_caller"] = name
@@ -1439,10 +1449,8 @@ def apply_caller_overlay(cfg):
 
 def caller_ips(cfg):
     """The Tailscale IPs of the caller hosts (this host first) for the e2e services relay allow-list."""
-    hosts = (cfg.get("callers") or {}).get("hosts") if isinstance(cfg.get("callers"), dict) else None
-    hosts = hosts if isinstance(hosts, dict) else {}
-    own = hosts.get(caller_name(cfg)) or {}
-    found = [own.get("tailscale_ip") if isinstance(own, dict) else None]
+    hosts = fleet.section(fleet.section(cfg, "callers"), "hosts")
+    found = [fleet.caller(cfg, caller_name(cfg)).get("tailscale_ip")]
     found += [entry.get("tailscale_ip") for _, entry in sorted(hosts.items()) if isinstance(entry, dict)]
     out = []
     for ip in found:
@@ -1454,11 +1462,6 @@ def caller_ips(cfg):
 RUNNER_SITE_MARK = "SITE = {}  # Site values embedded by push_runner."
 
 
-def runner_site():
-    """The site values of the remote runner, as the source line that replaces RUNNER_SITE_MARK."""
-    return "SITE = " + repr(site_config.remote_subset())
-
-
 def runner_source(path=None):
     with open(path or REMOTE_SCRIPT) as source:
         body = node_heap.embed_node_heap(source.read())
@@ -1466,11 +1469,11 @@ def runner_source(path=None):
         marker = 'if "heavy_home" not in globals():'
         body = body.replace(marker, source.read() + "\n" + marker, 1)
     body = gate_admission.embed_gate_admission(copy_stage.embed_copy_stage(nested_heavy.embed_nested_heavy(body)))
-    return job_scope.embed_job_scope(mirror_cache.embed_mirror_cache(command_timing.embed_command_timing(body)))
+    return cleanup_pass.embed_cleanup_pass(job_scope.embed_job_scope(mirror_cache.embed_mirror_cache(command_timing.embed_command_timing(body))))
 
 
 def runner_source_and_site(path=None):
-    return runner_source(path), runner_site()
+    return runner_source(path), "SITE = " + repr(site_config.remote_subset())
 
 
 def runner_version():
@@ -1668,14 +1671,6 @@ class Backend(object):
         raise NotImplementedError
     def run(self, header, manifest):  # stream output, -> exit code
         raise NotImplementedError
-    def emit_console(self):
-        try:
-            with open(self.console_path, "rb") as source:
-                shutil.copyfileobj(source, sys.stdout.buffer, 1024 * 1024)
-            sys.stdout.buffer.flush()
-        except FileNotFoundError:
-            pass
-
     @functools.cached_property
     def copy_policy(self):
         return copy_hygiene_policy(self.cfg)
@@ -1741,8 +1736,43 @@ class Backend(object):
     def pull(self, wt_name, rel, root):
         raise NotImplementedError
 
+    def _seed_input(self, sources, files, root, *, include_job_id=False):
+        payload = {"sources": sorted(set(sources)), "root": root, "owner_host": caller_name(self.cfg),
+                   "max_conc": SEED_MAX_CONCURRENT, "stale_s": SEED_STALE_LOCK_S, "lock_wait_s": SEED_LOCK_WAIT_S,
+                   "nice": SEED_NICE, "generated_dirs": SEED_GENERATED_DIRS}
+        if include_job_id:
+            payload["job_id"] = getattr(self, "storage_job", None)
+        man = b"\0".join(x.encode("utf-8", "surrogateescape") for x in files)
+        return json.dumps(payload).encode() + b"\n" + man
+
+    @staticmethod
+    def _parse_seed_result(result, exit_label):
+        try:
+            out = json.loads(result.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        except Exception:
+            raise RuntimeError("seed: no result (%s %d): %s" % (
+                exit_label, result.returncode, result.stderr.decode("utf-8", "replace").strip()[-300:]))
+        return out if out.get("seeded") else None
+
+    @staticmethod
+    def _write_files_from(root, files):
+        fd, lst = tempfile.mkstemp(prefix="cr-files-")
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(b"\0".join(x.encode("utf-8", "surrogateescape") for x in files
+                                    if not x.endswith("/") and not os.path.islink(os.path.join(root, x))))
+        return lst
+
+    def _pull_changed_data(self, data, rsync_args, root):
+        files = [x for x in data.split(b"\0") if x and copyback_phase_matches(self, x)]
+        if not files:
+            return 0
+        with tempfile.NamedTemporaryFile(prefix="cr-back-", delete=True) as lst:
+            lst.write(b"\0".join(files) + b"\0")
+            lst.flush()
+            return copyback_rsync(self, ["--from0", "--files-from=" + lst.name, *rsync_args(), root + "/"], root)
+
     def storage(self, job_id, **details):
-        machine = self.cfg.get("machines", {}).get(self.name, {})
+        machine = fleet.machine(self.cfg, self.name)
         setting = gate_storage_rule(machine)
         if details.get("action") == "reserve" and machine.get("storage_budget"):
             details["mac_disk_need_gib"] = candidate_disk_need(self.name, self.cfg, job_disk_need(self.cfg))
@@ -1752,7 +1782,7 @@ class Backend(object):
             if self.base != setting["base_dir"]:
                 raise StorageReserveError("gate_storage_wrong_disk", "gate reservation requires the internal disk")
             details["gate_min_free_gib"] = setting["min_free_gb"] + job_disk_need(self.cfg)
-            _GATE_JOB.setdefault("storage_base_dirs", {})[self.name] = self.base
+            _GATE_JOB.note_host("storage_base_dirs", self.name, self.base)
             queue_note("gate storage host=%s base=%s" % (self.name, self.base), {})
         request = json.dumps(dict(details, job=job_id))
         command = self.remote_command("storage")
@@ -1787,22 +1817,24 @@ class Backend(object):
             raise RuntimeError("storage acknowledgement failed on %s" % self.name)
         if details.get("action") == "reserve":
             self.storage_job = job_id
+            self.reserve_reply = json.loads(result.stdout)
+            return self.reserve_reply
         return json.loads(result.stdout)
 
 
-MAC_FAMILY_FALLBACK_GIB = 5  # Rule R071: unknown and copy-in-heavy families.
+MAC_FAMILY_FALLBACK_GIB = 5  # unknown and copy-in-heavy families.
 
 
 def mac_write_allowance_default(cfg):
-    cleanup = cfg.get("cleanup", {})
+    cleanup = fleet.section(cfg, "cleanup")
     if cleanup.get("mac_job_family_allowance_enabled"):
         return MAC_FAMILY_FALLBACK_GIB
     return float(cleanup.get("mac_job_write_gib", 5))
 
 
 def storage_pressure_policy(name, cfg):
-    machine = cfg.get("machines", {}).get(name, {})
-    cleanup = cfg.get("cleanup", {})
+    machine = fleet.machine(cfg, name)
+    cleanup = fleet.section(cfg, "cleanup")
     if not cleanup.get("host_pressure_enabled"):
         return {}
     gate = gate_cfg(cfg)
@@ -1855,14 +1887,22 @@ class SSHBackend(Backend):
     def ssh_options(self):
         normal = int(self.cfg.get("ssh_connect_timeout_s", 4))
         t = str(max(normal, 15) if last_probe_pressure(self.name, self.cfg) else normal)
-        return ["-F", SSH_CONFIG] + list(self.m.get("ssh_opts", [])) + [
+        return ["-F", ssh_config_file(self.host)] + list(self.m.get("ssh_opts", [])) + [
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=" + t,
             "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
 
-    def ssh_base(self, mux=True):
-        settings = self.cfg.get("ssh_transport", {})
+    def ssh_base(self):
+        settings = fleet.section(self.cfg, "ssh_transport")
         return [sys.executable, os.path.join(os.path.dirname(os.path.realpath(__file__)), "ssh_transport.py"),
                 self.host, json.dumps(self.ssh_options()), json.dumps(settings), "--"]
+
+    def _ssh_e(self):
+        return " ".join(shlex.quote(arg) for arg in self.ssh_base())
+
+    @staticmethod
+    def _error_detail(error, fallback_type=True):
+        detail = getattr(error, "stderr", None) or str(error) or (type(error).__name__ if fallback_type else "")
+        return detail.decode("utf-8", "replace") if isinstance(detail, bytes) else str(detail)
 
     @property
     def host(self):
@@ -1875,69 +1915,86 @@ class SSHBackend(Backend):
     def base(self):
         return self.m.get("base_dir", "compute-router.noindex")
 
+    def hold_fields(self, header):
+        """Request keys that let a runner hold a start or status reply until the job changes, and send the end-of-job
+        reads with the finished reply. A runner without them ignores both and the client polls each second. The hold
+        ends by the long-job limit, so the limit fires no later than with the poll, and at the execution phase when the
+        gate start is reported."""
+        wait_s, watch = min(REMOTE_HOLD_S, header.get("lease_s", math.inf) / 3), getattr(self, "long_watch", None)
+        if getattr(watch, "rule", None) and not watch.fired:
+            wait_s = max(0.0, min(wait_s, watch.rule["max_run_s"] - watch.command_s))
+        fields = dict(wait_s=wait_s, collect={"disk_probe": disk_probe_command(self.name, self.cfg)})
+        return dict(fields, wake_phase="execution") if header.get("report_gate_start") else fields
+
+    def end_resources(self, job_id):
+        """The job's resource record: from the finished reply when the runner sent it, else one more SSH read."""
+        observed = (getattr(self, "end_reply", None) or {}).get("resources")
+        if observed is None:
+            try:
+                result = self._ssh("cat %s" % shlex.quote(self.base + "/results/" + job_id + ".resources.json"), timeout=10)
+                observed = json.loads(result.stdout) if result.returncode == 0 else None
+            except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+                return None
+        return observed if isinstance(observed, dict) and positive(observed.get("cpu")) is not None else None
+
     def _ssh(self, remote_cmd, timeout=20, mux=True, lane=None, **kw):
         if lane == "probe" and (not mux or self.name == LEGACY_OWNER):
-            command = [ssh_transport.SSH, "-o", "ControlMaster=no", "-o", "ControlPath=none"] + self.ssh_options()
-        elif lane == "probe":
-            command = self.ssh_base(mux=mux)
-            settings = json.loads(command[4])
-            command[4] = json.dumps(dict(settings, lane=lane, operation_timeout_s=max(.1, timeout - 1),
-                                         max_sessions=int(settings.get('lane_max_sessions', 4))))
-        else:
-            settings = self.cfg.get("ssh_transport", {})
-            if lane:
-                settings = dict(settings, lane=lane, max_sessions=int(settings.get("lane_max_sessions", 4)))
-            return ssh_transport.capture(self.host, self.ssh_options(), settings, remote_cmd, run_capture, timeout, **kw)
-        return run_capture(command + [self.host, remote_cmd], timeout=timeout, text=True, **kw)
+            command = [ssh_transport.SSH, "-o", "ControlMaster=no", "-o", "ControlPath=none", *self.ssh_options()]
+            return run_capture(command + [self.host, remote_cmd], timeout=timeout, text=True, **kw)
+        settings = fleet.section(self.cfg, "ssh_transport")
+        if lane:
+            settings = dict(settings, lane=lane,
+                            max_sessions=LANE_SESSIONS.get(lane, int(settings.get("lane_max_sessions", 4))))
+        return ssh_transport.capture(self.host, self.ssh_options(), settings, remote_cmd, run_capture, timeout, **kw)
 
     def _startup_ssh(self, remote_cmd, operation, timeout, **kw):
         started = time.monotonic()
         deadline = started + timeout
-        preauth = False
-        attempts = len(SSH_PREAUTH_BACKOFF_S) + 1
-        for attempt in range(1, attempts + 1):
+        if self.name == LEGACY_OWNER and operation in ("prepare-runner", "host-pressure-watch", "storage-reserve"):
+            kw["lane"] = "probe"
+        tried = []
+
+        def attempt(number):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                break
+                tried.append((number, tried[-1][1]))
+                return retry.Finished(tried[-1][1])
             try:
-                lane = "probe" if self.name == LEGACY_OWNER and operation in (
-                    "prepare-runner", "host-pressure-watch", "storage-reserve") else None
-                if lane:
-                    kw["lane"] = lane
-                result = self._ssh(remote_cmd, timeout=min(timeout / 3, remaining), mux=attempt == 1, **kw)
+                result = self._ssh(remote_cmd, timeout=min(timeout / 3, remaining), mux=number == 1, **kw)
             except subprocess.TimeoutExpired:
-                reason, transient, preauth = "timeout", True, False
-                code = "ssh_timeout"
-            else:
-                if result.returncode == 0:
-                    if attempt > 1:
-                        queue_note("ssh startup recovered host=%s operation=%s attempts=%d" %
-                                   (self.name, operation, attempt), {})
-                    return result
-                reason = "ssh exit %d" % result.returncode
-                code = "ssh_exit_%d" % result.returncode
-                stderr = result.stderr if isinstance(result.stderr, str) else (result.stderr or b"").decode("utf-8", "replace")
-                if operation == "storage-reserve":
-                    if result.returncode == 1 or "HEAVY_GATE_STORAGE_FLOOR" in stderr:
-                        return result
-                    reason += ": " + retry_stderr(stderr)
-                preauth = result.returncode == 255 and _ssh_preauth_refused(stderr)
-                transient = result.returncode == 255 and (_disk_transient_ssh_error(stderr) or preauth)
-                if preauth:
-                    reason += " (refused before auth)"
-                    code = "ssh_preauth_refused"
-            remaining = deadline - time.monotonic()
-            if not transient or attempt == attempts or remaining <= 0:
-                break
+                tried.append((number, ("timeout", "ssh_timeout", False)))
+                return retry.Transient(tried[-1][1])
+            if result.returncode == 0:
+                if number > 1:
+                    queue_note("ssh startup recovered host=%s operation=%s attempts=%d" % (self.name, operation, number), {})
+                return retry.Finished(result)
+            reason, code = "ssh exit %d" % result.returncode, "ssh_exit_%d" % result.returncode
+            stderr = result.stderr if isinstance(result.stderr, str) else (result.stderr or b"").decode("utf-8", "replace")
+            if operation == "storage-reserve":
+                if result.returncode == 1 or "HEAVY_GATE_STORAGE_FLOOR" in stderr:
+                    return retry.Finished(result)
+                reason += ": " + retry_stderr(stderr)
+            preauth = result.returncode == 255 and _ssh_preauth_refused(stderr)
             if preauth:
-                delay = min(SSH_PREAUTH_BACKOFF_S[attempt - 1] + random.uniform(0, 1), remaining)
-            else:
-                delay = min(0.5 * attempt, remaining)
-            queue_note("ssh startup retry host=%s operation=%s attempt=%d/%d reason=%s backoff=%.1fs" %
-                       (self.name, operation, attempt + 1, attempts, reason, delay), {})
-            time.sleep(delay)
+                reason, code = reason + " (refused before auth)", "ssh_preauth_refused"
+            tried.append((number, (reason, code, preauth)))
+            transient = result.returncode == 255 and (_disk_transient_ssh_error(stderr) or preauth)
+            return retry.Transient(tried[-1][1]) if transient else retry.Finished(tried[-1][1])
+
+        def pause(number, failure):
+            reason, _, preauth = failure
+            delay = (SSH_PREAUTH_BACKOFF if preauth else SSH_BACKOFF).pause(number, deadline - time.monotonic())
+            if delay is not None:
+                queue_note("ssh startup retry host=%s operation=%s attempt=%d/%d reason=%s backoff=%.1fs" %
+                           (self.name, operation, number + 1, SSH_BACKOFF.attempts, reason, delay), {})
+            return delay
+
+        outcome = retry.retry(attempt, pause)
+        if not isinstance(outcome.value, tuple):
+            return outcome.value
+        reason, code, _ = outcome.value
         message = "%s on %s failed after %d attempts in %.1fs (budget %.1fs): %s" % (
-            operation, self.name, attempt, time.monotonic() - started, timeout, reason)
+            operation, self.name, tried[-1][0], time.monotonic() - started, timeout, reason)
         queue_note("ssh startup failed host=%s operation=%s: %s" % (self.name, operation, message), {})
         if operation == "storage-reserve":
             raise StorageReserveError(code, message, "ssh startup: " + reason)
@@ -1965,7 +2022,8 @@ class SSHBackend(Backend):
                 if caps:
                     request = {"scope": capability_cache_scope(), "probes": {k: v["cmd"] for k, v in caps.items()}}
                     prefix += "CR_CAP_PROBES=%s " % shlex.quote(json.dumps(request))
-                use_mux = attempt == 0 and not ssh_transport.is_open(self.host, self.ssh_options(), "probe")
+                use_mux = (attempt == 0 and not isinstance(self, LocalBackend)
+                           and not ssh_transport.is_open(self.host, self.ssh_options(), "probe"))
                 r = self._ssh("%s%s 2>/dev/null || echo '{\"runner\":\"none\"}'" % (prefix, self.remote_command("probe")),
                               timeout=min(remaining, 6.0), mux=use_mux, lane="probe")
             except (OSError, subprocess.SubprocessError):
@@ -1994,10 +2052,8 @@ class SSHBackend(Backend):
                 and not p.get("pressure_watch")):
             remaining = deadline - time.monotonic()
             if remaining > 0:
-                try:
+                with suppress(SSH_FAULTS):
                     self.start_pressure_watch(timeout=remaining)
-                except SSH_FAULTS:
-                    pass
         p["cpu_ps"] = p.get("cpu_busy")
         p["cpu_busy"] = p.get("cpu_now")
         return p
@@ -2006,20 +2062,12 @@ class SSHBackend(Backend):
         """New copy (or extra same-worktree copy) only: APFS-clone (cp -cR) the most recently used copy on this mini
         whose .heavy/source is a worktree of the same repo, then drop every file of the clone that is not in this
         job's file list (node_modules kept: the runner checks its .heavy-hash). -> dict or None (not seeded)."""
-        lock_wait_s = SEED_LOCK_WAIT_S
-        hdr = json.dumps({"sources": sorted(set(sources)), "root": root, "owner_host": caller_name(self.cfg), "job_id": getattr(self, "storage_job", None), "max_conc": SEED_MAX_CONCURRENT,
-                          "stale_s": SEED_STALE_LOCK_S, "lock_wait_s": lock_wait_s, "nice": SEED_NICE,
-                          "generated_dirs": SEED_GENERATED_DIRS}).encode()
-        man = b"\0".join(x.encode("utf-8", "surrogateescape") for x in files)
-        say("seeding on %s (waits <= %ds for a seed slot)" % (self.name, lock_wait_s))
+        say("seeding on %s (waits <= %ds for a seed slot)" % (self.name, SEED_LOCK_WAIT_S))
         command = shlex.join(["/usr/bin/python3", "-B", "-c", SEED_PY, self.base, wt_name, self.runner_path])
         r = run_capture(self.ssh_base() + [self.host, command],
-            input=hdr + b"\n" + man, timeout=lock_wait_s + SEED_CLONE_BUDGET_S)
-        try:
-            out = json.loads(r.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
-        except Exception:
-            raise RuntimeError("seed: no result (ssh exit %d): %s" % (r.returncode, r.stderr.decode("utf-8", "replace").strip()[-300:]))
-        return out if out.get("seeded") else None
+                        input=self._seed_input(sources, files, root, include_job_id=True),
+                        timeout=SEED_LOCK_WAIT_S + SEED_CLONE_BUDGET_S)
+        return self._parse_seed_result(r, "ssh exit")
 
     def sync_git(self, root, dest):
         if not os.path.lexists(os.path.join(root, ".git")):
@@ -2093,54 +2141,50 @@ class SSHBackend(Backend):
                     break
             return self.sync_git_index(root, dest, head, git)
         except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as error:
-            detail = getattr(error, "stderr", None) or str(error) or type(error).__name__
-            if isinstance(detail, bytes):
-                detail = detail.decode("utf-8", "replace")
-            detail = " ".join(detail.split())[-400:]
+            detail = " ".join(self._error_detail(error).split())[-400:]
             warn("git metadata sync skipped on %s: %s" % (self.name, detail))
 
     def stage_pinned_git(self, root, wt_name, head, comparison_refs=None, *, job_history=None):
         """Stage private Git history, including HEAD objects when a comparison has no seed."""
-        from git_seed_common import pinned_history, shallow_job_history
+        from git_seed_common import (check_partial_clone_objects, is_partial_clone, is_promisor_error,
+                                     partial_clone_detail, pinned_history, shallow_job_history)
 
         seed = getattr(self, "last_git_seed", None) or {}
         borrowed = seed.get("hit") and seed.get("commit") == head[:12]
         if job_history is None and not borrowed and not comparison_refs:
             raise RuntimeError("pinned Git state needs a verified host mirror")
+        check_partial_clone_objects(root, head, comparison_refs or ({"base": job_history[0]} if job_history and job_history[0] else None))
         env = git_copy_env()
         def git(*args, timeout=120, check=True, **kwargs):
             return subprocess.run(self.copy_argv(["git", "-C", root, *args]), env=env,
                                   check=check, capture_output=True, timeout=timeout, **kwargs)
 
         try:
+            never_sync = fleet.section(self.cfg, "sync").get("never_sync_globs", ())
             if job_history is None:
-                history, objects = pinned_history(
-                    head, git, comparison_refs, borrowed_head=borrowed,
-                    never_sync=(self.cfg.get("sync") or {}).get("never_sync_globs", ()))
+                history, objects = pinned_history(head, git, comparison_refs, borrowed_head=borrowed, never_sync=never_sync)
                 request = dict(commit=head, pinned=True, **history)
-                if borrowed:
-                    request["mirror"] = seed["mirror"] + ".git"
                 pack_name = "git-history.pack"
             else:
                 base, job = job_history
-                history, objects = shallow_job_history(
-                    head, base, git, borrowed, (self.cfg.get("sync") or {}).get("never_sync_globs", []))
+                history, objects = shallow_job_history(head, base, git, borrowed, list(never_sync))
                 request = dict(commit=head, job_history=dict(base=base, pack=bool(objects), **history))
-                if borrowed:
-                    request["mirror"] = seed["mirror"] + ".git"
-                if not objects:
-                    say("Git copy history: 0 pack bytes (seeded HEAD and base)")
-                    return request
                 pack_name = "git-history-%s.pack" % job
+            if borrowed:
+                request["mirror"] = seed["mirror"] + ".git"
+            if job_history is not None and not objects:
+                say("Git copy history: 0 pack bytes (seeded HEAD and base)")
+                return request
             with tempfile.TemporaryDirectory(prefix="cr-pinned-git-") as temp:
                 pack = os.path.join(temp, pack_name)
-                with open(pack, "wb") as stream:
-                    subprocess.run(self.copy_argv(["git", "-C", root, "pack-objects", "-q", "--stdout"]),
-                                   env=env, check=True, timeout=300, stdout=stream, stderr=subprocess.PIPE,
-                                   input=b"\n".join(objects) + b"\n")
+                self._write_git_pack(root, env, objects, pack, 300)
                 pack_bytes = os.path.getsize(pack)
                 if pack_bytes > GIT_BUNDLE_MAX_BYTES:
-                    raise ValueError("pinned history pack exceeds %d bytes" % GIT_BUNDLE_MAX_BYTES)
+                    raise NeverSyncRefused(
+                        "git_history_too_large",
+                        "pinned Git history pack exceeds %d MiB for %s; set origin to a mirrored repository or narrow the branch history before retrying"
+                        % (GIT_BUNDLE_MAX_BYTES // (1024 * 1024), root),
+                    )
                 self.ship_git_history(pack, wt_name, pack_bytes)
                 if job_history is not None:
                     say("Git copy history: %d pack bytes" % pack_bytes)
@@ -2149,9 +2193,9 @@ class SSHBackend(Backend):
         except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as error:
             if not comparison_refs and isinstance(error, RuntimeError):
                 raise
-            detail = getattr(error, "stderr", None) or str(error)
-            if isinstance(detail, bytes):
-                detail = detail.decode("utf-8", "replace")
+            detail = self._error_detail(error, fallback_type=False)
+            if is_promisor_error(detail) and ("promisor" in detail.lower() or is_partial_clone(root)):
+                raise NeverSyncRefused("git_partial_clone", partial_clone_detail(root)) from error
             if comparison_refs:
                 names = ", ".join(name.removeprefix("refs/remotes/") for name in comparison_refs)
                 raise RemoteRefRefused("git_base_unavailable",
@@ -2159,16 +2203,20 @@ class SSHBackend(Backend):
             raise RuntimeError("could not stage pinned Git history: " + detail[-300:]) from error
         return request
 
-    def ship_git_history(self, pack, wt_name, pack_bytes):
-        directory = "%s/wt/%s/.heavy" % (self.base, wt_name)
-        ssh_e = " ".join(shlex.quote(arg) for arg in self.ssh_base())
-        cmd = [RSYNC, "-W", "--info=progress2", "--timeout=" + str(rsync_io_timeout(self.cfg)),
-               self.copy_in_rsync_path(directory, protect=True),
-               "-e", ssh_e, pack, remote_spec(self.host, directory + "/")]
+    def _write_git_pack(self, src, env, objects, pack_path, timeout):
+        payload = b"\n".join(o if isinstance(o, bytes) else o.encode() for o in objects) + b"\n"
+        with open(pack_path, "wb") as stream:
+            subprocess.run(self.copy_argv(["git", "-C", src, "pack-objects", "-q", "--stdout"]), env=env, check=True,
+                           timeout=timeout, input=payload, stdout=stream, stderr=subprocess.PIPE)
+
+    def _ship_pack(self, pack_path, remote_dir, remote_dest, pack_mb, seeds, *,
+                   protect=False, say_label=None, error_prefix="pack transfer failed", record_since=None):
+        cmd = [RSYNC, "-W", "--info=progress2", "--timeout=" + str(rsync_io_timeout(self.cfg)), "-e", self._ssh_e(),
+               self.copy_in_rsync_path(remote_dir, protect=protect), pack_path, remote_spec(self.host, remote_dest)]
         cmd = self.copy_argv(cmd)
-        seeds = seeds_cfg(self.cfg)
-        pack_mb = pack_bytes / 1e6
         needs_slot = pack_mb > seeds["slot_free_mb"]
+        if needs_slot and say_label:
+            say("%s: shipping %.0f MB of objects to %s (copy-in slot)" % (say_label, pack_mb, self.name))
         slot = sync_slot(self.name, self.cfg, max_wait=seeds["pack_slot_wait_s"]) if needs_slot else nullcontext()
         slot_started = time.monotonic()
         with slot:
@@ -2177,10 +2225,16 @@ class SSHBackend(Backend):
                 self.add_copy_in_phases({"lock_wait_s": started - slot_started})
             result = self.copy_in_rsync(cmd)
             if result.returncode:
-                raise RuntimeError("pinned Git history transfer failed (%d): %s" %
-                                   (result.returncode, result.stderr.strip()[-300:]))
-            record_copy_in(self.name, max(0.1, time.monotonic() - started), pack_mb,
-                           adaptive_total_cap(self.cfg.get("sync") or {}, note=False))
+                raise RuntimeError("%s (%d): %s" % (error_prefix, result.returncode, result.stderr.strip()[-300:]))
+        if record_since is not None:
+            elapsed = (time.time() - record_since) if record_since else (time.monotonic() - started)
+            record_copy_in(self.name, max(0.1, elapsed), pack_mb,
+                           adaptive_total_cap(fleet.section(self.cfg, "sync"), note=False))
+
+    def ship_git_history(self, pack, wt_name, pack_bytes):
+        directory = "%s/wt/%s/.heavy" % (self.base, wt_name)
+        self._ship_pack(pack, directory, directory + "/", pack_bytes / 1e6, seeds_cfg(self.cfg),
+                        protect=True, error_prefix="pinned Git history transfer failed", record_since=0)
 
     def sync_git_index(self, root, dest, head, git):
         entries = git("ls-files", "--stage", "-z").stdout
@@ -2219,6 +2273,113 @@ class SSHBackend(Backend):
             warn("cheap-worktree on %s refused the checkout (exit %s). Used the existing seed." %
                  (self.name, record.get("exit")))
 
+    def _seed_base(self, key, sha, seeds):
+        return {"key": key, "sha": sha, "job": "%s-%d" % (_GATE_JOB.id or "job", os.getpid()),
+                "lock_wait_s": seeds["lock_wait_s"], "copy_policy_protocol": 1,
+                "commit_git": bool(getattr(self, "commit_git", None))}
+
+    def _seed_rpc(self, command, base, request, timeout, steps, *, remote_ref=False):
+        t_call = time.time()
+        action = request.get("action") or command
+        r = self._ssh(self.remote_command(command), timeout=timeout, input=json.dumps(dict(base, **request)))
+        if remote_ref:
+            if r.returncode:
+                detail = "remote-ref %s failed (ssh %d): %s" % (action, r.returncode, " ".join(r.stderr.split())[-300:])
+                if r.returncode != 255:
+                    if request.get("cheap_worktree"):
+                        raise RemoteRefRefused("cheap_worktree_seed_failed", detail)
+                    if (request.get("overlay") or {}).get("shared_lower"):
+                        raise RemoteRefRefused("shared_lower_failed", detail)
+                raise RuntimeError(detail)
+            try:
+                answer = json.loads(r.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                raise RuntimeError("remote-ref %s: no answer from %s" % (action, self.name))
+        else:
+            check_seed_reply(r, action, _ssh_banner_timeout)
+            answer = json.loads(r.stdout.strip().splitlines()[-1])
+        steps[action] = round(time.time() - t_call, 1)
+        if not remote_ref and answer.get("lock_wait_s"):
+            steps[action + "_lock"] = answer["lock_wait_s"]
+        phases = answer.get("copy_in_phases")
+        if isinstance(phases, dict):
+            self.add_copy_in_phases(phases)
+        return answer
+
+    def _ensure_mirror_commit(self, src, sha, root_tree, sources, base, seeds, env, info, steps, git, *, remote_ref=False):
+        ensured = self._seed_rpc("git-seed", base, {"action": "ensure"}, 120, steps, remote_ref=remote_ref)
+        if ensured.get("status") == "present":
+            return "present"
+        try:
+            # the commit plus every tree and blob of ITS tree (not the history): the mirror is shallow-grafted
+            tree_id = root_tree or git("rev-parse", "--verify", sha + "^{tree}").stdout.decode().strip()
+            objects = [sha, tree_id] + sorted({
+                entry.split(b" ")[2].split(b"\t")[0].decode("ascii")
+                for entry in git("ls-tree", "-r", "-t", "-z", sha, timeout=300).stdout.split(b"\0")
+                if entry and b"\t" in entry and not entry.startswith(b"160000 ")
+            })
+        except (OSError, subprocess.SubprocessError) as error:
+            if remote_ref:
+                raise RemoteRefRefused("object_unavailable", "git ls-tree %s failed in the caller's object store (%s)" % (sha[:12], type(error).__name__))
+            raise
+        ensured = self._seed_rpc("git-seed", base, {"action": "ensure", "objects": objects,
+                                                    "sources": sources() if callable(sources) else list(sources or [])},
+                                 seeds["ensure_timeout_s"], steps, remote_ref=remote_ref)
+        missing = ensured.get("missing") or []
+        if not remote_ref:
+            info["imported_from"] = ensured.get("imported_from")
+        mode = "pack" if missing else "import"
+        if missing:
+            t_pack = time.time()
+            with tempfile.NamedTemporaryFile(prefix="cr-rr-" if remote_ref else "cr-seed-", suffix=".pack", delete=False) as handle:
+                pack_path = handle.name
+            try:
+                try:
+                    self._write_git_pack(src, env, missing, pack_path, seeds["pack_timeout_s"])
+                except (OSError, subprocess.SubprocessError) as error:
+                    if not remote_ref:
+                        raise
+                    if isinstance(error, subprocess.CalledProcessError):
+                        detail = "git pack-objects failed: %d objects of %s, some not in the caller's object store (%s)" % (
+                            len(missing), sha[:12], " ".join((error.stderr or b"").decode("utf-8", "replace").split())[-200:])
+                    else:
+                        detail = "git pack-objects failed (%s)" % type(error).__name__
+                    raise RemoteRefRefused("object_unavailable", detail)
+                pack_mb = os.path.getsize(pack_path) / 1e6
+                info.update(pack_mb=round(pack_mb, 1), pack_objects=len(missing))
+                if pack_mb > seeds["max_pack_mb"]:
+                    msg = "pack %.0f MB exceeds seeds.max_pack_mb %s" % (pack_mb, seeds["max_pack_mb"])
+                    raise RemoteRefRefused("pack_too_large", msg) if remote_ref else ValueError(msg)
+                remote_pack = "%s/mirrors/incoming/%s.pack" % (self.base, base["job"])
+                self._ship_pack(pack_path, self.base + "/mirrors/incoming", remote_pack, pack_mb, seeds,
+                                say_label="remote-ref" if remote_ref else "git seed",
+                                record_since=None if remote_ref else t_pack)
+                steps["pack_transfer"] = round(time.time() - t_pack, 1)
+            finally:
+                with suppress(OSError):
+                    os.unlink(pack_path)
+        self._seed_rpc("git-seed", base, {"action": "ingest", "pack": base["job"] + ".pack", "objects": objects},
+                       seeds["ensure_timeout_s"], steps, remote_ref=remote_ref)
+        return mode
+
+    def _seed_checkout(self, base, wt_name, timeout, info, steps, cheap, overlay, *, remote_ref=False, **fields):
+        request = dict(action="checkout", wt_name=wt_name, **fields)
+        if remote_ref:
+            request["remote_ref"] = True
+        if overlay:
+            request["overlay"] = overlay
+        if cheap:
+            request["cheap_worktree"] = True
+        checked = self._seed_rpc("git-seed", base, request, timeout, steps, remote_ref=remote_ref)
+        if cheap:
+            self.record_cheap_seed(info, checked)
+        if ((overlay or {}).get("shared_lower")
+            and not (isinstance(checked.get("overlay"), dict) and checked["overlay"].get("shared_lower"))):
+            raise RemoteRefRefused("shared_lower_unconfirmed", "%s gave no shared lower checkout result" % self.name)
+        if overlay:
+            info["overlay"] = checked.get("overlay_error") or checked.get("overlay") or "not mounted"
+        return checked
+
     def git_seed(self, root, files, wt_name):
         """Seed the runner's Git mirror and record the files still needed by rsync.
         Return seed info on a hit or None to use the full copy-in path."""
@@ -2230,7 +2391,7 @@ class SSHBackend(Backend):
             return None
         cheap = self.uses_cheap_seed(wt_name)
         info, t0 = {"hit": False}, time.time()
-        overlay = _GATE_JOB.get("overlay") if str(wt_name or "").startswith("ovl-") else None
+        overlay = _GATE_JOB.overlay_for(wt_name)
         try:
             env = git_copy_env()
             marker = seed_marker(root)                   # non-git snapshot folder that names its source worktree
@@ -2244,7 +2405,7 @@ class SSHBackend(Backend):
             if not cheap:
                 key = mirror_key(project_git.remote_url(src, scrubbed=True), src)
                 info["mirror"] = key
-                if cfg["repos"] is not None and key not in cfg["repos"] and not (ref_git or overlay or _GATE_JOB.get("git_bases")):
+                if cfg["repos"] is not None and key not in cfg["repos"] and not (ref_git or overlay or _GATE_JOB.git_bases):
                     info["reason"] = "repo not enabled"
                     return None
             sha = git("rev-parse", "--verify", (getattr(self, "commit_git", None) or {}).get("commit") or (marker or {}).get("commit") or "HEAD").stdout.decode().strip()
@@ -2254,95 +2415,21 @@ class SSHBackend(Backend):
                 key = remote_ref_mirror_key(src, sha, scrubbed=True)
                 info["mirror"] = key
             info["commit"] = sha[:12]
-            paths, remove, deleted, delta = seed_delta(root, files, git, marker, sha, (self.cfg.get("sync") or {}).get("never_sync_globs", ()))
+            paths, remove, deleted, delta = seed_delta(root, files, git, marker, sha, fleet.section(self.cfg, "sync").get("never_sync_globs", ()))
             if marker:
                 info["snapshot"] = os.path.basename(os.path.normpath(src))
             delta_mb = 0.0
             for f in delta:
-                try:
+                with suppress(OSError):
                     delta_mb += os.lstat(os.path.join(root, f)).st_size / 1e6
-                except OSError:
-                    pass
-            base = {"key": key, "sha": sha, "job": "%s-%d" % (_GATE_JOB.get("job") or "job", os.getpid()), "lock_wait_s": cfg["lock_wait_s"], "copy_policy_protocol": 1, "commit_git": bool(getattr(self, "commit_git", None))}
+            base = self._seed_base(key, sha, cfg)
             steps = info["steps"] = {}
-            def call(request, timeout):
-                t_call = time.time()
-                r = self._ssh(self.remote_command("git-seed"), timeout=timeout, input=json.dumps(dict(base, **request)))
-                check_seed_reply(r, request["action"], _ssh_banner_timeout)
-                answer = json.loads(r.stdout.strip().splitlines()[-1])
-                steps[request["action"]] = round(time.time() - t_call, 1)
-                if answer.get("lock_wait_s"):
-                    steps[request["action"] + "_lock"] = answer["lock_wait_s"]
-                phases = answer.get("copy_in_phases")
-                if isinstance(phases, dict):
-                    self.add_copy_in_phases(phases)
-                return answer
-            ensured = call({"action": "ensure"}, 120)
-            mode = "present"
-            if ensured.get("status") != "present":
-                # the commit plus every tree and blob of ITS tree (not the history): the mirror is shallow-grafted
-                root_tree = git("rev-parse", "--verify", sha + "^{tree}").stdout.decode().strip()
-                objects = [sha, root_tree] + sorted({entry.split(b" ")[2].split(b"\t")[0].decode("ascii") for entry in
-                                                     git("ls-tree", "-r", "-t", "-z", sha, timeout=300).stdout.split(b"\0") if entry and b"\t" in entry and not entry.startswith(b"160000 ")})
-                ensured = call({"action": "ensure", "objects": objects, "sources": seed_sources_for(root)}, cfg["ensure_timeout_s"])
-                missing = ensured.get("missing") or []
-                info["imported_from"] = ensured.get("imported_from")
-                mode = "pack"
-                if missing:
-                    t_pack = time.time()
-                    with tempfile.NamedTemporaryFile(prefix="cr-seed-", suffix=".pack", delete=False) as handle:
-                        pack_path = handle.name
-                    try:
-                        with open(pack_path, "wb") as stream:
-                            subprocess.run(self.copy_argv(["git", "-C", src, "pack-objects", "-q", "--stdout"]), env=env, check=True, timeout=cfg["pack_timeout_s"],
-                                           input=("\n".join(missing) + "\n").encode(), stdout=stream, stderr=subprocess.PIPE)
-                        pack_mb = os.path.getsize(pack_path) / 1e6
-                        info["pack_mb"] = round(pack_mb, 1)
-                        info["pack_objects"] = len(missing)
-                        if pack_mb > cfg["max_pack_mb"]:
-                            raise ValueError("pack %.0f MB exceeds seeds.max_pack_mb %s" % (pack_mb, cfg["max_pack_mb"]))
-                        remote_pack = "%s/mirrors/incoming/%s.pack" % (self.base, base["job"])
-                        ssh_e = " ".join(shlex.quote(x) for x in self.ssh_base())
-                        cmd = [RSYNC, "-W", "--info=progress2", "--timeout=" + str(rsync_io_timeout(self.cfg)), "-e", ssh_e,
-                               self.copy_in_rsync_path(self.base + "/mirrors/incoming"), pack_path,
-                               remote_spec(self.host, remote_pack)]
-                        cmd = self.copy_argv(cmd)
-                        if pack_mb > cfg["slot_free_mb"]:
-                            say("git seed: shipping %.0f MB of objects to %s (copy-in slot)" % (pack_mb, self.name))
-                            slot_started = time.monotonic()
-                            with sync_slot(self.name, self.cfg, max_wait=cfg["pack_slot_wait_s"]):
-                                self.add_copy_in_phases({"lock_wait_s": time.monotonic() - slot_started})
-                                r = self.copy_in_rsync(cmd)
-                        else:
-                            r = self.copy_in_rsync(cmd)
-                        if r.returncode:
-                            raise RuntimeError("pack transfer failed (%d): %s" % (r.returncode, r.stderr.strip()[-300:]))
-                        steps["pack_transfer"] = round(time.time() - t_pack, 1)
-                        record_copy_in(self.name, max(0.1, time.time() - t_pack), pack_mb, adaptive_total_cap(self.cfg.get("sync") or {}, note=False))
-                    finally:
-                        try:
-                            os.unlink(pack_path)
-                        except OSError:
-                            pass
-                else:
-                    mode = "import"
-                call({"action": "ingest", "pack": base["job"] + ".pack", "objects": objects}, cfg["ensure_timeout_s"])
+            mode = self._ensure_mirror_commit(src, sha, None, lambda: seed_sources_for(root), base, cfg, env, info, steps, git)
             if wt_name is None:                        # heavy mirrors: pre-fill only
                 info.update(hit=True, mode=mode, seed_s=round(time.time() - t0, 1))
                 return info
-            request = {"action": "checkout", "wt_name": wt_name, "remove": remove, "deleted": sorted(deleted), "paths": paths}
-            if overlay:
-                request["overlay"] = overlay
-            if cheap:
-                request["cheap_worktree"] = True
-            checked = call(request, cfg["checkout_timeout_s"])
-            if cheap:
-                self.record_cheap_seed(info, checked)
-            if ((overlay or {}).get("shared_lower")
-                and not (isinstance(checked.get("overlay"), dict) and checked["overlay"].get("shared_lower"))):
-                raise RemoteRefRefused("shared_lower_unconfirmed", "%s gave no shared lower checkout result" % self.name)
-            if overlay:
-                info["overlay"] = checked.get("overlay_error") or checked.get("overlay") or "not mounted"
+            checked = self._seed_checkout(base, wt_name, cfg["checkout_timeout_s"], info, steps, cheap, overlay,
+                                          remove=remove, deleted=sorted(deleted), paths=paths)
             info.update(hit=True, mode=mode, checkout=checked.get("mode"), checkout_changed=checked.get("changed"),
                         delta_files=len(delta), delta_mb=round(delta_mb, 2), deleted=len(deleted), seed_s=round(time.time() - t0, 1))
             self.git_delta = delta
@@ -2353,10 +2440,8 @@ class SSHBackend(Backend):
         except Exception as error:
             if isinstance(error, CopySeedConnectTimeout) or isinstance(error, RemoteRefRefused) and not isinstance(error, NeverSyncRefused):
                 raise
-            detail = seed_marker_problem(root) or getattr(error, "stderr", None) or str(error) or type(error).__name__
-            if isinstance(detail, bytes):
-                detail = detail.decode("utf-8", "replace")
-            info.update(reason=" ".join(str(detail).split())[-300:], seed_s=round(time.time() - t0, 1))
+            detail = seed_marker_problem(root) or self._error_detail(error)
+            info.update(reason=" ".join(detail.split())[-300:], seed_s=round(time.time() - t0, 1))
             if cheap or (overlay or {}).get("shared_lower"):
                 reason = "cheap_worktree_seed_failed" if cheap else "shared_lower_failed"
                 raise RemoteRefRefused(reason, info["reason"]) from error
@@ -2388,102 +2473,19 @@ class SSHBackend(Backend):
                                   timeout=kw.pop("timeout", 120), **kw)
         key = remote_ref_mirror_key(root, rr["commit"])
         info["mirror"] = key
-        overlay = _GATE_JOB.get("overlay") if str(wt_name or "").startswith("ovl-") else None
+        overlay = _GATE_JOB.overlay_for(wt_name)
         sha = rr["commit"]
         cheap = self.uses_cheap_seed(wt_name)
-        base = {"key": key, "sha": sha, "job": "%s-%d" % (_GATE_JOB.get("job") or "job", os.getpid()), "lock_wait_s": cfg["lock_wait_s"], "copy_policy_protocol": 1, "commit_git": bool(getattr(self, "commit_git", None))}
+        base = self._seed_base(key, sha, cfg)
         steps = info["steps"] = {}
-
-        def call(command, request, timeout):
-            t_call = time.time()
-            r = self._ssh(self.remote_command(command), timeout=timeout,
-                          input=json.dumps(dict(base, **request)))
-            if r.returncode:
-                detail = "remote-ref %s failed (ssh %d): %s" % (request.get("action") or command, r.returncode, " ".join(r.stderr.split())[-300:])
-                if r.returncode != 255:
-                    if request.get("cheap_worktree"):
-                        raise RemoteRefRefused("cheap_worktree_seed_failed", detail)
-                    if (request.get("overlay") or {}).get("shared_lower"):
-                        raise RemoteRefRefused("shared_lower_failed", detail)
-                raise RuntimeError(detail)
-            try:
-                answer = json.loads(r.stdout.strip().splitlines()[-1])
-            except (ValueError, IndexError):
-                raise RuntimeError("remote-ref %s: no answer from %s" % (request.get("action") or command, self.name))
-            steps[request.get("action") or command] = round(time.time() - t_call, 1)
-            phases = answer.get("copy_in_phases")
-            if isinstance(phases, dict):
-                self.add_copy_in_phases(phases)
-            return answer
-        mode = "present"
-        ensured = call("git-seed", {"action": "ensure"}, 120)
-        if ensured.get("status") != "present":
-            try:
-                objects = [sha, rr["tree"]] + sorted({entry.split(b" ")[2].split(b"\t")[0].decode("ascii") for entry in
-                                                     git("ls-tree", "-r", "-t", "-z", sha, timeout=300).stdout.split(b"\0")
-                                                     if entry and b"\t" in entry and not entry.startswith(b"160000 ")})
-            except (OSError, subprocess.SubprocessError) as error:
-                raise RemoteRefRefused("object_unavailable", "git ls-tree %s failed in the caller's object store (%s)" % (sha[:12], type(error).__name__))
-            ensured = call("git-seed", {"action": "ensure", "objects": objects,
-                                        "sources": list(sources or [])}, cfg["ensure_timeout_s"])
-            missing = ensured.get("missing") or []
-            mode = "pack" if missing else "import"
-            if missing:
-                t_pack = time.time()
-                with tempfile.NamedTemporaryFile(prefix="cr-rr-", suffix=".pack", delete=False) as handle:
-                    pack_path = handle.name
-                try:
-                    try:
-                        with open(pack_path, "wb") as stream:
-                            subprocess.run(self.copy_argv(["git", "-C", root, "pack-objects", "-q", "--stdout"]), env=env, check=True, timeout=cfg["pack_timeout_s"],
-                                           input=("\n".join(missing) + "\n").encode(), stdout=stream, stderr=subprocess.PIPE)
-                    except subprocess.CalledProcessError as error:
-                        raise RemoteRefRefused("object_unavailable", "git pack-objects failed: %d objects of %s, some not in the caller's object store (%s)"
-                                               % (len(missing), sha[:12], " ".join((error.stderr or b"").decode("utf-8", "replace").split())[-200:]))
-                    except (OSError, subprocess.SubprocessError) as error:
-                        raise RemoteRefRefused("object_unavailable", "git pack-objects failed (%s)" % type(error).__name__)
-                    pack_mb = os.path.getsize(pack_path) / 1e6
-                    info.update(pack_mb=round(pack_mb, 1), pack_objects=len(missing))
-                    if pack_mb > cfg["max_pack_mb"]:
-                        raise RemoteRefRefused("pack_too_large", "pack %.0f MB exceeds seeds.max_pack_mb %s" % (pack_mb, cfg["max_pack_mb"]))
-                    ssh_e = " ".join(shlex.quote(x) for x in self.ssh_base())
-                    cmd = [RSYNC, "-W", "--info=progress2", "--timeout=" + str(rsync_io_timeout(self.cfg)), "-e", ssh_e,
-                           self.copy_in_rsync_path(self.base + "/mirrors/incoming"), pack_path,
-                           remote_spec(self.host, "%s/mirrors/incoming/%s.pack" % (self.base, base["job"]))]
-                    cmd = self.copy_argv(cmd)
-                    if pack_mb > cfg["slot_free_mb"]:
-                        say("remote-ref: shipping %.0f MB of objects to %s (copy-in slot)" % (pack_mb, self.name))
-                        slot_started = time.monotonic()
-                        with sync_slot(self.name, self.cfg, max_wait=cfg["pack_slot_wait_s"]):
-                            self.add_copy_in_phases({"lock_wait_s": time.monotonic() - slot_started})
-                            r = self.copy_in_rsync(cmd)
-                    else:
-                        r = self.copy_in_rsync(cmd)
-                    if r.returncode:
-                        raise RuntimeError("pack transfer failed (%d): %s" % (r.returncode, r.stderr.strip()[-300:]))
-                    steps["pack_transfer"] = round(time.time() - t_pack, 1)
-                finally:
-                    try:
-                        os.unlink(pack_path)
-                    except OSError:
-                        pass
-            call("git-seed", {"action": "ingest", "pack": base["job"] + ".pack", "objects": objects}, cfg["ensure_timeout_s"])
+        mode = self._ensure_mirror_commit(root, sha, rr["tree"], sources, base, cfg, env, info, steps, git, remote_ref=True)
         payload = [{"path": e["path"], "sha256": e["sha256"], "data": base64.b64encode(e["data"]).decode("ascii")} for e in rr["inputs"]]
         total_mb = sum(e["size"] for e in rr["inputs"]) / 1e6
         # the inputs go with the checkout (one SSH call); a runner without that answer gets the separate call below
-        checked = call("git-seed", dict({"action": "checkout", "wt_name": wt_name, "remove": [], "deleted": [], "paths": None,
-                                         "remote_ref": True, "copy_hygiene": self.cfg.get("sync", {}).get("copy_hygiene"),
-                                         "commit_git": bool(getattr(self, "commit_git", None))},
-                                        **({"overlay": overlay} if overlay else {}), **({"inputs": payload} if payload else {}),
-                                        **({"cheap_worktree": True} if cheap else {})),
-                       cfg["checkout_timeout_s"] + 4 * total_mb)
-        if cheap:
-            self.record_cheap_seed(info, checked)
-        if ((overlay or {}).get("shared_lower")
-            and not (isinstance(checked.get("overlay"), dict) and checked["overlay"].get("shared_lower"))):
-            raise RemoteRefRefused("shared_lower_unconfirmed", "%s gave no shared lower checkout result" % self.name)
-        if overlay:
-            info["overlay"] = checked.get("overlay_error") or checked.get("overlay") or "not mounted"
+        extra = {"inputs": payload} if payload else {}
+        checked = self._seed_checkout(base, wt_name, cfg["checkout_timeout_s"] + 4 * total_mb, info, steps, cheap, overlay,
+                                      remote_ref=True, remove=[], deleted=[], paths=None,
+                                      copy_hygiene=fleet.section(self.cfg, "sync").get("copy_hygiene"), **extra)
         info.update(mode=mode, checkout=checked.get("mode"), checkout_changed=checked.get("changed"),
                     remote_tree=checked.get("tree"), tree_s=checked.get("tree_s"), cleaned=checked.get("cleaned"))
         if checked.get("tree") != rr["tree"]:
@@ -2499,7 +2501,8 @@ class SSHBackend(Backend):
             if isinstance(answer, dict):
                 info["inputs_with_checkout"] = True
             else:
-                answer = call("remote-ref-inputs", {"action": "inputs", "wt_name": wt_name, "inputs": payload}, 60 + 4 * total_mb)
+                answer = self._seed_rpc("remote-ref-inputs", base, {"action": "inputs", "wt_name": wt_name, "inputs": payload},
+                                        60 + 4 * total_mb, steps, remote_ref=True)
             info["inputs_written"] = answer.get("written")
             if answer.get("status") != "ok":
                 raise RemoteRefRefused(str(answer.get("reason") or "input_mismatch"), "input %s on %s: %s" % (
@@ -2510,13 +2513,13 @@ class SSHBackend(Backend):
         return time.time() - t0
 
     def preseed(self, root, files, wt_name, seed_sources):
-        """The APFS seed clone is disk work on the mini (no Pro bandwidth), so _main runs
+        """The APFS seed clone is disk work on the mini (no caller bandwidth), so _main runs
         it before taking the copy-in slot; sync() then reuses self.last_seed. The Git mirror seed (git_seed) runs
         here too, after the clone, and leaves self.git_delta = the files sync() still has to rsync."""
         self.last_seed = None
         self.git_delta = None
         self.last_git_seed = None
-        if seed_sources and self.cfg.get("sync", {}).get("seed_from_same_repo", True) and not os.environ.get("HEAVY_NO_SEED") \
+        if seed_sources and fleet.section(self.cfg, "sync").get("seed_from_same_repo", True) and not os.environ.get("HEAVY_NO_SEED") \
                 and not str(wt_name or "").startswith("ovl-"):          # an overlay copy needs no seed copy
             try:
                 self.last_seed = self.seed(wt_name, seed_sources, files, root)
@@ -2526,55 +2529,55 @@ class SSHBackend(Backend):
             self.git_seed(root, files, wt_name)
         return self.last_seed
 
+    def _sync_git_if_needed(self, root, dest):
+        self.git_index_synced = False
+        if getattr(self, "git_sync", False):
+            self.git_index_synced = bool(self.sync_git(root, dest))
+            if not self.git_index_synced:
+                raise RuntimeError("required Git metadata sync failed")
+
     def sync(self, root, files, wt_name, seed_sources=None):
         t0 = time.time()
         if seed_sources is not None:
             self.preseed(root, files, wt_name, seed_sources)
-        if getattr(self, "git_state_requested", False) and not _GATE_JOB.get("git_bases"):
+        if getattr(self, "git_state_requested", False) and not _GATE_JOB.git_bases:
             head = _REF_JOB["facts"]["commit"]
             seed = getattr(self, "last_git_seed", None) or {}
             if not seed.get("hit") or seed.get("commit") != head[:12]:
                 raise RemoteRefRefused("git_state_unavailable",
                                        "no verified Git seed for %s on %s" % (head, self.name))
+        dest = "%s/wt/%s" % (self.base, wt_name)
         delta = getattr(self, "git_delta", None)
         if delta is not None:                            # git seed hit: the checkout is on the mini; ship the delta only
             files = [x for x in delta if os.path.lexists(os.path.join(root, x))]
             if not files:
-                self.git_index_synced = False
-                if getattr(self, "git_sync", False):
-                    self.git_index_synced = bool(self.sync_git(root, "%s/wt/%s" % (self.base, wt_name)))
-                    if not self.git_index_synced:
-                        raise RuntimeError("required Git metadata sync failed")
+                self._sync_git_if_needed(root, dest)
                 return time.time() - t0
-        fd, lst = tempfile.mkstemp(prefix="cr-files-")
-        with os.fdopen(fd, "wb") as f:
-            f.write(b"\0".join(x.encode("utf-8", "surrogateescape") for x in files
-                               if not x.endswith("/") and not os.path.islink(os.path.join(root, x))))
-        dest = "%s/wt/%s" % (self.base, wt_name)
-        ssh_e = " ".join(shlex.quote(x) for x in self.ssh_base())
+        lst = self._write_files_from(root, files)
         # -W: whole files, no delta pass (LAN; saves cpu on a loaded mini). -c only right after seeding: the clone's
         # mtimes come from another worktree, so compare content once (unchanged files are kept, mtimes fixed by -t)
         flags = "-rlptW" + ("c" if self.last_seed else "")
-        cmd = [RSYNC, flags, "--stats", "--info=progress2", "--timeout=" + str(rsync_io_timeout(self.cfg)), "--from0", "--files-from=" + lst, "-e", ssh_e,
+        cmd = [RSYNC, flags, "--stats", "--info=progress2", "--timeout=" + str(rsync_io_timeout(self.cfg)), "--from0", "--files-from=" + lst, "-e", self._ssh_e(),
                self.copy_in_rsync_path(dest), root + "/", remote_spec(self.host, dest + "/")]
         cmd = self.copy_argv(cmd)
-        backoff = copy_in_backoff(_GATE_JOB)
+        backoff = COPYBACK_BACKOFF
+
+        def attempt(number):
+            t_copy = time.time()
+            r = self.copy_in_rsync(cmd)
+            sent = re.search(r"Total bytes sent:\s*([\d,]+)", r.stdout or "")
+            if sent:                                     # feeds adaptive_total_cap()
+                record_copy_in(self.name, time.time() - t_copy, int(sent.group(1).replace(",", "")) / 1e6,
+                               adaptive_total_cap(fleet.section(self.cfg, "sync"), note=False))
+            return retry.Transient(r) if r.returncode in COPYBACK_TRANSPORT_RC else retry.Finished(r)
+
+        def pause(number, r):
+            delay = backoff.pause(number)
+            queue_note("copy-in %s host=%s attempt=%d/%d exit=%d stderr=%s" % ("gave up" if delay is None else "retry",
+                       self.name, number, backoff.attempts, r.returncode, retry_stderr(r.stderr)), {})
+            return delay
         try:
-            for attempt, delay in enumerate(backoff):
-                if attempt:
-                    time.sleep(delay + random.uniform(0, 1))
-                t_copy = time.time()
-                r = self.copy_in_rsync(cmd)
-                sent = re.search(r"Total bytes sent:\s*([\d,]+)", r.stdout or "")
-                if sent:                                     # feeds adaptive_total_cap()
-                    record_copy_in(self.name, time.time() - t_copy, int(sent.group(1).replace(",", "")) / 1e6,
-                                   adaptive_total_cap(self.cfg.get("sync") or {}, note=False))
-                if r.returncode not in COPYBACK_TRANSPORT_RC:
-                    break
-                action = "retry" if attempt + 1 < len(backoff) else "gave up"
-                queue_note("copy-in %s host=%s attempt=%d/%d exit=%d stderr=%s" %
-                           (action, self.name, attempt + 1, len(backoff), r.returncode,
-                            retry_stderr(r.stderr)), {})
+            r = retry.retry(attempt, pause).value
         finally:
             os.unlink(lst)
         if r.returncode not in (0, 24):  # 24 = some files vanished mid-transfer (agents editing) -> fine
@@ -2584,19 +2587,15 @@ class SSHBackend(Backend):
                 queue_note("copy-in gave up host=%s exit=%d stderr=%s" %
                            (self.name, r.returncode, retry_stderr(r.stderr)), {})
             raise RuntimeError("rsync to %s failed (%d): %s" % (self.name, r.returncode, r.stderr.strip()[-500:]))
-        self.git_index_synced = False
-        if getattr(self, "git_sync", False):
-            self.git_index_synced = bool(self.sync_git(root, dest))
-            if not self.git_index_synced:
-                raise RuntimeError("required Git metadata sync failed")
+        self._sync_git_if_needed(root, dest)
         return time.time() - t0
 
     def run(self, header, manifest):
-        header = dict(header, manifest_len=len(manifest), detached=True, git_index_synced=getattr(self, "git_index_synced", False),
-                      lease_s=2 * float(self.cfg.get("remote_reconnect_s", 600)) + 60)
+        header = dict(dict(lease_s=2 * float(self.cfg.get("remote_reconnect_s", 600)) + 60), **header)
+        header.update(manifest_len=len(manifest), detached=True, git_index_synced=getattr(self, "git_index_synced", False))
         self.transport_failed = False
         self.transport_failure_reason = self.remote_phase = self.prior_exit = None
-        self.output_tail = b""
+        self.output_tail, self.end_reply = b"", None
         # every work-lane run names its failed test files, on the Macs too, so CIQ can
         # compare one test file's outcomes on the home host (by load) with the Macs (work_home_timing load lines)
         self.test_timeouts = work_timing.TestTimeouts() if header.get("queue_lane") == "work" else None
@@ -2605,11 +2604,12 @@ class SSHBackend(Backend):
         self.console_path = os.path.join(DATA, "attempt-outputs", header["job_id"], "console.log")
         if not self.output_passthrough:
             os.makedirs(os.path.dirname(self.console_path), exist_ok=True)
-        request = dict(action="start", header=header, manifest=base64.b64encode(manifest).decode("ascii"))
+        request = dict(action="start", header=header, manifest=base64.b64encode(manifest).decode("ascii"),
+                       **self.hold_fields(header))
         command = self.remote_command("detached")
-        control_lane = "work-control" if header.get("queue_lane") == "work" else None
-        stream = None
-        if self.name == LEGACY_OWNER:
+        control_lane = WORK_LANE if header.get("queue_lane") == "work" else None
+        stream = held_stream = None
+        if self.name == LEGACY_OWNER and not isinstance(self, LocalBackend):
             # One SSH channel per job keeps status polling off the shared copy master.
             stream = ssh_transport.DetachedSession(self.host, self.ssh_options(),
                                                    self.remote_command("detached-stream"))
@@ -2632,7 +2632,7 @@ class SSHBackend(Backend):
         nested = (nested_heavy.NestedCalls(header, nested_exchange, os.path.join(CODE_DIR, "heavy.py"))
                   if header.get("nested_heavy") else None)
         state = {"sig": None}
-        # Item 9: the transport facts of this attempt (never reset by healthy polls), for the receipts
+        # The transport facts of this attempt (never reset by healthy polls), for the receipts
         self.transport_facts = facts = {"ssh_reconnects": 0, "ssh_unreachable_s": 0.0, "host_load1": None,
                                         "host_ncpu": None, "host_load_max": None, "host_overload": False}
         gate_admission.seed_transport_load(self, facts, host_overloaded)
@@ -2653,12 +2653,10 @@ class SSHBackend(Backend):
             state["sig"] = signum
             if first:
                 # Write the terminal receipt now: the caller can SIGKILL 2 s after SIGTERM.
-                try:
+                with suppress(Exception):
                     rec = getattr(self, "caller_rec", None) or {}
                     self.caller_end = caller_end_receipt(dict(rec, job=header["job_id"], host=self.name), signum,
                                                          transport_snapshot(), self.cfg)
-                except Exception:
-                    pass
         offset, failures = 0, 0
         unreachable_since = None
         reconnects = 0
@@ -2676,12 +2674,12 @@ class SSHBackend(Backend):
                 if state["sig"]:
                     request = dict(action="cancel", job=header["job_id"], offset=offset)
                 # After a caller signal: one cancel try with a short timeout (the caller can SIGKILL in 2 s)
-                exchange_s = 1.5 if state["sig"] else 20
+                exchange_s = 1.5 if state["sig"] else 20 + request.get("wait_s", 0)
                 first_start = request["action"] == "start" and failures == 0
                 try:
                     if stream is not None:
                         try:
-                            status = stream.exchange(request, timeout=exchange_s)
+                            status = held_exchange(state, "wait_s" in request, stream.exchange, request, timeout=exchange_s)
                         except ssh_transport.DetachedStreamUnsupported:
                             stream = None
                         except ssh_transport.DetachedProtocolError as error:
@@ -2690,7 +2688,8 @@ class SSHBackend(Backend):
                             warn("remote job protocol failed on %s: %s" % (self.name, retry_stderr(str(error))))
                             return self.transport_fault(None, launched=not (first_start and start_refused(error.rc)))
                     if stream is None:
-                        result = self._ssh(command, timeout=exchange_s, mux=False, lane=control_lane, input=json.dumps(request))
+                        result = held_exchange(state, "wait_s" in request, self._ssh, command, timeout=exchange_s, mux=False,
+                                               lane=control_lane, input=json.dumps(request))
                         if result.returncode == 255:
                             raise ConnectionError("ssh exit 255: " + retry_stderr(result.stderr))
                         if result.returncode:
@@ -2699,6 +2698,9 @@ class SSHBackend(Backend):
                                 raise ConnectionError("remote job protocol exit %d" % result.returncode)
                             return self.transport_fault(None, launched=not (first_start and start_refused(result.returncode)))
                         status = json.loads(result.stdout)
+                except HoldInterrupted:
+                    held_stream, stream = stream, None
+                    continue
                 except (OSError, subprocess.TimeoutExpired, ValueError) as error:
                     if long_watch:
                         long_watch.pause()
@@ -2738,7 +2740,7 @@ class SSHBackend(Backend):
                 if long_watch:
                     long_watch.observe(status.get("command_timing"), check_command=not (state["sig"] or cancelling))
                 gate_admission.update_transport_load(status, facts, self.cfg, host_overloaded)
-                healthy_polls += 1
+                healthy_polls += 1 + int(status.get("wait_s") or 0)
                 if healthy_polls >= 30:
                     reconnects = 0
                 if status.get("hung_warning") and not hung_warned:
@@ -2780,6 +2782,7 @@ class SSHBackend(Backend):
                 if nested and not state["sig"] and not cancelling and status.get("nested_heavy"):
                     nested.dispatch(status["nested_heavy"])
                 if status.get("state") == "finished" and not status.get("more"):
+                    self.end_reply = status
                     if isinstance(phases := status.get("dependency_timing"), dict):
                         self.add_copy_in_phases(phases)
                         (getattr(self, "caller_rec", None) or {})["node"] = phases.get("node")   # the release it ran
@@ -2798,22 +2801,23 @@ class SSHBackend(Backend):
                 if cancelling and time.monotonic() >= cancel_deadline:
                     warn("detached job %s cancellation was not confirmed; remote lease may still be active" % header["job_id"])
                     return self.transport_fault(state["sig"])
-                request = dict(action="cancel" if cancelling else "status", job=header["job_id"], offset=offset)
-                if not status.get("more"):
+                request = dict(action="cancel" if cancelling else "status", job=header["job_id"], offset=offset,
+                               **({} if cancelling else self.hold_fields(header)))
+                if not status.get("more") and "wait_s" not in status:
                     time.sleep(1)
         finally:
             self.fence_until = time.monotonic() + header["lease_s"] + LEASE_FENCE_MARGIN_S
-            if stream is not None:
-                stream.close()
+            for open_stream in (stream, held_stream):
+                if open_stream is not None:
+                    open_stream.close()
             if nested:
                 nested.close()
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
 
     def pull_abs(self, remote_rel, local_path, is_file):
-        ssh_e = " ".join(shlex.quote(x) for x in self.ssh_base())
         src = remote_spec(self.host, "%s/%s%s" % (self.base, remote_rel, "" if is_file else "/"))
-        return copyback_rsync(self, ["-e", ssh_e, src, local_path if is_file else local_path.rstrip("/") + "/"], local_path)
+        return copyback_rsync(self, ["-e", self._ssh_e(), src, local_path if is_file else local_path.rstrip("/") + "/"], local_path)
 
     def pull_changed(self, job_id, wt_name, root):
         try:
@@ -2827,37 +2831,26 @@ class SSHBackend(Backend):
             if isinstance(getattr(self, "_copyback", None), dict):
                 self._copyback["diagnostic"] = (r.returncode, getattr(r, "stderr", b""))
             return r.returncode
-        files = [x for x in r.stdout.split(b"\0") if x and copyback_phase_matches(self, x)]
-        if not files:
-            return 0
-        with tempfile.NamedTemporaryFile(prefix="cr-back-", delete=True) as lst:
-            lst.write(b"\0".join(files) + b"\0"); lst.flush()
-            ssh_e = " ".join(shlex.quote(x) for x in self.ssh_base())
-            return copyback_rsync(self, ["--from0", "--files-from=" + lst.name, "-e", ssh_e,
-                                  remote_spec(self.host, "%s/wt/%s/" % (self.base, wt_name)), root + "/"], root)
+        return self._pull_changed_data(
+            r.stdout, lambda: ["-e", self._ssh_e(), remote_spec(self.host, "%s/wt/%s/" % (self.base, wt_name))], root)
 
     def pull(self, wt_name, rel, root):
-        ssh_e = " ".join(shlex.quote(x) for x in self.ssh_base())
         try:
             src = remote_spec(self.host, "%s/wt/%s/%s" % (self.base, wt_name, rel.rstrip("/")))
         except ValueError as error:
             warn("--pull %s: %s" % (rel, error))
             return 1
-        return copyback_rsync(self, ["-e", ssh_e, src, os.path.join(root, os.path.dirname(rel.rstrip("/")), "")], rel)
+        return copyback_rsync(self, ["-e", self._ssh_e(), src, os.path.join(root, os.path.dirname(rel.rstrip("/")), "")], rel)
 
 
 class LocalBackend(SSHBackend):
-    """This machine as a job host (system.json "local": true): every step of an SSH host, with local_host.argv in
-    place of ssh. The runner, its detached jobs and the copies live under the Heavy home, as on an SSH host."""
-    def ssh_base(self, mux=True):
+    """Use the same runner, probes and copies as an SSH host, with a clean local login in place of ssh."""
+
+    def ssh_base(self):
         return local_host.argv()
 
-    def _ssh(self, remote_cmd, timeout=20, mux=True, lane=None, input=None, env=None):
-        if isinstance(input, str):
-            input = input.encode("utf-8", "surrogateescape")
-        result = run_capture(self.ssh_base() + [self.host, remote_cmd], timeout=timeout, input=input)
-        return subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode("utf-8", "replace"),
-                                           result.stderr.decode("utf-8", "replace"))
+    def _ssh(self, remote_cmd, timeout=20, mux=True, lane=None, **kw):
+        return run_capture(self.ssh_base() + [self.host, remote_cmd], timeout=timeout, text=True, **kw)
 
 
 BACKENDS = {"ssh": SSHBackend, "local": LocalBackend}
@@ -2865,14 +2858,14 @@ BACKENDS = {"ssh": SSHBackend, "local": LocalBackend}
 
 def backend_for(name, cfg):
     m = cfg["machines"][name]
-    selected_base = (_GATE_JOB.get("storage_base_dirs") or {}).get(name)
+    selected_base = _GATE_JOB.of_host("storage_base_dirs", name)
     if selected_base:
         m = dict(m, base_dir=selected_base)
     return BACKENDS[m.get("backend", "ssh")](name, m, cfg)
 
 
 def gate_storage_rule(machine):
-    lane = "release" if _GATE_JOB.get("release") else job_queue_lane(_GATE_JOB)
+    lane = "release" if _GATE_JOB.release else job_queue_lane(_GATE_JOB)
     return gate_paths.rule(machine, lane)
 
 
@@ -2884,16 +2877,16 @@ def gate_backend(name, cfg):
     return backend
 
 
-# ====================== Pro job copies ======================
-# Node check jobs placed on the Pro run in a router-owned copy of the worktree under PRO_BASE/wt, never in the
+# ====================== caller job copies ======================
+# Node check jobs placed on the caller run in a router-owned copy of the worktree under PRO_BASE/wt, never in the
 # agent's live worktree: the same runner (cr_remote.py, run locally), same-repo seed clone (SEED_PY), rsync of the
 # job's files, deps restored from PRO_BASE/nmcache/<dep hash> (cr_remote.py layout and hash), and the same
 # --pull / --pull-changed / env-path copy-back as the minis. A job whose dep hashes are not all cached skips the
-# Pro (no wait) and kicks one background warm: clone node_modules from a NON-MAIN worktree of the same repo with
+# caller (no wait) and kicks one background warm: clone node_modules from a NON-MAIN worktree of the same repo with
 # identical package-lock.json+package.json, the rest via the runner on a warm copy (npm ci --prefer-offline,
-# install.post, cache fill) under nice. After each Pro copy job __pro-gc keeps the newest keep_per_repo idle copies
+# install.post, cache fill) under nice. After each caller copy job __pro-gc keeps the newest keep_per_repo idle copies
 # per repo and holds copies + nmcache under cap_gb (allocated sizes from du). routing.json local_lane.copies;
-# enabled false = old in-place Pro runs.
+# enabled false = old in-place caller runs.
 PRO_BASE = os.path.join(DATA, "pro.noindex")
 PRO_NODE_BIN = "/opt/homebrew/opt/node@22/bin"
 PRO_SYS_PATH = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -2903,12 +2896,11 @@ PRO_COPIES_DEFAULTS = {"enabled": False, "keep_per_repo": 2, "cap_gb": 8, "gc_fl
                        "warm_retry_s": 1800, "nice": 10}
 # A smoke test showed node_modules cloned from agent worktrees were not hermetic (vite ran from another task tree via relative
 # links) and seeded copies lost packages/*/dist (SEED_PY prunes unlisted files; the dep marker then skips postinstall).
-# Defaults: nmcache only from npm ci in a router-owned warm copy; each new Pro copy is a fresh rsync + cache restore.
+# Defaults: nmcache only from npm ci in a router-owned warm copy; each new caller copy is a fresh rsync + cache restore.
 
 
 def pro_copies_cfg(cfg):
-    d = dict(PRO_COPIES_DEFAULTS)
-    d.update({k: v for k, v in ((cfg.get("local_lane") or {}).get("copies") or {}).items() if not k.startswith("_")})
+    d = fleet.settings(fleet.section(cfg, "local_lane"), "copies", PRO_COPIES_DEFAULTS)
     for key in ("cap_gb", "gc_floor_gb"):
         try:
             value = float(d[key])
@@ -2998,8 +2990,8 @@ def _pro_node_ver(root, cwd):
     return job_node_version({}, root, cwd, os.path.join(PRO_BASE, "node"))
 
 def pro_dep_dirs(root, cwd, rel_cwd, args, cmdstr, cfg):
-    """Dirs the runner installs in a Pro copy for this job (superset: install targets + dep_check_dirs)."""
-    inst = cfg.get("install", {})
+    """Dirs the runner installs in a caller copy for this job (superset: install targets + dep_check_dirs)."""
+    inst = fleet.section(cfg, "install")
     targets = install_targets(args, rel_cwd) + dep_check_dirs(root, args, rel_cwd, cmdstr, cfg)
     return _pro_lock_dirs(root, targets, inst.get("always", []), inst.get("also", {}))
 
@@ -3026,8 +3018,7 @@ def _pro_rm(p, min_idle_s=0):
     name, kind = os.path.basename(p), os.path.basename(os.path.dirname(p))
     os.makedirs(LOCAL_RUN, exist_ok=True)
     with ExitStack() as leases:
-        registry = leases.enter_context(open(os.path.join(LOCAL_RUN, ".lock"), "a"))
-        fcntl.flock(registry, fcntl.LOCK_EX)
+        leases.enter_context(locks.held(os.path.join(LOCAL_RUN, ".lock")))
         if kind == "wt" and (not known_router_copy(p) or copy_has_process(p)):
             raise RuntimeError("unknown copy or live process; kept")
         lock = (os.path.join(p, ".heavy", "lock") if kind == "wt" else
@@ -3040,10 +3031,8 @@ def _pro_rm(p, min_idle_s=0):
         if kind == "wt" and min_idle_s:
             stamps = []
             for marker in ("last_used", "lock", "source"):
-                try:
+                with suppress(OSError):
                     stamps.append(os.path.getmtime(os.path.join(p, ".heavy", marker)))
-                except OSError:
-                    pass
             if time.time() - max(stamps + [cleanup_last_used(p)]) < min_idle_s:
                 raise RuntimeError("copy %s was recently used" % name)
         if kind == "nmcache":
@@ -3145,7 +3134,7 @@ def cmd_pro_warm(cfg, root, rel_cwd, dirs):
             files = list_files(root, cfg, True)
             be.refresh_job_copy_policy(root)
             be.sync(root, files, name, seed_sources_for(root))
-            inst = cfg.get("install", {})
+            inst = fleet.section(cfg, "install")
             cmdl = list(inst.get("cmd", ["npm", "ci"]))
             header = {"job_id": "warm-%s-%04x" % (datetime.datetime.now().strftime("%Y%m%d%H%M%S"), random.randint(0, 0xffff)),
                       "host_name": LOCAL_HOST, "cpus": 2, "env_paths": {}, "pull_changed": False, "wt_name": name, "rel_cwd": ".",
@@ -3166,10 +3155,8 @@ def cmd_pro_warm(cfg, root, rel_cwd, dirs):
         print("[pro-warm] error: %s" % str(e)[:300], flush=True)
     finally:
         if not ok:
-            try:
+            with suppress(OSError):
                 open(os.path.join(PRO_BASE, "tmp", "warm-fail-" + key), "w").write(now_iso())
-            except OSError:
-                pass
         shutil.rmtree(lk, ignore_errors=True)
         pro_gc_if_low(cfg)
         print("[pro-warm] %s done ok=%s in %.0fs" % (now_iso(), ok, time.time() - t0), flush=True)
@@ -3177,12 +3164,10 @@ def cmd_pro_warm(cfg, root, rel_cwd, dirs):
 
 
 def kick_pro_gc():
-    try:
+    with suppress(Exception):
         subprocess.Popen(["/usr/bin/python3", os.path.realpath(__file__), "__pro-gc"], stdin=subprocess.DEVNULL,
                          stdout=open(os.path.join(PRO_BASE, "gc.log"), "a"), stderr=subprocess.STDOUT, start_new_session=True,
                          env=dict(os.environ, COMPUTE_LOCAL="1"), preexec_fn=lambda: _raise_nice(10))
-    except Exception:
-        pass
 
 
 def _pro_live_copies():
@@ -3208,11 +3193,9 @@ def _copy_nm_hashes(p):
     out = set()
     for root, dirs, files in os.walk(p):
         if "node_modules" in dirs:
-            try:
+            with suppress(OSError):
                 with open(os.path.join(root, "node_modules", ".heavy-hash")) as marker:
                     out.add(marker.read().strip())
-            except OSError:
-                pass
         dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", ".heavy", "dist", ".wrangler")]
     return out
 
@@ -3231,11 +3214,9 @@ def pro_gc_floor_gb(cfg):
 
 
 def pro_gc_if_low(cfg):
-    try:
+    with suppress(OSError):
         if pro_free_gb() < pro_gc_floor_gb(cfg):
             kick_pro_gc()
-    except OSError:
-        pass
 
 
 def pro_gc_before_placement(cfg):
@@ -3243,18 +3224,14 @@ def pro_gc_before_placement(cfg):
     try:
         tmp = os.path.join(PRO_BASE, "tmp")
         os.makedirs(tmp, exist_ok=True)
-        with open(os.path.join(tmp, ".gc-schedule.lock"), "a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+        with locks.attempt(os.path.join(tmp, ".gc-schedule.lock")) as lock:
+            if lock is None:
                 return
             now = time.time()
             stamp = os.path.join(tmp, ".gc-scheduled")
-            try:
+            with suppress(OSError):
                 if now - os.path.getmtime(stamp) < 60:
                     return
-            except OSError:
-                pass
             try:
                 with open(os.path.join(tmp, ".gc-size")) as stream:
                     cached = json.load(stream)
@@ -3272,20 +3249,18 @@ def pro_gc_before_placement(cfg):
                     os.utime(stamp, None)
                 kick_pro_gc()
     except OSError as error:
-        warn("Pro GC scheduling failed: %s" % error)
+        warn("caller cleanup scheduling failed: %s" % error)
 
 
 def cmd_pro_gc(cfg, dry=False):
-    """Reclaim idle Pro entries under the store cap and free-space floor."""
+    """Reclaim idle caller entries under the store cap and free-space floor."""
     from remote.cr_remote import (contains_mount, known_router_copy, copy_has_process, cleanup_last_used,
                                   process_copy_paths, reap_runner_bundles)
     cc = pro_copies_cfg(cfg)
     wt, nmc = os.path.join(PRO_BASE, "wt"), os.path.join(PRO_BASE, "nmcache")
     os.makedirs(os.path.join(PRO_BASE, "tmp"), exist_ok=True)
-    with open(os.path.join(PRO_BASE, "tmp", ".gc.lock"), "a") as lkf:
-        try:
-            fcntl.flock(lkf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with locks.attempt(os.path.join(PRO_BASE, "tmp", ".gc.lock")) as lock:
+        if lock is None:
             return 0
         runner_gc = reap_runner_bundles(os.path.join(PRO_BASE, "runners"), dry)
         live, warm = _pro_live_copies(), bool(_warm_holder(cc))
@@ -3332,11 +3307,11 @@ def cmd_pro_gc(cfg, dry=False):
         sizes = {p: int(kb) / 1048576.0 for kb, p in
                  (line.split("\t", 1) for line in scan.stdout.splitlines())}
         if PRO_BASE not in sizes or any(p not in sizes and os.path.exists(p) for p in paths):
-            raise RuntimeError("Pro GC size scan incomplete: " + scan.stderr.strip())
+            raise RuntimeError("caller cleanup size scan incomplete: " + scan.stderr.strip())
         total = sizes[PRO_BASE]
         floor = pro_gc_floor_gb(cfg)
         removed = []
-        min_idle_s = float((cfg.get("cleanup") or {}).get("wt_min_idle_s", 0))
+        min_idle_s = float(fleet.section(cfg, "cleanup").get("wt_min_idle_s", 0))
         target = min(cc["cap_gb"], cc.get("warm_state_cap_gib", cc["cap_gb"]))
         dry_free = pro_free_gb() if dry else None
         candidates = sorted(row for row in copies + caches if not
@@ -3382,7 +3357,7 @@ def cmd_pro_gc(cfg, dry=False):
                 try:
                     total = int(scan.stdout.split("\t", 1)[0]) / 1048576.0
                 except (ValueError, IndexError):
-                    raise RuntimeError("Pro GC store size scan incomplete: " + scan.stderr.strip())
+                    raise RuntimeError("caller cleanup store size scan incomplete: " + scan.stderr.strip())
         per = {}
         for used, name, path, repo, kind in sorted(copies, reverse=True):
             if name in removed or name in live or (warm and name.startswith("warm-")):
@@ -3406,14 +3381,11 @@ def cmd_pro_gc(cfg, dry=False):
             try:
                 total = int(scan.stdout.split("\t", 1)[0]) / 1048576.0
             except (ValueError, IndexError):
-                raise RuntimeError("Pro GC store size scan incomplete: " + scan.stderr.strip())
+                raise RuntimeError("caller cleanup store size scan incomplete: " + scan.stderr.strip())
         cache_path = os.path.join(PRO_BASE, "tmp", ".gc-size")
         if not dry:
             try:
-                temp_path = cache_path + ".%d" % os.getpid()
-                with open(temp_path, "w") as stream:
-                    json.dump({"time": time.time(), "size_gb": total}, stream)
-                os.replace(temp_path, cache_path)
+                io_state.write_json(cache_path, {"time": time.time(), "size_gb": total})
             except OSError as error:
                 print("[pro-gc] cannot cache store size: %s" % error, file=sys.stderr)
         print(json.dumps({"ts": now_iso(), "removed": removed, "allocated_gb": round(total, 2),
@@ -3424,8 +3396,8 @@ def cmd_pro_gc(cfg, dry=False):
 
 
 class ProCopyBackend(SSHBackend):
-    """Runs cr_remote.py on the Pro itself with base PRO_BASE (no ssh): same seed / sync / deps / run / copy-back."""
-    def git_seed(self, root, files, wt_name):      # Pro copies are local clones already; the Git mirror path is minis-only
+    """Runs cr_remote.py on the caller itself with base PRO_BASE (no ssh): same seed / sync / deps / run / copy-back."""
+    def git_seed(self, root, files, wt_name):      # caller copies are local clones already; the Git mirror path is minis-only
         self.git_delta = None
         self.last_git_seed = None
         return None
@@ -3438,8 +3410,7 @@ class ProCopyBackend(SSHBackend):
         common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
         mirror = os.path.join(PRO_BASE, "mirrors", key + ".git")
         os.makedirs(os.path.dirname(mirror), exist_ok=True)
-        with open(mirror + ".lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with locks.held(mirror + ".lock"):
             if not os.path.isdir(mirror):
                 subprocess.run(["git", "init", "--bare", "-q", mirror], check=True, capture_output=True)
             alternate = os.path.join(mirror, "objects", "info", "alternates")
@@ -3481,7 +3452,7 @@ class ProCopyBackend(SSHBackend):
     def base(self):
         return PRO_BASE
 
-    def ssh_base(self, mux=True):
+    def ssh_base(self):
         raise RuntimeError("the Pro copy backend has no ssh")
 
     def _pre(self):
@@ -3500,31 +3471,19 @@ class ProCopyBackend(SSHBackend):
         return None
 
     def seed(self, wt_name, sources, files, root):
-        stale_s = SEED_STALE_LOCK_S
-        hdr = json.dumps({"sources": sorted(set(sources)), "root": root, "owner_host": caller_name(self.cfg), "max_conc": SEED_MAX_CONCURRENT,
-                          "stale_s": stale_s, "lock_wait_s": SEED_LOCK_WAIT_S, "nice": SEED_NICE,
-                          "generated_dirs": SEED_GENERATED_DIRS}).encode()
-        man = b"\0".join(x.encode("utf-8", "surrogateescape") for x in files)
         if getattr(self, "storage_job", None):
             self.ensure_runner()
         r = subprocess.run(["/usr/bin/python3", "-B", "-c", SEED_PY, PRO_BASE, wt_name, self.runner_path],
-                           input=hdr + b"\n" + man,
-                           capture_output=True, timeout=300 + stale_s + 120, env=_pro_env(), preexec_fn=self._pre())
-        try:
-            out = json.loads(r.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
-        except Exception:
-            raise RuntimeError("seed: no result (exit %d): %s" % (r.returncode, r.stderr.decode("utf-8", "replace").strip()[-300:]))
-        return out if out.get("seeded") else None
+                           input=self._seed_input(sources, files, root),
+                           capture_output=True, timeout=300 + SEED_STALE_LOCK_S + 120, env=_pro_env(), preexec_fn=self._pre())
+        return self._parse_seed_result(r, "exit")
 
     def sync(self, root, files, wt_name, seed_sources=None):
         t0 = time.time()
         self.last_seed = None
         for d in ("wt", "tmp", "results", "running", "nmcache", "node"):
             os.makedirs(os.path.join(PRO_BASE, d), exist_ok=True)
-        fd, lst = tempfile.mkstemp(prefix="cr-files-")
-        with os.fdopen(fd, "wb") as f:
-            f.write(b"\0".join(x.encode("utf-8", "surrogateescape") for x in files
-                               if not x.endswith("/") and not os.path.islink(os.path.join(root, x))))
+        lst = self._write_files_from(root, files)
         dest = os.path.join(PRO_BASE, "wt", wt_name)
         os.makedirs(dest, exist_ok=True)
         flags = "-rlptW" + ("c" if self.last_seed else "")
@@ -3544,11 +3503,9 @@ class ProCopyBackend(SSHBackend):
             with open(os.path.join(dest, ".heavy", "git-seed"), "w") as stream:
                 json.dump({"sha": facts["commit"], "mirror": os.path.basename(mirror)}, stream)
             self.last_git_seed = {"hit": True, "metadata_only": True}
-        try:
+        with suppress(OSError):
             os.makedirs(os.path.join(dest, ".heavy"), exist_ok=True)
             open(os.path.join(dest, ".heavy", "repo"), "w").write(repo_key(root) + "\n")
-        except OSError:
-            pass
         return time.time() - t0
 
     def run(self, header, manifest):
@@ -3562,17 +3519,13 @@ class ProCopyBackend(SSHBackend):
 
         def on_sig(signum, frame):
             state["sig"] = signum
-            try:
+            with suppress(Exception):
                 p.stdin.close()      # the runner sees EOF on stdin -> kills the job's process group
-            except Exception:
-                pass
         previous = {s: signal.signal(s, on_sig) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         try:
-            try:
+            with suppress(BrokenPipeError):
                 p.stdin.write(json.dumps(header).encode() + b"\n" + manifest)
                 p.stdin.flush()
-            except BrokenPipeError:
-                pass
 
             def heartbeat():
                 while p.poll() is None and not state["sig"]:
@@ -3601,13 +3554,7 @@ class ProCopyBackend(SSHBackend):
                 data = stream.read()
         except OSError:
             return 1
-        files = [x for x in data.split(b"\0") if x and copyback_phase_matches(self, x)]
-        if not files:
-            return 0
-        with tempfile.NamedTemporaryFile(prefix="cr-back-", delete=True) as lst:
-            lst.write(b"\0".join(files) + b"\0"); lst.flush()
-            return copyback_rsync(self, ["--from0", "--files-from=" + lst.name,
-                                  os.path.join(PRO_BASE, "wt", wt_name) + "/", root + "/"], root)
+        return self._pull_changed_data(data, lambda: [os.path.join(PRO_BASE, "wt", wt_name) + "/"], root)
 
     def pull(self, wt_name, rel, root):
         src = os.path.join(PRO_BASE, "wt", wt_name, rel.rstrip("/"))
@@ -3838,13 +3785,11 @@ SEEDS_DEFAULTS = {"enabled": True, "repos": None, "slot_free_mb": 50.0, "max_pac
 def seeds_cfg(cfg):
     """routing.json `seeds`: {enabled, repos (null = every git worktree, else list of owner__repo keys), slot_free_mb
     (a seeded job whose delta is at most this skips the copy-in slot cap), max_pack_mb, periodic_paths}."""
-    d = dict(SEEDS_DEFAULTS)
-    d.update({k: v for k, v in ((cfg or {}).get("seeds") or {}).items() if not k.startswith("_")})
-    return d
+    return fleet.settings(cfg or {}, "seeds", SEEDS_DEFAULTS)
 
 
 def overlay_copy_rule(cfg, host, root):
-    """rule R018/R019/R022: machines.<host>.overlay_copies {enabled, repos: {key: bool}, deps,
+    """machines.<host>.overlay_copies {enabled, repos: {key: bool}, deps,
     trees_cap_gb, tree_idle_h, release_after_s, shared_lower_repos}. For a git worktree (or a snapshot that names one) of a repository whose
     switch is on, the job gets a per-job copy ovl-<job> that the host mounts as overlay layers (clean tree of the
     commit + node_modules cache entry + a throwaway upper). -> the rule to send, or None (the normal reused copy)."""
@@ -3872,7 +3817,7 @@ SEED_MARKER = ".heavy-seed.json"
 
 
 def seed_marker(root):
-    """Seed interface for non-git snapshot folders (quick.py's quick-input-*): a file <root>/.heavy-seed.json
+    """Seed interface for non-git snapshot folders: a file <root>/.heavy-seed.json
     {"worktree": "<git worktree the snapshot was built from>", "commit": "<sha, optional, default its HEAD>"} lets
     heavy check the snapshot's paths out of the mini's mirror and rsync only files whose content differs.
     -> dict or None (git roots never use a marker). The reader is in git_seed_common so an outside runner's seed uses the same rule."""
@@ -3886,7 +3831,7 @@ def commit_git_request(cfg, root, remote_ref=None, facts=None):
     Known commit inputs must either get that commit's Git state or fail before
     their command. Dirty worktree input is not rewritten or hidden in an index.
     """
-    if (cfg.get("sync", {}).get("copy_hygiene") or {}).get("git_state", "off") != "required":
+    if (fleet.section(cfg, "sync").get("copy_hygiene") or {}).get("git_state", "off") != "required":
         return None
     marker = seed_marker(root)
     source = marker["worktree"] if marker else root
@@ -3917,13 +3862,11 @@ def seed_marker_problem(root):
     """Explain invalid snapshot markers after Git seed fails; do not change seed selection."""
     if os.path.lexists(os.path.join(root, ".git")):
         return None
-    try:
+    with suppress(OSError, subprocess.SubprocessError):
         probe = subprocess.run(["git", "-C", root, "rev-parse", "--is-inside-work-tree"],
                                capture_output=True, timeout=20, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
         if probe.returncode == 0 and probe.stdout.strip() == b"true":
             return None
-    except (OSError, subprocess.SubprocessError):
-        pass
     path = os.path.join(root, SEED_MARKER)
     try:
         with open(path) as stream:
@@ -3964,20 +3907,20 @@ def capability_probes(cfg, host_roles=None):
         if role and host_roles is not None and role not in host_roles:
             continue
         out[name] = spec
-    if pin := _GATE_JOB.get("node_pin"):
+    if pin := _GATE_JOB.node_pin:
         out["node@" + pin] = node_need.node_probe(pin)
     return out
+
+
+def git_source(root):
+    src = marker["worktree"] if (marker := seed_marker(root)) else root
+    return src if os.path.lexists(os.path.join(src, ".git")) else None
 
 
 def job_repo_key(root):
     """mirror key of the git worktree (or snapshot marker) at root, or None."""
     try:
-        marker = seed_marker(root)
-        src = marker["worktree"] if marker else root
-        if not os.path.lexists(os.path.join(src, ".git")):
-            return None
-        url = project_git.remote_url(src)
-        return mirror_key(url, src) if url else None
+        return mirror_key(project_git.remote_url(src), src) if (src := git_source(root)) else None
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
@@ -4034,7 +3977,7 @@ def required_capabilities(root, cls, cfg, requirements=(), command=""):
         repos, classes, needs = spec.get("repos") or [], spec.get("classes") or [], spec.get("requires_any") or []
         matches = spec.get("match_any") or []
         if "node_pin" in spec:
-            if spec["node_pin"] == _GATE_JOB.get("node_pin"):
+            if spec["node_pin"] == _GATE_JOB.node_pin:
                 names.append(name)
                 _STRICT_CAPS.add(name)
             continue
@@ -4077,21 +4020,13 @@ def capability_block(p, names):
 
 
 def seedable(root, cfg):
-    """True when a copy-in of root would go through the Git mirror (so placement need not avoid a host whose copy-in
-    slots are all held: a seeded job ships only its delta and skips the slot cap)."""
+    """A copy via the Git mirror ships only the delta and skips the copy-in slot cap."""
     sc = seeds_cfg(cfg)
     if not sc["enabled"] or os.environ.get("HEAVY_SEED") == "0" or os.environ.get("HEAVY_NO_SEED"):
         return False
-    marker = seed_marker(root)
-    src = marker["worktree"] if marker else root
-    if not os.path.lexists(os.path.join(src, ".git")):
-        return False
     if sc["repos"] is None:
-        return True
-    try:
-        return mirror_key(project_git.remote_url(src), src) in sc["repos"]
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False
+        return bool(git_source(root))
+    return (key := job_repo_key(root)) is not None and key in sc["repos"]
 
 
 def source_origin(url, root, max_hops=3):
@@ -4158,17 +4093,15 @@ def remote_ref_mirror_key(root, commit, git=None, *, scrubbed=False):
 
 
 def seed_sources_for(root):
-    """Pro worktree paths of root's repo (git worktree list; read-only), root first."""
+    """caller worktree paths of root's repo (git worktree list; read-only), root first."""
     out = [root]
-    try:
+    with suppress(Exception):
         env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
         r = subprocess.run(["git", "-C", root, "worktree", "list", "--porcelain"], capture_output=True, text=True, env=env, timeout=10)
         for l in r.stdout.splitlines():
             if l.startswith("worktree "):
                 p = l[9:].strip()
                 out += [p, os.path.realpath(p)]
-    except Exception:
-        pass
     return list(dict.fromkeys(out))
 
 
@@ -4179,7 +4112,7 @@ def class_prefer(cls, cfg):
 def repo_key(root):
     """Shared git dir of root (same for every worktree of one repo); root itself when not a git checkout."""
     g = os.path.join(root, ".git")
-    try:
+    with suppress(OSError):
         if os.path.isdir(g):
             return os.path.realpath(g)
         line = open(g).read().strip()
@@ -4189,8 +4122,6 @@ def repo_key(root):
             if os.path.isfile(cd):
                 return os.path.realpath(os.path.join(gd, open(cd).read().strip()))
             return os.path.realpath(gd)
-    except OSError:
-        pass
     return os.path.realpath(root)
 
 
@@ -4200,9 +4131,7 @@ BUSY_DEFAULTS = {"enabled": True, "mini_busy_threshold": 80, "pro_busy_threshold
 
 
 def busy_cfg(cfg):
-    d = dict(BUSY_DEFAULTS)
-    d.update({k: v for k, v in (cfg.get("busy") or {}).items() if not k.startswith("_")})
-    return d
+    return fleet.settings(cfg, "busy", BUSY_DEFAULTS)
 
 
 def busy_of(load1, cores, mem_free_pct, cpu_pct=None, pressure_lvl=None, parts=None):
@@ -4278,10 +4207,8 @@ def _host_cpu_ticks():
         host = lib.mach_host_self()
         buf, cnt = (ctypes.c_uint * 4)(), ctypes.c_uint(4)
         kr = lib.host_statistics(host, 3, buf, ctypes.byref(cnt))       # 3 = HOST_CPU_LOAD_INFO, 4 = CPU_STATE_MAX
-        try:
+        with suppress(Exception):
             lib.mach_port_deallocate(ctypes.c_uint.in_dll(lib, "mach_task_self_"), host)
-        except Exception:
-            pass
         if kr != 0 or cnt.value < 4:
             return None
         return [int(x) for x in buf]
@@ -4293,9 +4220,7 @@ def _cpu_from_ticks(prev, cur):
     """busy% between two tick samples (32-bit counters may wrap), or None when no time passed."""
     d = [(c - p) % 2 ** 32 for p, c in zip(prev, cur)]
     total = sum(d)
-    if total <= 0:
-        return None
-    return 100.0 * (d[0] + d[1] + d[3]) / total
+    return None if total <= 0 else 100.0 * (d[0] + d[1] + d[3]) / total
 
 
 def _iostat_cpu():
@@ -4351,18 +4276,16 @@ def pro_cpu_pct(prev=None, now=None, ewma_s=30.0):
 
 
 def pro_busy(cfg):
-    """Same measure on the Pro, locally: host CPU utilisation (EWMA ~30s), 100 - kern.memorystatus_level and
+    """Same measure on the caller, locally: host CPU utilisation (EWMA ~30s), 100 - kern.memorystatus_level and
     kern.memorystatus_vm_pressure_level, load1 only as a 1.5x-cores guard (cached busy.cache_s). Never raises."""
     f = os.path.join(CACHE, "busy-pro.json")
     j = {}
-    try:
+    with suppress(Exception):
         j = json.load(open(f))
         if time.time() - j["_t"] < busy_cfg(cfg)["cache_s"]:
             if j.get("parts"):
                 BUSY_PARTS[LOCAL_HOST] = j["parts"]
             return tuple(j["b"])
-    except Exception:
-        pass
     load1, cores = os.getloadavg()[0], os.cpu_count() or 14
     try:
         _, lvl = pro_mem_avail_gb()
@@ -4374,11 +4297,9 @@ def pro_busy(cfg):
         st, parts = {}, {"cpu_src": "load1"}
         b = busy_of(load1, cores, -1, parts=parts)
     BUSY_PARTS[LOCAL_HOST] = parts
-    try:
+    with suppress(Exception):
         ensure_cache()
-        write_json_atomic(f, {"_t": time.time(), "b": list(b), "cpu": st, "parts": parts})
-    except Exception:
-        pass
+        io_state.write_json(f, {"_t": time.time(), "b": list(b), "cpu": st, "parts": parts})
     return b
 
 
@@ -4396,16 +4317,13 @@ def recent_picks():
 def record_pick(host, kind, repo, cfg):
     """Burst guard + affinity memory: [t, host, points, repo, kind], kept 6h (max 400)."""
     pts = float((busy_cfg(cfg).get("burst_points") or {}).get(kind, 5))
-    try:
+    with suppress(Exception):
         ensure_cache()
-        with state_open(_picks_file() + ".lock") as lk:
-            fcntl.flock(lk, fcntl.LOCK_EX)
+        with locks.held(_picks_file() + ".lock", opener=state_open):
             now = time.time()
             p = [x for x in recent_picks() if now - x[0] < 6 * 3600][-399:]
             p.append([now, host, pts, repo, kind])
-            write_json_atomic(_picks_file(), p)
-    except Exception:
-        pass
+            io_state.write_json(_picks_file(), p)
 
 
 def burst_pts(host, cfg, picks=None):
@@ -4415,7 +4333,7 @@ def burst_pts(host, cfg, picks=None):
 
 
 def busy_snapshot(cfg, *, cached_only=False):
-    """{host: busy%} for every mini (None = unreachable) and the Pro, plus {host: burst points} where nonzero."""
+    """{host: busy%} for every mini (None = unreachable) and the caller, plus {host: burst points} where nonzero."""
     picks = recent_picks()
     out, burst = {}, {}
     for h in cfg["machines"]:
@@ -4435,7 +4353,7 @@ def busy_snapshot(cfg, *, cached_only=False):
 def probe_cache_file(name, cfg):
     m = cfg["machines"][name]
     identity = [m.get("ssh_host", name), m.get("ssh_opts", [])]
-    scope, pin = capability_cache_scope(), _GATE_JOB.get("node_pin")
+    scope, pin = capability_cache_scope(), _GATE_JOB.node_pin
     if scope != "live" or pin:
         identity.extend((scope, pin) if pin else (scope,))
     setting = gate_storage_rule(m)
@@ -4477,12 +4395,8 @@ def last_probe_pressure(name, cfg):
 def mark_down(name, cfg):
     ensure_cache()
     path = probe_cache_file(name, cfg)
-    try:
-        with open(path) as stream:
-            previous = json.load(stream)
-    except (OSError, ValueError):
-        previous = {}
-    write_json_atomic(path, {"_t": time.time(), "p": None,
+    previous = io_state.read_object(path)
+    io_state.write_json(path, {"_t": time.time(), "p": None,
                              "last_good": previous.get("p") or previous.get("last_good"),
                              "gate_verdicts": previous.get("gate_verdicts"),
                              "good_t": previous.get("good_t", previous.get("_t", 0))})
@@ -4529,10 +4443,7 @@ def busy_over_recent_ticks(probe, previous):
 
 
 def cached_probe(name, cfg, fresh=False, ttl=None):
-    """Health check, cached and single-flight. Without it, ~48 waiting clients each
-    ran their own ssh probe every poll (5 s TTL, no lock; fresh=True bypassed the cache), ~230 heavy processes and
-    load 24 on the 14-core Pro, probes timed out locally and healthy minis showed UNREACHABLE. Now one client per
-    host refreshes under a flock (others read the cache, up to PROBE_STALE_OK_S old, or wait for the holder);
+    """One client per host refreshes under a lock. Others wait or read the cached result.
     Up results live for probe_cache_s (12 s). The backend retries a failed probe directly. Down results
     live for down_cache_s so a single transport failure can be checked again within seconds."""
     if host_excluded(name, cfg):
@@ -4551,16 +4462,13 @@ def cached_probe(name, cfg, fresh=False, ttl=None):
     j = _read_probe_cache(cf)
     limit = (ttl_up if j and j.get("p") else ttl_down)
     if j is not None and not j.get("p") and "retried" not in j:
-        limit = 0        # a "down" entry from a pre-retry client (its probe timed out on the loaded Pro) is not trusted
+        limit = 0        # a "down" entry from a pre-retry client (its probe timed out on the loaded caller) is not trusted
     if fresh:
         limit = min(limit, PROBE_FRESH_COLLAPSE_S)
     if usable(j, limit):
         return j["p"]
-    lock = state_open(cf + ".refresh.lock")
-    try:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with state_open(cf + ".refresh.lock") as lock:
+        if not locks.acquired(lock):
             # another client is probing this host right now
             if j is not None and j.get("p") and usable(j, PROBE_STALE_OK_S):
                 return j["p"]
@@ -4570,11 +4478,8 @@ def cached_probe(name, cfg, fresh=False, ttl=None):
                 k = _read_probe_cache(cf)
                 if k is not None and k.get("_t", 0) > (j or {}).get("_t", 0) and usable(k, ttl_up if k.get("p") else ttl_down):
                     return k["p"]
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if locks.acquired(lock):
                     break                      # holder is gone without writing: probe ourselves
-                except BlockingIOError:
-                    continue
             else:
                 return j["p"] if usable(j, PROBE_STALE_OK_S) else None
         k = _read_probe_cache(cf)             # double-check under the lock
@@ -4590,27 +4495,19 @@ def cached_probe(name, cfg, fresh=False, ttl=None):
             p["_probe_t"] = time.time()          # lets the idle gate charge jobs placed after this sample
             if isinstance(backend, SSHBackend):
                 p["_runner_digest"] = backend.runner_digest
-        try:
+        with suppress(Exception):
             previous = _read_probe_cache(cf) or {}
             if isinstance(p, dict):
                 busy_over_recent_ticks(p, previous.get("p") or previous.get("last_good"))
                 if "cpu_tick_interval_s" not in p and type(p.get("cpu_now")) in (int, float) and p["cpu_now"] >= 0:
                     p["cpu_busy"] = p["cpu_now"]
             last_good = p or previous.get("p") or previous.get("last_good")
-            write_json_atomic(cf, {"_t": time.time(), "p": p, "last_good": last_good,
+            io_state.write_json(cf, {"_t": time.time(), "p": p, "last_good": last_good,
                                    "gate_verdicts": merge_gate_verdicts(p, previous, p["_probe_t"] if p else time.time()),
                                    "fail_streak": 0 if p else (int(previous.get("fail_streak", 0)) + 1 if not previous.get("p") else 1),
                                    "good_t": time.time() if p else previous.get("good_t", previous.get("_t", 0)),
                                    "by": os.getpid(), "retried": p is None})
-        except Exception:
-            pass
         return p
-    finally:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        lock.close()
 
 
 def admit_on_cpu(name, p, cfg):
@@ -4618,7 +4515,7 @@ def admit_on_cpu(name, p, cfg):
     sample) where it would read load1. On a laptop load1 was 65-82 with 49 % real idle: a land tool kept
     about 16 Python processes runnable at 0 % CPU and mediaanalysisd ran; every job was refused by load1. CI runs at
     nice 10 there, and the memory line and disk floor stay. -> the probe to admit with (a copy; p is not changed)."""
-    machine = (cfg.get("machines") or {}).get(name) or {}
+    machine = fleet.machine(cfg, name)
     if not p or machine.get("admit_on") != "cpu":
         return p
     busy = p.get("cpu_busy")
@@ -4639,9 +4536,7 @@ DISK_DEFAULTS = {"enabled": True, "min_free_gb": 15, "hard_floor_gb": 8, "cache_
 
 
 def disk_cfg(cfg):
-    d = dict(DISK_DEFAULTS)
-    d.update({k: v for k, v in (cfg.get("disk") or {}).items() if not k.startswith("_")})
-    return d
+    return fleet.settings(cfg, "disk", DISK_DEFAULTS)
 
 
 def disk_free_from_df(text, min_inode_free_pct=10.0):
@@ -4669,20 +4564,17 @@ def mini_free_gb(name, cfg):
     ttl = float(disk_cfg(cfg)["cache_s"])
 
     def cached():
-        try:
+        with suppress(Exception):
             j = json.load(open(f))
             if time.time() - j["_t"] < ttl:
                 return True, j["gb"]
-        except Exception:
-            pass
         return False, None
 
     ok, gb = cached()
     if ok:
         return gb
     ensure_cache()
-    with state_open(f + ".lock") as lock:          # single-flight df per host (waiting clients herded here too)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with locks.held(f + ".lock", opener=state_open):          # single-flight df per host (waiting clients herded here too)
         ok, gb = cached()
         if ok:
             return gb
@@ -4690,7 +4582,7 @@ def mini_free_gb(name, cfg):
         try:
             linux = host_platform(name, cfg) == "linux"
             # A Linux host also reports the job-root folder (/var/tmp) and /tmp, by space and by
-            # inodes. A /tmp tmpfs once ran out of inodes (83 %) with 2.9 GB used, and a gate failed with ENOSPC.
+            # inodes.
             # The lowest free space counts; under disk.min_inode_free_pct (10) free inodes on one of them = 0 GB.
             command = ("/bin/df -Pk ~ /var/tmp /tmp | /usr/bin/tail -n +2; echo INODES; /bin/df -Pi /var/tmp /tmp | /usr/bin/tail -n +2"
                        if linux else "/bin/df -Pk ~ | /usr/bin/tail -1")
@@ -4701,10 +4593,8 @@ def mini_free_gb(name, cfg):
                 gb = disk_free_from_df(r.stdout, float(disk_cfg(cfg).get("min_inode_free_pct", 10)))
         except Exception:
             gb = None
-        try:
-            write_json_atomic(f, {"_t": time.time(), "gb": gb})
-        except Exception:
-            pass
+        with suppress(Exception):
+            io_state.write_json(f, {"_t": time.time(), "gb": gb})
         return gb
 
 
@@ -4713,19 +4603,13 @@ GATE_DEFAULTS = {"enabled": True, "cache_s": 30, "err_cache_s": 10, "remote_inte
                  "local_floor_gb": 100, "min_need_gb": 0.5,
                  "default_need_gb": {"quick": 2, "medium": 5, "heavy": 5, "browser": 5},
                  "history_n": 20, "min_samples": 5, "percentile": 90}
-_GATE_JOB = {}      # candidate identity and resource needs; empty = report-only (status)
+_GATE_JOB = job_record.Job()      # candidate identity and resource needs; empty = report-only (status)
 
 
 def gate_cfg(cfg):
-    d = dict(GATE_DEFAULTS)
-    d["default_need_gb"] = dict(GATE_DEFAULTS["default_need_gb"])
-    for k, v in (cfg.get("disk_gate") or {}).items():
-        if k.startswith("_"):
-            continue
-        if k == "default_need_gb" and isinstance(v, dict):
-            d[k].update(v)
-        else:
-            d[k] = v
+    d = fleet.settings(cfg, "disk_gate", GATE_DEFAULTS)
+    need = d["default_need_gb"]
+    d["default_need_gb"] = {**GATE_DEFAULTS["default_need_gb"], **need} if isinstance(need, dict) else need
     return d
 
 
@@ -4740,7 +4624,7 @@ def need_gb(kind, cfg):
     gc = gate_cfg(cfg)
     dflt = float(gc["default_need_gb"].get(kind, gc["default_need_gb"].get("medium", 5)))
     vals = []
-    try:
+    with suppress(OSError):
         lines = log_rotation.newest(TIMING_LOG, 2 << 20).decode("utf-8", "replace").splitlines()
         for l in reversed(lines):
             if '"disk_gb": ' not in l:
@@ -4753,8 +4637,6 @@ def need_gb(kind, cfg):
                 vals.append(float(t["disk_gb"]))
                 if len(vals) >= int(gc["history_n"]):
                     break
-    except OSError:
-        pass
     if len(vals) < int(gc["min_samples"]):
         return dflt
     return round(max(float(gc["min_need_gb"]), _pctl(vals, gc["percentile"])), 2)
@@ -4765,28 +4647,20 @@ def need_gb(kind, cfg):
 # authentication, so the remote command never ran and a retry cannot double-run a job.
 _SSH_PREAUTH_RE = re.compile(r"^(?:ssh: )?(?:kex_exchange_identification|ssh_exchange_identification):"
                              r"|^connection (?:reset|closed) by \S+ port \d+\s*$", re.M)
-SSH_PREAUTH_BACKOFF_S = (1.0, 3.0, 6.0)      # waits before attempts 2..4 (plus 0-1 s jitter)
-COPYBACK_BACKOFF_S = (0, 3, 8, 20)           # copy-back attempts 1..4 (plus 0-1 s jitter before 2..4)
+SSH_PREAUTH_BACKOFF = retry.Backoff((1.0, 3.0, 6.0))
+SSH_BACKOFF = retry.Backoff((.5, 1.0, 1.5), jitter=0)
+COPYBACK_BACKOFF = retry.Backoff((3, 8, 20))
 COPYBACK_TRANSPORT_RC = (255, 10, 12, 30, 35)  # ssh 255; rsync socket / protocol / timeout errors
 RSYNC_ATTEMPT_TIMEOUT_S = 20 * 60
-
-
-def copy_in_backoff(job):
-    """The copy-in attempts of a job. A timing-sensitive (whole-host) job gets one attempt. Its mini is
-    closed to other jobs while it holds it, so a failed copy-in gives the mini back at once: the job goes back to the
-    queue (the next pass sends `requeue`) instead of holding the mini through 4 attempts."""
-    if (((job or {}).get("peak") or {}).get("timing_sensitive")):
-        return COPYBACK_BACKOFF_S[:1]
-    return COPYBACK_BACKOFF_S
 
 
 def fresh_sync_cfg(cfg):
     """The sync settings as they are NOW (routing.json), so a copy-in retry uses a limit an operator raised while
     the job waited; the job's cfg if the config cannot be read."""
     try:
-        return (load_cfg().get("sync") or {})
+        return fleet.section(load_cfg(), "sync")
     except Exception:
-        return (cfg or {}).get("sync") or {}
+        return fleet.section(cfg or {}, "sync")
 
 
 def rsync_io_timeout(cfg):
@@ -4799,7 +4673,7 @@ def rsync_io_timeout(cfg):
 def copyin_idle(cfg):
     """The idle limit of a copy-in rsync (sync.copyin_idle_s, default 180; 0 = none), read fresh for every call. Before,
     the git-seed and remote-ref pack shipping of a pack under seeds.slot_free_mb used a fixed 180 s and printed no
-    progress, so a slow link ended it as exit 30 (one job lost its copy-ins for 40 min)."""
+    progress, so a slow link ended it as exit 30."""
     try:
         return float(fresh_sync_cfg(cfg).get("copyin_idle_s", 180) or 0) or None
     except (TypeError, ValueError):
@@ -4886,21 +4760,15 @@ def _capture_process(args, timeout, input, text, env, kill_group, idle_s):
                 timed_out = idle_hit = True
                 break
             if not readers and writer is None:
-                try:
+                with suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=None if deadline is None else max(0.1, deadline - time.monotonic()))
-                except subprocess.TimeoutExpired:
-                    pass
                 continue
             pump(0.05 if deadline is None else min(0.05, max(0.0, deadline - time.monotonic())))
         if timed_out:
-            try:
+            with suppress(ProcessLookupError):
                 (os.killpg if kill_group else os.kill)(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
+            with suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
         for _ in range(64):                       # drain what is already buffered; never wait for EOF
             if not readers:
                 break
@@ -4910,11 +4778,9 @@ def _capture_process(args, timeout, input, text, env, kill_group, idle_s):
                 break
     finally:
         for stream in (proc.stdin, proc.stdout, proc.stderr):
-            try:
+            with suppress(OSError):
                 if stream is not None:
                     stream.close()
-            except OSError:
-                pass
     out_v = out.decode("utf-8", "replace") if text else bytes(out)
     err_v = err.decode("utf-8", "replace") if text else bytes(err)
     if timed_out:
@@ -5015,17 +4881,13 @@ def run_copyback_rsync(args, idle_s):
                 break
             if time.monotonic() - last_progress >= idle_s or time.monotonic() - started >= RSYNC_ATTEMPT_TIMEOUT_S:
                 timed_out = True
-                try:
+                with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
                 try:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
-                    try:
+                    with suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
                 break
         rc = proc.wait()
     finally:
@@ -5095,7 +4957,7 @@ def copyback_rsync(be, args, label):
             return 1
         args = args[:-1] + ([] if state.get("plain") else ["--compare-dest=" + live]) + [staged]
     try:
-        idle = max(1, int(be.cfg.get("copy_back", {}).get("idle_s", 300)))
+        idle = max(1, int(fleet.section(be.cfg, "copy_back").get("idle_s", 300)))
     except (TypeError, ValueError, AttributeError):
         idle = 300
     if state.get("plain"):
@@ -5181,8 +5043,7 @@ def local_linux_disk_probe(name, machine, cfg):
     if (name != AGENT_HOME_HOST or not isinstance(path, str) or not os.path.isabs(path)
             or not sys.platform.startswith("linux") or caller_name(cfg) != name):
         return None
-    callers = (cfg.get("callers") or {}).get("hosts") or {}
-    hostnames = (callers.get(name) or {}).get("hostnames") or []
+    hostnames = fleet.caller(cfg, name).get("hostnames") or []
     local = socket.gethostname().split(".")[0].lower()
     if local not in {hostname.split(".")[0].lower() for hostname in hostnames} or not os.path.isdir(path):
         return None
@@ -5194,8 +5055,24 @@ def local_linux_disk_probe(name, machine, cfg):
     return result if result.returncode == 0 else None
 
 
-def mini_disk_state(name, cfg, fresh=False):
-    """Probe disk and swap state, with short last-good reuse after transient SSH errors."""
+def disk_probe_command(name, cfg):
+    cmd = "/bin/df -Pk ~ | /usr/bin/tail -1"
+    if fleet.machine(cfg, name).get("platform") == "linux":
+        return cmd + LINUX_MEMORY_LINES      # the same SWAP / PRESSURE / Swapins / Swapouts lines from /proc
+    return cmd + '; echo "SWAP $(/usr/sbin/sysctl -n vm.swapusage)"; echo "PRESSURE $(/usr/sbin/sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null)"; /usr/bin/vm_stat | /usr/bin/egrep "^Swap(ins|outs):"'
+
+
+def probe_reading(reply):
+    """The disk_probe_command output a runner returned in `reply`, shaped like the SSH result, or None."""
+    probe = (reply or {}).get("disk_probe")
+    if not isinstance(probe, dict) or probe.get("returncode") != 0 or not isinstance(probe.get("stdout"), str):
+        return None
+    return subprocess.CompletedProcess("disk_probe", 0, probe["stdout"], str(probe.get("stderr") or ""))
+
+
+def mini_disk_state(name, cfg, fresh=False, reading=None):
+    """Probe disk and swap state, with short last-good reuse after transient SSH errors. `reading` is a probe the
+    runner already ran (probe_reading); it replaces the SSH probe."""
     gc = gate_cfg(cfg)
     machine = cfg["machines"][name]
     max_good_age = 60 if name == AGENT_HOME_HOST else 300
@@ -5205,8 +5082,7 @@ def mini_disk_state(name, cfg, fresh=False):
     with ExitStack() as stack:
         try:
             ensure_cache()
-            lock = stack.enter_context(state_open(f + ".lock"))
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            stack.enter_context(locks.held(f + ".lock", opener=state_open))
         except OSError as error:
             why = "disk state cache failed: %s: %s" % (type(error).__name__, error)
             queue_note("disk probe host=%s error_type=%s: %s; no reuse" % (name, type(error).__name__, why), {})
@@ -5215,10 +5091,7 @@ def mini_disk_state(name, cfg, fresh=False):
         try:
             with open(f) as cached:
                 entry = json.load(cached)
-            # disk_gate.cache_s_by_host {"<mini>": seconds}. The swap rates of the memory guard
-            # are the average since the probe before, and one result is used for cache_s. A burst of 2 to 5 s (3.6
-            # to 6.1 % of the sampler's lines) closed a mini for 30 to 60 s (19 to 25 % of the time). A shorter time
-            # on a mini makes the guard follow the burst. Absent: cache_s.
+            # A shorter probe cache lets the swap guard recover sooner after a burst.
             by_host = gc.get("cache_s_by_host")
             known_ttl = by_host.get(name, gc["cache_s"]) if isinstance(by_host, dict) else gc["cache_s"]
             ttl = min(float(known_ttl), max_good_age) if entry["s"].get("known") else float(gc["err_cache_s"])
@@ -5226,18 +5099,14 @@ def mini_disk_state(name, cfg, fresh=False):
                 return _disk_probe_result(entry, max_good_age)
         except (OSError, ValueError, KeyError, TypeError):
             entry = {}
-        cmd = "/bin/df -Pk ~ | /usr/bin/tail -1"
-        if ((cfg.get("machines") or {}).get(name) or {}).get("platform") == "linux":
-            cmd += LINUX_MEMORY_LINES      # the same SWAP / PRESSURE / Swapins / Swapouts lines from /proc
-        else:
-            cmd += '; echo "SWAP $(/usr/sbin/sysctl -n vm.swapusage)"; echo "PRESSURE $(/usr/sbin/sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null)"; /usr/bin/vm_stat | /usr/bin/egrep "^Swap(ins|outs):"'
         prev = entry.get("s", {})
         if prev.get("transient_ssh_error"):
             prev = (entry.get("good") or {}).get("s", {})
         s = {"known": False, "ok": False, "why": "disk state unknown"}
         try:
-            r = local_linux_disk_probe(name, machine, cfg)
+            r = local_linux_disk_probe(name, machine, cfg) or reading
             if r is None:
+                cmd = disk_probe_command(name, cfg)
                 backend = backend_for(name, cfg)
                 transport = {"lane": "probe"} if name in (LEGACY_OWNER, AGENT_HOME_HOST) else {}
                 timeout = 30 if name == AGENT_HOME_HOST else (20 if last_probe_pressure(name, cfg) else 10)
@@ -5248,7 +5117,7 @@ def mini_disk_state(name, cfg, fresh=False):
                          transient_ssh_error=r.returncode == 255 and _disk_transient_ssh_error(r.stderr))
             else:
                 lines = [line for line in r.stdout.splitlines() if line.strip()]
-                try:
+                with suppress(Exception):
                     _pressure = [line for line in lines if line.startswith("PRESSURE ")]
                     if _pressure and _pressure[0][9:].strip() in ("1", "2", "4"):
                         s["pressure_level"] = int(_pressure[0][9:].strip())
@@ -5288,8 +5157,6 @@ def mini_disk_state(name, cfg, fresh=False):
                         s["swap_rates_measured_t"] = s["swap_t"]
                     elif _counters_ok and 0 <= _age < 5 and prev.get("swap_rates_measured_t") is not None:
                         s["swap_rates_measured_t"] = prev["swap_rates_measured_t"]
-                except Exception:
-                    pass
                 lines = [line for line in lines if not line.startswith(("SWAP ", "PRESSURE ", "Swapins:", "Swapouts:"))]
                 s["home_free_gb"] = int(lines[0].split()[3]) / 1048576.0
                 s.update(known=True, ok=True, why="internal disk probed")
@@ -5307,10 +5174,8 @@ def mini_disk_state(name, cfg, fresh=False):
         elif s.get("transient_ssh_error") and entry.get("good"):
             updated["good"] = entry["good"]
         result = _disk_probe_result(updated, max_good_age)
-        try:
-            write_json_atomic(f, updated)
-        except OSError:
-            pass
+        with suppress(OSError):
+            io_state.write_json(f, updated)
         if not s.get("ok"):
             reuse = "; reused last good disk state age=%ss" % result["age_s"] if result.get("reused") else "; no reuse"
             queue_note("disk probe host=%s error_type=%s: %s%s" % (name, s.get("error_type", "Unknown"), s["why"], reuse), {})
@@ -5345,20 +5210,20 @@ def gate_reserved_gb(name, p, cfg):
 
 
 def job_disk_need(cfg, kind=None):
-    kind = kind or _GATE_JOB.get("kind") or "medium"
-    measured = _GATE_JOB.get("need_gb") if _GATE_JOB.get("kind") == kind else None
+    kind = kind or _GATE_JOB.kind or "medium"
+    measured = _GATE_JOB.get("need_gb") if _GATE_JOB.kind == kind else None
     return float(need_gb(kind, cfg) if measured is None else measured)
 
 
 def host_disk_need(name, cfg, estimated):
     """A budgeted Mac reserves the write allowance that the runner can actually use."""
-    if cfg.get("machines", {}).get(name, {}).get("storage_budget"):
+    if fleet.machine(cfg, name).get("storage_budget"):
         return max(mac_write_allowance_default(cfg), estimated)
     return estimated
 
 
 def candidate_disk_need(name, cfg, estimated):
-    if cfg.get("machines", {}).get(name, {}).get("storage_budget"):
+    if fleet.machine(cfg, name).get("storage_budget"):
         allowance = _GATE_JOB.get("mac_disk_allowance_gib")
         if allowance is not None:
             return allowance
@@ -5372,7 +5237,7 @@ def mac_disk_profile(rows, signature, cfg):
     family = signature["family"]
     task_shape = signature.get("task_shape") if family.startswith("inline:") else None
     gate = gate_cfg(cfg)
-    macs = {host for host, machine in cfg.get("machines", {}).items() if machine.get("storage_budget")}
+    macs = {host for host, machine in fleet.section(cfg, "machines").items() if machine.get("storage_budget")}
     fallback = MAC_FAMILY_FALLBACK_GIB
     phase_samples, legacy_samples, preparation_samples = [], [], []
     legacy_risk = False
@@ -5435,8 +5300,7 @@ def disk_gate(name, cfg, p=None, kind=None, need=None, reservations=True, _after
         return True, "disk gate off"
     need = (candidate_disk_need(name, cfg, job_disk_need(cfg, kind)) if need is None
             else host_disk_need(name, cfg, float(need)))
-    # disk_gate.reservations false = real free space against one floor (with reservations the gate
-    # subtracted running jobs' reservations and refused hosts with 32 GB and 199 GB free)
+    # With reservations off, compare free space directly with the floor.
     res, nrun = gate_reserved_gb(name, p, cfg) if reservations and gc.get("reservations", True) is not False else (0, 0)
     check = None
     if name == LOCAL_HOST:
@@ -5472,7 +5336,7 @@ def disk_gate(name, cfg, p=None, kind=None, need=None, reservations=True, _after
 
 
 def infra_health(cfg):
-    settings = cfg.get("infra_health") or {}
+    settings = fleet.section(cfg, "infra_health")
     return HealthStore(os.path.join(DATA, "infra-health.json"),
                        drain_s=float(settings.get("drain_s", 60)),
                        window_s=float(settings.get("window_s", 600)),
@@ -5487,9 +5351,7 @@ def probe_health_reason(probe):
     writable = probe.get("jobs_writable")
     if writable is None:
         return "job directory writability probe unavailable"
-    if not writable:
-        return "job directory is not writable"
-    return None
+    return "job directory is not writable" if not writable else None
 
 
 def host_preflight(name, cls, cfg, probe, tools):
@@ -5497,7 +5359,7 @@ def host_preflight(name, cls, cfg, probe, tools):
     if reason:
         return False, reason
     absent = [tool for tool in tools if tool not in probe.get("tools", [])]
-    if _GATE_JOB.get("needs_docker") and "docker" not in probe.get("tools", []):
+    if _GATE_JOB.needs_docker and "docker" not in probe.get("tools", []):
         absent.append("docker")
     if absent:
         return False, "required tool unavailable: " + ", ".join(absent)
@@ -5509,18 +5371,18 @@ def host_preflight(name, cls, cfg, probe, tools):
     reason = job_capability_block(probe, _GATE_JOB)
     if reason:
         return False, reason
-    if _GATE_JOB.get("shared_services"):
+    if _GATE_JOB.shared_services:
         ok, reason = services_disk_preflight(name, cfg)
         if not ok:
             return False, reason
-    enforced = dict(cfg, disk_gate=dict(cfg.get("disk_gate") or {}, enabled=True, floor_observe_hosts=[]))
-    ok, note = disk_gate(name, enforced, probe, allow_gc=not _GATE_JOB.get("dry", False))
+    enforced = dict(cfg, disk_gate=dict(fleet.section(cfg, "disk_gate"), enabled=True, floor_observe_hosts=[]))
+    ok, note = disk_gate(name, enforced, probe, allow_gc=not _GATE_JOB.dry)
     return (True, None) if ok else (False, note)
 
 
 def services_disk_preflight(name, cfg):
     """Read the Docker volume's current free space before admitting shared services."""
-    minimum = int((cfg.get("services_disk") or {}).get("minimum_free_kib", 10 * 1024 * 1024))
+    minimum = int(fleet.section(cfg, "services_disk").get("minimum_free_kib", 10 * 1024 * 1024))
     # A Linux host runs Docker CE natively; its data root is on the host's own disk
     linux = host_platform(name, cfg) == "linux"
     command = ("/bin/df -Pk /var/lib/docker 2>/dev/null || /bin/df -Pk /var/lib" if linux else
@@ -5541,11 +5403,12 @@ def services_disk_preflight(name, cfg):
 def kick_storage_maintenance(name, cfg, gc, internal_need, civol_need):
     if not internal_need and not civol_need:
         return
-    try:
+    with suppress(OSError, ValueError):
         os.makedirs(LOCAL_RUN, exist_ok=True)
         stamp = os.path.join(LOCAL_RUN, ".storage-gc-" + hashlib.sha256(name.encode()).hexdigest())
-        with open(stamp, "a+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with locks.attempt(stamp, opener=lambda path: open(path, "a+")) as lock:
+            if lock is None:
+                return
             lock.seek(0)
             previous = float(lock.read() or 0)
             if time.time() - previous < 300:
@@ -5555,24 +5418,18 @@ def kick_storage_maintenance(name, cfg, gc, internal_need, civol_need):
             lock.write(str(time.time()))
             lock.flush()
         def maintain():
-            try:
+            with suppress(Exception):
                 backend_for(name, cfg).storage(None, action="maintain", internal_need_gb=internal_need,
                     civol_need_gb=civol_need, internal_scratch_gb=gc.get("internal_scratch_gb", 40),
                     civol_jobs_gb=gc.get("civol_jobs_gb", 40))
-            except Exception:
-                pass
         threading.Thread(target=maintain, daemon=True).start()
-    except (OSError, ValueError):
-        pass
 
 
-def job_disk_free(host, cfg):
-    """Available GiB on the host’s internal disk, or None if unknown."""
+def job_disk_free(host, cfg, reply=None):
+    """Available GiB on the host’s internal disk, or None if unknown. `reply` may carry the runner's disk probe."""
     try:
-        s = mini_disk_state(host, cfg, fresh=True)
-        if s.get("reused"):
-            return None
-        return s.get("home_free_gb")
+        s = mini_disk_state(host, cfg, fresh=True, reading=probe_reading(reply))
+        return None if s.get("reused") else s.get("home_free_gb")
     except Exception:
         return None
 
@@ -5586,7 +5443,7 @@ def peak_job_info(rows, root, cls, resource_kind, cmdstr, task, cfg, env):
         sig = peak_admission.signature(repo, cls, cmdstr, task, root, declared=env.get("HEAVY_RESERVE_CPUS"))
         sig = unit_batch_admission.history_signature(cfg, sig, task, env)
         history = peak_admission.PeakHistory(rows, settings)
-        cores = min((m.get("cores", 10) for m in (cfg.get("machines") or {}).values() if isinstance(m, dict)), default=10)
+        cores = min((m.get("cores", 10) for m in fleet.section(cfg, "machines").values() if isinstance(m, dict)), default=10)
         cpus, source, samples = peak_admission.reserve(history, sig, resource_kind, cmdstr, settings,
                                                        declared=env.get("HEAVY_RESERVE_CPUS"),
                                                        slot_cpus=job_cpus(cmdstr, cfg)[0], cores=cores)
@@ -5598,10 +5455,8 @@ def peak_job_info(rows, root, cls, resource_kind, cmdstr, task, cfg, env):
                 "vitest_family_p90s": history.vitest_family_p90s(sig),
                 "enforced": peak_admission.class_enforced(settings, cls)}
     except Exception as error:
-        try:
+        with suppress(Exception):
             warn("peak reservation unavailable (%s: %s); live reservation only" % (type(error).__name__, str(error)[:120]))
-        except Exception:
-            pass
         return {}
 
 
@@ -5612,19 +5467,10 @@ MEMORY_ASK_MIN_SAMPLES = 5
 class _MemoryHistory(peak_admission.PeakHistory):
     """The rows and buckets of the CPU ask (PeakHistory), with resources.memory_peak_gb as the value."""
 
-    def add(self, row):
-        resources = row.get("resources") or {}
-        # memory_peak_gb (the sum of the processes of two samples 5 s apart), not the real footprint
-        # (phys_footprint_peak_gb). The sum is higher for a job that replaces its workers (vitest with workerd:
-        # 8.3 to 8.6 GB against a footprint of 4.6 to 5.0 GB), and it is the better number for THIS use, which is
-        # to predict the memory-guard closures (swap-outs). Measured with the line enforced on one mini:
-        # with the sum (about 20 min) the line refused 23 jobs and the mini had 0 closures; with the footprint
-        # (about 20 min) it refused 1 of 62 starts and the mini was closed 20 % of the time, and 7 of 8 closures
-        # on the enforced minis began after starts that the line had admitted.
+    def _peak(self, resources: dict[str, object]) -> Optional[float]:
+        # Counting both samples covers overlapping workers when a job replaces its processes.
         memory = peak_admission.positive(resources.get("memory_peak_gb"))
-        if not memory or peak_admission.positive(resources.get("cpu_peak")) is None:     # 0 GB: not measured
-            return
-        super().add(dict(row, resources={"cpu_peak": memory}))
+        return memory if memory and super()._peak(resources) is not None else None     # 0 GB: not measured
 
 
 def memory_ask(history, signature, cls, unknown_gb=None):
@@ -5641,7 +5487,7 @@ def memory_ask(history, signature, cls, unknown_gb=None):
         values, source = memory.lookup(signature)
         if len(values) < MEMORY_ASK_MIN_SAMPLES:
             # A command with some measured runs (fewer than 5) asks at most its highest measured
-            # peak + 0.25 GB, not the class default (with the default, 29 % of jobs on a laptop asked > 1.5 x their peak)
+            # peak + 0.25 GB, not the class default
             few = memory.few(signature) if hasattr(memory, "few") else []
             if few and unknown_gb:
                 return round(max(few) + 0.25, 3), "sparse-family-peak", len(few)
@@ -5657,8 +5503,7 @@ def memory_footprint_asks(history, signature, minimum=5):
     """The ask that the CIQ memory-asks line adds to a host's measured use: the p90
     of the family's real footprint (resources.phys_footprint_peak_gb) on that host when it has >= minimum runs there,
     else over all hosts ("*"), and never more than the largest footprint of a passed run on that host. The summed RSS
-    (memory_ask) counts shared pages once per process: a vitest shard asked 10.9 GB while its footprint
-    was p90 6.0 GB on a mini and 7.6 GB on a laptop. -> {host or "*": GB}; {} without history."""
+    (memory_ask) counts shared pages once per process. -> {host or "*": GB}; {} without history."""
     try:
         if not signature:
             return {}
@@ -5720,17 +5565,15 @@ def history_plan_compute(resource_kind, task, cmdstr, cfg, root, is_git, cls, ex
 
     notes = []
     history_rows = read_history([TIMING_LOG, LOG], cache_path=os.path.join(os.path.dirname(LOG), "placement-history.cache"),
-                                write_cache=write_json_atomic)
+                                write_cache=io_state.write_json)
     history = History(history_rows)
     cost, cost_source = history.estimate(resource_kind, task, cmdstr)
     reservation = reservation_source = reservation_samples = None
     if cpu_ask:
         reservation, reservation_source = float(cpu_ask), "configured-stage"
-    elif cfg.get("cpu_reservations", {}).get("enabled"):
+    elif fleet.section(cfg, "cpu_reservations").get("enabled"):
         reservation, reservation_source, reservation_samples = history.cpu_reservation(
             resource_kind, task, cmdstr, cfg["cpu_reservations"])
-    cpu_mean = dict(zip(("cpu_mean", "cpu_mean_source", "cpu_mean_samples"),
-                        history.cpu_mean(resource_kind, task, cmdstr, cfg.get("cpu_reservations") or {})))
     peak_rows = peak_history_rows(history_rows, peak_admission.family_of)
     peak_info = peak_job_info(peak_rows, root if is_git else None, cls, resource_kind, cmdstr, task, cfg,
                               dict(os.environ, **extra_env))
@@ -5756,7 +5599,7 @@ def history_plan_compute(resource_kind, task, cmdstr, cfg, root, is_git, cls, ex
         cost = Cost(cost.cpu, max(cost.memory_gb, memory_floor_gb), cost.disk_gb, cost.duration_s)
         notes.append('measured command memory floor %.2f GiB; projected-memory admission enforced' % memory_floor_gb)
     disk_profile = None
-    if cfg.get("cleanup", {}).get("mac_job_family_allowance_enabled", False):
+    if fleet.section(cfg, "cleanup").get("mac_job_family_allowance_enabled", False):
         disk_profile = mac_disk_profile(history_rows, mem_signature, cfg)
         if disk_profile["gib"] is None:
             disk_profile["gib"] = MAC_FAMILY_FALLBACK_GIB
@@ -5774,7 +5617,6 @@ def history_plan_compute(resource_kind, task, cmdstr, cfg, root, is_git, cls, ex
         notes.append(peak_admission.reservation_note(peak_info, reservation))
     return {"cost": [cost.cpu, cost.memory_gb, cost.disk_gb, cost.duration_s], "cost_source": cost_source,
             "reservation": reservation, "reservation_source": reservation_source, "reservation_samples": reservation_samples,
-            "cpu_mean": cpu_mean,
             "peak_info": peak_info, "mem_signature": mem_signature, "mac_disk_profile": disk_profile,
             "mem_ask_gb": mem_ask_gb, "mem_ask_source": mem_ask_source,
             "mem_ask_samples": mem_ask_samples, "mem_fp_by_host": mem_fp_by_host, "memory_floor_gb": memory_floor_gb,
@@ -5814,12 +5656,10 @@ def history_plan(*args):
             if not chunk:
                 break
             chunks.append(chunk)
-    try:
+    with suppress(OSError, ValueError):
         _, status = os.waitpid(pid, 0)
         if status == 0 and chunks:
             return json.loads(b"".join(chunks))
-    except (OSError, ValueError):
-        pass
     return history_plan_compute(*args)
 
 
@@ -5869,35 +5709,28 @@ COPY_HISTORY = os.path.join(CACHE, "copy-in-history.jsonl")
 COPY_CAP_STATE = os.path.join(CACHE, "copy-in-cap.json")
 
 
+ADAPTIVE_DEFAULTS = {"enabled": True, "min_total": 6, "floor_mb_s": 0.3, "window_s": 900, "min_mb": 5.0, "step": 2, "hold_s": 300}
+
+
 def adaptive_cfg(sync_cfg):
-    a = dict(sync_cfg.get("adaptive_total") or {})
-    a.setdefault("enabled", True)
-    a.setdefault("min_total", 6)
-    a.setdefault("max_total", int(sync_cfg.get("max_concurrent_total", 12) or 12))
-    a.setdefault("floor_mb_s", 0.3)
-    a.setdefault("window_s", 900)
-    a.setdefault("min_mb", 5.0)
-    a.setdefault("step", 2)
-    a.setdefault("hold_s", 300)
-    return a
+    return {**ADAPTIVE_DEFAULTS, "max_total": int(sync_cfg.get("max_concurrent_total", 12) or 12),
+            **(sync_cfg.get("adaptive_total") or {})}
 
 
 def record_copy_in(host, seconds, mb, cap):
     """Append one finished copy-in (for the adaptive total cap and for `heavy status`)."""
-    try:
+    with suppress(OSError):
         ensure_cache()
         with state_open(COPY_HISTORY) as f:
             f.write(json.dumps({"t": round(time.time(), 1), "host": host, "s": round(seconds, 1), "mb": round(mb, 2), "cap": cap}) + "\n")
         if os.path.getsize(COPY_HISTORY) > 1 << 20:          # keep the newest ~4000 lines
             lines = open(COPY_HISTORY).read().splitlines()[-4000:]
-            write_bytes_atomic(COPY_HISTORY, ("\n".join(lines) + "\n").encode())
-    except OSError:
-        pass
+            io_state.write_atomic(COPY_HISTORY, ("\n".join(lines) + "\n").encode())
 
 
 def recent_copy_ins(window_s):
     out = []
-    try:
+    with suppress(OSError):
         cutoff = time.time() - window_s
         with open(COPY_HISTORY) as f:
             for line in f.read().splitlines()[-4000:]:
@@ -5907,13 +5740,11 @@ def recent_copy_ins(window_s):
                     continue
                 if r.get("t", 0) >= cutoff:
                     out.append(r)
-    except OSError:
-        pass
     return out
 
 
 def adaptive_total_cap(sync_cfg, note=True):
-    """-> the Pro-wide copy-in cap in force now.
+    """-> the caller-wide copy-in cap in force now.
 
     A fixed total cap of 6 starved every gate while a mini sat idle.
     The cap now moves between min_total and max_total by `step` every `hold_s`, measured against real copy
@@ -5927,10 +5758,7 @@ def adaptive_total_cap(sync_cfg, note=True):
     if not a.get("enabled", True):
         return hi
     lo = max(1, min(int(a["min_total"]), hi))
-    try:
-        state = json.load(open(COPY_CAP_STATE))
-    except (OSError, ValueError):
-        state = {}
+    state = io_state.read_object(COPY_CAP_STATE)
     cap = int(state.get("cap") or hi)
     cap = max(lo, min(hi, cap))
     now = time.time()
@@ -5947,10 +5775,8 @@ def adaptive_total_cap(sync_cfg, note=True):
     elif median > 2 * float(a["floor_mb_s"]):
         new = min(hi, cap + int(a["step"]))
     if new != cap or "cap" not in state:
-        try:
-            write_json_atomic(COPY_CAP_STATE, {"cap": new, "changed": now, "median_mb_s": median, "samples": len(rates)})
-        except OSError:
-            pass
+        with suppress(OSError):
+            io_state.write_json(COPY_CAP_STATE, {"cap": new, "changed": now, "median_mb_s": median, "samples": len(rates)})
         if new != cap and note:
             queue_note("copy-in total cap %d -> %d (median per-copy %s MB/s over %d copies, floor %.2f)" %
                        (cap, new, "n/a" if median is None else "%.2f" % median, len(rates), float(a["floor_mb_s"])), {})
@@ -5970,7 +5796,7 @@ def sync_slot(host, cfg, max_wait=None):
     sync_cfg = (cfg or {}).get("sync") or {}
     machine = ((cfg or {}).get("machines") or {}).get(host) or {}
     limit = int(machine.get("max_concurrent_copyins", sync_cfg.get("max_concurrent_per_host", 0)) or 0)
-    total_max = int(adaptive_cfg(sync_cfg)["max_total"] or 0)     # rule R003: every copy leaves the Pro over its Wi-Fi
+    total_max = int(adaptive_cfg(sync_cfg)["max_total"] or 0)     # copies share caller bandwidth
     total = adaptive_total_cap(sync_cfg) if total_max > 0 else 0
     if limit <= 0 and total <= 0:
         yield
@@ -5984,16 +5810,10 @@ def sync_slot(host, cfg, max_wait=None):
     noted = False
     last_cap_check = started
     if max_wait is None:
-        max_wait = float(sync_cfg.get("slot_wait_pinned_s", 600) if _GATE_JOB.get("strict_pin") else sync_cfg.get("slot_wait_s", 30))
+        max_wait = float(sync_cfg.get("slot_wait_pinned_s", 600) if _GATE_JOB.strict_pin else sync_cfg.get("slot_wait_s", 30))
 
     def grab(group):
-        for h in group:
-            try:
-                fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return h
-            except BlockingIOError:
-                continue
-        return None
+        return next((h for h in group if locks.acquired(h)), None)
     try:
         host_group = handles[:limit]
         while True:
@@ -6004,7 +5824,7 @@ def sync_slot(host, cfg, max_wait=None):
                 held = [h for h in (got_host, got_total) if h is not True]
                 break
             if got_host is not True and got_host is not None:
-                fcntl.flock(got_host, fcntl.LOCK_UN)      # give the host slot back while we wait for a Pro-wide slot
+                fcntl.flock(got_host, fcntl.LOCK_UN)      # give the host slot back while we wait for a caller-wide slot
             if not noted:
                 say("waiting for a copy-in slot (%s: %d per host, %d total from the Pro)" % (host, limit, total))
                 noted = True
@@ -6037,12 +5857,8 @@ def copy_slots_in_use(cfg):
             path = os.path.join(CACHE, pattern % i)
             if not os.path.exists(path):
                 continue
-            with state_open(path) as h:
-                try:
-                    fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(h, fcntl.LOCK_UN)
-                except BlockingIOError:
-                    count += 1
+            with locks.attempt(path, opener=state_open) as h:
+                count += h is None
         return count
     per_host = {}
     for name, m in ((cfg or {}).get("machines") or {}).items():
@@ -6070,7 +5886,7 @@ def start_profiles(history, signature, cfg):
                 memory.setdefault(row.get("host"), []).append(age)
                 memory.setdefault("*", []).append(age)
     recent = cpu[-100:]
-    platforms = {host: host_platform(host, cfg) for host in (cfg.get("machines") or {})}
+    platforms = {host: host_platform(host, cfg) for host in fleet.section(cfg, "machines")}
     by_host, by_platform = {}, {}
     for host, early in recent:
         if host in platforms:
@@ -6088,24 +5904,13 @@ def start_profiles(history, signature, cfg):
             {host: peak_admission.percentile(ages[-100:], 0.50) for host, ages in memory.items()})
 
 
-def last_good_probe(name, cfg, max_age_s, now=None):
-    """The host's last good probe when it is at most max_age_s old and from the current runner, else None."""
-    sample = _read_probe_cache(probe_cache_file(name, cfg)) or {}
-    p = sample.get("last_good") or {}
-    t = positive(sample.get("good_t"))
-    now = time.time() if now is None else now
-    if t is not None and 0 <= now - t <= max_age_s and p.get("runner") == runner_version():
-        return p
-    return None
-
-
 def host_headroom(name, cfg):
-    """rule R009/R010: machines.<x>.headroom_pct (0-50, default 0). The host is full that many
+    """machines.<x>.headroom_pct (0-50, default 0). The host is full that many
     points before a mini of the same size: its load1 target and its CPU room are (100 - headroom) % of a mini's, and
-    its memory floors are headroom points higher. A laptop uses 5, so the owner's apps and the agents on it keep
+    its memory floors are headroom points higher. A laptop uses 5, so interactive apps and the agents on it keep
     room; its own load (apps, agents) counts against the room because admission measures the real host."""
     try:
-        value = float(((cfg.get("machines") or {}).get(name) or {}).get("headroom_pct") or 0)
+        value = float(fleet.machine(cfg, name).get("headroom_pct") or 0)
     except (TypeError, ValueError):
         return 0.0
     return min(50.0, max(0.0, value)) if math.isfinite(value) else 0.0
@@ -6189,9 +5994,22 @@ def agent_gate_is_work(worker, requested_lane, kind, task, land_lane, gate_marke
                 and not str(task or "").startswith(THIN_TASK_PREFIX))
 
 
+def batch_tree_repo(root):
+    """Attribute a plain suite copy to the service's enrolled checkout only for the batch turn."""
+    unit = re.fullmatch(r"heavy-merge-batch(?:@([\w.-]+))?\.service", _CALLER_IDENTITY.get("caller_origin", ""))
+    if not unit or any(os.path.lexists(os.path.join(root, name)) for name in (".git", SEED_MARKER)):
+        return None
+    rows = site_config.enrolled(site_config.load(site_config.source(caller=False)))
+    row = rows.get(unit[1] or "heavy")
+    if row and os.path.dirname(os.path.realpath(root)) == os.path.realpath(os.path.join(row["state"], "work")):
+        repo = job_repo_key(row["checkout"])
+        return repo if repo == site_config.repo_key(row["github"]) else None
+    return None
+
+
 def agent_batch_is_work(worker, lane, task, root, rr, land_lane, env, cfg):
     """An agent's batch-lane call is a merge batch only with a merge-batch identity, a CI marker or a land tool."""
-    return bool(worker and lane == "batch" and not land_lane and not agent_inplace.marker_of(env, ())
+    return bool(worker and lane == "batch" and not land_lane and not agent_placement.heavy_marker(env)
                 and not gate_repo(env)
                 and not fleet_config.merge_batch_identity(cfg.get("merge_batch_rules") or (), "batch", task,
                                                           job_repo_key(root), rr["commit"] if rr else None))
@@ -6255,7 +6073,7 @@ def lane_birth_matches(marker, birth, fallback_time):
 
 def lane_mark(on=True, hosts=None):
     """Record the waiting process identity and hosts for pre-land admission."""
-    try:
+    with suppress(OSError):
         f = os.path.join(LANE_DIR, str(os.getpid()))
         if on:
             ensure_cache()
@@ -6269,11 +6087,9 @@ def lane_mark(on=True, hosts=None):
                 since = float(old.get("since")) if (not birth or lane_birth_matches(old, birth, time.time())) else time.time()
             except (OSError, ValueError, TypeError, AttributeError):
                 since = time.time()
-            write_json_atomic(f, {"hosts": list(hosts) if hosts else None, "since": since, "hotfix": bool(_GATE_JOB.get("hotfix")), "job_class": _GATE_JOB.get("job_class"), "process_start": birth})
+            io_state.write_json(f, {"hosts": list(hosts) if hosts else None, "since": since, "hotfix": _GATE_JOB.hotfix, "job_class": _GATE_JOB.get("job_class"), "process_start": birth})
         elif os.path.exists(f):
             os.unlink(f)
-    except OSError:
-        pass
 
 
 # The memory line heavy measures for the queue and sends to the runner. Heavy's own swap-rate check is off on every
@@ -6285,7 +6101,7 @@ MEMORY_GUARD = {"min_mem_free_pct": 10, "max_used_pct": 85, "swap_counts_above_p
 
 def memory_use_sample(name, p, cfg):
     """Report Mac physical RAM use or Linux memory demand against the memory line."""
-    machine = (cfg.get("machines") or {}).get(name) or {}
+    machine = fleet.machine(cfg, name)
     limit = machine.get("max_used_pct", MEMORY_GUARD["max_used_pct"])
     used = (p or {}).get("mem_used_pct")
     if not isinstance(limit, (int, float)) or isinstance(limit, bool):
@@ -6335,8 +6151,7 @@ def memory_used_checks(name, p, cfg, used, line, swap_note):
 
 def memory_used_block(name, p, cfg):
     used, line, swap_note = memory_use_sample(name, p, cfg)
-    why = memory_check_refusal(memory_used_checks(name, p, cfg, used, line, swap_note))
-    return None if why and ciq_shadowed(why) else why      # step 7: mem_used takes CIQ's mode
+    return memory_check_refusal(memory_used_checks(name, p, cfg, used, line, swap_note))
 
 
 def job_root_block(name, p, cfg):
@@ -6347,7 +6162,7 @@ def job_root_block(name, p, cfg):
     root = (p or {}).get("job_root")
     if not isinstance(root, dict) or not root.get("tmpfs"):
         return None
-    rule = ((cfg.get("machines") or {}).get(name) or {}).get("job_tmpfs") or {}
+    rule = fleet.machine(cfg, name).get("job_tmpfs") or {}
     floor_gb, floor_pct = float(rule.get("min_free_gb", 3)), float(rule.get("min_inode_free_pct", 20))
     free, inodes = root.get("free_gb"), root.get("inode_free_pct")
     if not isinstance(free, (int, float)) or not isinstance(inodes, (int, float)):
@@ -6361,7 +6176,7 @@ def job_root_block(name, p, cfg):
 
 def memory_ask_inputs(name, p, cfg, used, line):
     """Report the effective ask and host memory line, including a command's enforced floor."""
-    machine = (cfg.get("machines") or {}).get(name) or {}
+    machine = fleet.machine(cfg, name)
     if not _GATE_JOB:
         return None
     floor = positive(_GATE_JOB.get("memory_floor_gb")) or 0.0
@@ -6381,7 +6196,7 @@ def memory_ask_inputs(name, p, cfg, used, line):
 
 
 def memory_holders_text(p):
-    """'; biggest: Colima VM 9.7 GB, node 3.1 GB (x12)' from the probe's mem_top, or ''."""
+    """Describe the largest memory users from the probe, if available."""
     rows = [row for row in ((p or {}).get("mem_top") or []) if isinstance(row, dict) and row.get("name")]
     if not rows:
         return ""
@@ -6409,8 +6224,7 @@ def memory_pressure_checks(name, p, cfg, state=None):
     if state is None:
         state = mini_disk_state(name, cfg) or {}
     pressure_level = state.get("pressure_level")
-    # macOS keeps the "warning" level long after an episode; two minis sat at level 2
-    # with 45-48% free and 0 jobs, refusing every gate. Warning now blocks only below warning_block_free_pct;
+    # macOS can retain a warning after memory pressure drops. Check free space too.
     # critical always blocks. The swap-out checks below still apply.
     warn_floor = MEMORY_GUARD["warning_block_free_pct"]
     if pressure_level is not None:
@@ -6447,11 +6261,6 @@ def known_running_cpu(row):
 RUNNER_RX = re.compile(r"\s*(?:\./)?runner\.sh\b")
 
 
-def is_runner_launch(job):
-    """A local-agent runner container launch (`./runner.sh <label> ...`)."""
-    return bool(RUNNER_RX.match(str((job or {}).get("cmd") or "")))
-
-
 def disk_slow_note(p):
     slow = p.get("disk_slow") or {}
     return ", ".join("%s %s" % (k, v) for k, v in sorted(slow.items())) or "-"
@@ -6472,29 +6281,6 @@ def required_tools(cmdstr, cfg):
                    capability_command(cmdstr) if t == "docker" else cmdstr)]
 
 
-_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
-
-
-def write_bytes_atomic(path, data):
-    """Write data to path through a new temporary file (O_EXCL, no link followed) and an atomic replace."""
-    tmp = "%s.%d.%s.tmp" % (path, os.getpid(), os.urandom(4).hex())      # not *.json, so registry readers skip it
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _O_CLOEXEC, 0o666)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def write_json_atomic(path, obj):
-    write_bytes_atomic(path, json.dumps(obj).encode())
-
-
 def attempt_receipt(job, host=None, dry=False, remote_base=None, starting_load=None, gate_start=None):
     path = os.environ.get("HEAVY_ATTEMPT_FILE")
     if path and not dry:
@@ -6504,15 +6290,15 @@ def attempt_receipt(job, host=None, dry=False, remote_base=None, starting_load=N
         if starting_load is not None:
             record.update(gate_admission.starting_load_fields(starting_load))
         record.update(gate_start or {})
-        if _INFRA_ATTEMPT.get("ssh_retry"):
-            record["ssh_retry"] = _INFRA_ATTEMPT["ssh_retry"]
-        write_json_atomic(os.path.abspath(path), record)
+        if _INFRA_ATTEMPT.ssh_retry:
+            record["ssh_retry"] = _INFRA_ATTEMPT.ssh_retry
+        io_state.write_json(os.path.abspath(path), record)
 
 
-# Item 9: the facts of one attempt's SSH transport and host load that a caller (a land kit) reads to
+# The facts of one attempt's SSH transport and host load that a caller (a land kit) reads to
 # tell an infrastructure end from a product result. The same names go into jobs.log and HEAVY_ATTEMPT_FILE.
 TRANSPORT_FIELDS = ("ssh_reconnects", "ssh_unreachable_s", "host_load1", "host_ncpu", "host_load_max",
-                    "host_overload")
+                    "host_overload", "platform")
 TERMINAL_FIELDS = ("project", "repo", "pr", "exit", "command_exit", "attempt_class", "attempt_reason", "caller_signal", "retry_blocked",
                    "early_receipt", "copy_in_phases", "routed_reason") + TRANSPORT_FIELDS + gate_admission.GATE_START_FIELDS + command_timing.JOB_TIMING_FIELDS
 HOST_OVERLOAD_LOAD_PER_CPU = 2.0
@@ -6541,17 +6327,13 @@ def attempt_terminal(job, host, rec):
     if not path:
         return
     path = os.path.abspath(path)
-    try:
-        with open(path) as stream:
-            record = json.load(stream)
-        if not isinstance(record, dict) or record.get("job") != job:
-            record = {}
-    except (OSError, ValueError):
+    record = io_state.read_object(path)
+    if record.get("job") != job:
         record = {}
     record.setdefault("schema", 1)
     record.update(job=job, terminal=True, host=host if host is not None else record.get("host"), **_CALLER_IDENTITY)
-    if _INFRA_ATTEMPT.get("ssh_retry"):
-        record["ssh_retry"] = _INFRA_ATTEMPT["ssh_retry"]
+    if _INFRA_ATTEMPT.ssh_retry:
+        record["ssh_retry"] = _INFRA_ATTEMPT.ssh_retry
     record.update({key: rec[key] for key in TERMINAL_FIELDS if rec.get(key) is not None})
     resources = rec.get(lk("resources"))
     if isinstance(resources, dict) and resources:
@@ -6563,15 +6345,13 @@ def attempt_terminal(job, host, rec):
     record["hostLoad"] = {"overloaded": bool(record.get("host_overload") or prior.get("host_overload")),
                           "load1": record.get("host_load1"),
                           "loadMax": record.get("host_load_max"), "ncpu": record.get("host_ncpu")}
-    try:
-        write_json_atomic(path, record)
-    except OSError:
-        pass
+    with suppress(OSError):
+        io_state.write_json(path, record)
 
 
 def caller_end_receipt(rec, signum, facts, cfg=None):
     """Rule of item 9: a caller signal (SIGTERM, SIGINT, SIGHUP) during a remote run writes the terminal receipt
-    at once, before any more network work. A caller such as agent-heavy.py sends SIGKILL 2 s after SIGTERM; a
+    at once, before any more network work. A caller may send SIGKILL 2 s after SIGTERM; a
     receipt written only at the end of the run was lost (four gate callers at once).
     The attempt is infra when it had SSH reconnects or the host was unreachable."""
     try:
@@ -6579,6 +6359,7 @@ def caller_end_receipt(rec, signum, facts, cfg=None):
     except (ValueError, TypeError):
         name = str(signum)
     out = dict(rec or {}, **_CALLER_IDENTITY)
+    out.pop("_failure_evidence", None)
     out.update({key: facts.get(key) for key in TRANSPORT_FIELDS if facts.get(key) is not None})
     reconnects = int(facts.get("ssh_reconnects") or 0)
     unreachable = bool(facts.get("unreachable_now"))
@@ -6593,16 +6374,12 @@ def caller_end_receipt(rec, signum, facts, cfg=None):
                attempt_class="infra" if infra else "cancelled",
                attempt_reason="caller signal %s%s" % (name, (" after " + ", ".join(why)) if why else ""))
     out.pop("retrying", None)
-    try:
+    with suppress(OSError, TypeError, ValueError):
         os.makedirs(DATA, mode=0o700, exist_ok=True)
-        with open(LOG, "a") as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
-            stream.write(json.dumps(out) + "\n")
-            stream.flush()
-            fcntl.flock(stream, fcntl.LOCK_UN)
-    except (OSError, TypeError, ValueError):
-        pass
+        locks.append(LOG, json.dumps(out) + "\n")
     attempt_terminal(out.get("job") or out.get("job_id"), out.get("host"), out)
+    import failure_records
+    failure_records.record(DATA, out)
     return out
 
 
@@ -6611,15 +6388,14 @@ LONG_JOBS_LOG = os.path.join(DATA, "long-jobs.jsonl")
 
 
 def long_job_rule(cfg, job=None):
-    """rule R020 (agents in development should not run CI jobs over 10 minutes except in extreme cases):
-    routing.json lanes.<lane>.max_run_s and mode ("warn" | "enforce" | "off"). -> {"max_run_s",
+    """routing.json lanes.<lane>.max_run_s and mode ("warn" | "enforce" | "off"). -> {"max_run_s",
     "mode", "lane"} for this job's queue lane, or None (no rule, mode off, or no limit)."""
-    ready_rule = land_dry_policy.execution_rule(_GATE_JOB if job is None else job, cfg)
+    record = _GATE_JOB if job is None else job
+    ready_rule = agent_placement.dry_rule(agent_placement.dry_kind(record.get("task"), cfg), cfg)
     if ready_rule:
         return ready_rule
-    lane = job_queue_lane(_GATE_JOB if job is None else job)
-    raw = ((cfg.get("lanes") or {}).get(lane) or {}) if isinstance(cfg.get("lanes"), dict) else {}
-    record = _GATE_JOB if job is None else job
+    lane = job_queue_lane(record)
+    raw = fleet.section(fleet.section(cfg, "lanes"), lane)
     if raw.get("repos"):
         root = record.get("worktree") or record.get("root")
         repo = record.get("repo") or record.get("repo_key") or (job_repo_key(root) if root else None)
@@ -6682,26 +6458,24 @@ def write_job_state(state, host=None):
         with open(path) as stream:
             record = json.load(stream)
         record.update(started_at=time.time(), host=host)
-    write_json_atomic(path, dict(record, state=state))
+    io_state.write_json(path, dict(record, state=state))
 
 
 def log_queue_identity(job, preland, hotfix):
     """Record a stable queue identity and lane for censored wait measurements."""
-    try:
+    with suppress(OSError, KeyError, TypeError, ValueError):
         path = os.path.join(DATA, "queue-state", "%d.json" % os.getpid())
         with open(path) as stream:
             queued_at = float(json.load(stream)["queued_at"])
         msg = f"admission identity job={job} preland={bool(preland):d} hotfix={bool(hotfix):d} queued_at={queued_at:.6f}"
         with open(os.path.join(DATA, "queue.log"), "a") as stream:
             stream.write(json.dumps({"ts": now_iso(), "pid": os.getpid(), "msg": msg, **_CALLER_IDENTITY, **agent_inplace.routed_fields(_INFRA_ATTEMPT)}) + "\n")
-    except (OSError, KeyError, TypeError, ValueError):
-        pass
 
 
 def publish_queue_identity(rec):
     """Publish selected caller labels beside queue state, without changing admission."""
     path = os.path.join(DATA, "queue-state", "%d.json" % os.getpid())
-    try:
+    with suppress(OSError, TypeError, ValueError):
         with open(path) as stream:
             state = json.load(stream)
         if state.get("pid") != os.getpid():
@@ -6709,9 +6483,7 @@ def publish_queue_identity(rec):
         state.update({key: rec.get(key) for key in ("job", "project", "repo", "task", "worker", "pr")})
         state["caller_job"] = rec.get("job_id")
         state.update(_CALLER_IDENTITY)
-        write_json_atomic(path, state)
-    except (OSError, TypeError, ValueError):
-        pass
+        io_state.write_json(path, state)
 
 
 SUITE_PATTERNS = [
@@ -6817,31 +6589,43 @@ def suite_command(command, cfg):
 
 def part_cap_limit(name, cfg, task=None, lane=None):
     """The part_caps rule of this job's task prefix and lane: (rule, per-host cap), or (None, 0)."""
-    task = str(_GATE_JOB.get("task") or "") if task is None else task
+    task = str(_GATE_JOB.task or "") if task is None else task
     lane = str(os.environ.get("COMPUTE_LANE") or "").strip() if lane is None else lane
     rule = fleet_config.part_cap_rule(fleet_config.part_cap_matches(cfg, task), lane)
     return (rule, fleet_config.part_cap_value(rule, name)) if rule else (None, 0)
 
 
+PAIR_LANES = ("hotfix", "revert", "gate")          # the lanes that may join a pair of parts on a pair_hosts host
+
+
 def part_cap_gate(name, probe, cfg):
-    """Rule R027: at most part_caps[].per_host jobs of one task prefix run at once on a host. Without it, batch
+    """at most part_caps[].per_host jobs of one task prefix run at once on a host. Without it, batch
     parts submitted in the same second all took the same host; the count is of this
-    caller's registrations (under running/.lock in the final check) and the host's running rows."""
+    caller's registrations (under running/.lock in the final check) and the host's running rows.
+    On a host in part_caps[].pair_hosts a second part joins only a part of its own batch that is alone there, and
+    release, batch and work jobs stay off the pair to avoid contention."""
     rule, cap = part_cap_limit(name, cfg)
-    if not rule or not cap:
+    pairs = [str(row["task_prefix"]) for row in cfg.get("part_caps") or () if name in (row.get("pair_hosts") or ())]
+    if not cap and (not pairs or job_queue_lane(_GATE_JOB) in PAIR_LANES):
         return True, ""
-    prefix = str(rule["task_prefix"])
-    jobs = {}
-    for index, row in enumerate((probe or {}).get("running", []) or []):
-        if str(row.get("task") or "").startswith(prefix):
-            jobs[row.get("job", "remote-%d" % index)] = row
+    jobs = {row.get("job", "remote-%d" % index): row for index, row in enumerate((probe or {}).get("running", []) or [])}
     for row in headroom_runtime.registrations(LOCAL_RUN):
-        if (row.get("host") == name and row.get("pid") != os.getpid() and row.get("state") != "queued"
-                and str(row.get("task") or "").startswith(prefix)):
+        if row.get("host") == name and row.get("pid") != os.getpid() and row.get("state") != "queued":
             jobs[row.get("job", "local-%s" % row["pid"])] = row
-    running = sum(1 for row in jobs.values() if row.get("state") != "collecting")
-    note = "part cap %s %s* %d/%d" % (name, prefix, running, cap)
-    return running < cap, note
+    tasks = [str(row.get("task") or "") for row in jobs.values() if row.get("state") != "collecting"]
+    prefix, note = str(rule["task_prefix"]) if cap else None, ""
+    if cap:
+        running = sum(task.startswith(prefix) for task in tasks)
+        note = "part cap %s %s* %d/%d" % (name, prefix, running, cap)
+        if running >= cap:
+            return False, note
+        if prefix in pairs and running and set(tasks) != {str(_GATE_JOB.task or "")}:
+            return False, note + ", another job runs there"
+    if job_queue_lane(_GATE_JOB) not in PAIR_LANES:
+        for pair in pairs:
+            if pair != prefix and sum(task.startswith(pair) for task in tasks) > 1:
+                return False, "part cap %s %s* pair" % (name, pair)
+    return True, note
 
 
 def mac_overflow_lane(job):
@@ -6866,10 +6650,10 @@ def mini_start_slot_block(name, probe, cfg):
     return None if allowed else "suite gate: %s" % (reason or "blocked")
 
 
-def try_reserve(name, cfg, lr, info, start_record=None):
+def try_reserve(name, cfg, lr, info):
     # Recompute against the final fresh probe. The wrapper commits only a successful reservation.
-    checked_probe = _GATE_JOB.get("ciq_checked_probes", {}).get(name)
-    if _GATE_JOB.get("healthy_host") or gate_admission.gate_wait_reached(_GATE_JOB):
+    checked_probe = _GATE_JOB.of_host("ciq_checked_probes", name)
+    if _GATE_JOB.healthy_host or gate_admission.gate_wait_reached(_GATE_JOB):
         probe, eligible = gate_admission.gate_reservation_probe(_GATE_JOB, name, cfg, checked_probe, cached_probe, admit_on_cpu)
         if not eligible:
             return False
@@ -6877,18 +6661,16 @@ def try_reserve(name, cfg, lr, info, start_record=None):
         probe = checked_probe
     else:
         probe = admission_probe(name, cfg, fresh=True)
-        if not probe and ciq_shadowed("host probe unavailable"):
-            probe = last_good_probe(name, cfg, PROBE_SHADOW_MAX_AGE_S)     # step 7: probe_missing in shadow
     selected = unit_batch_plan(name, probe, cfg) or _GATE_JOB.get("unit_batch_admission")
     with unit_batch_admission.provisional(_GATE_JOB, selected):
-        ok = _try_reserve(name, cfg, lr, unit_batch_admission.registration(info, selected), probe, start_record)
+        ok = _try_reserve(name, cfg, lr, unit_batch_admission.registration(info, selected), probe)
     if ok:
         unit_batch_admission.commit(_GATE_JOB, selected)
     return ok
 
 
 def take_placement_turn(name):
-    if name not in _GATE_JOB.get("ciq_placement_turns", ()):
+    if not _GATE_JOB.has_host("ciq_placement_turns", name):
         return True
     try:
         return ciq_client.take_turn(name) is True
@@ -6905,10 +6687,10 @@ CIQ_HEAL_PAUSE_S = 60
 
 def ciq_client_failed(error):
     """The client module could not make a start that the queue offered: an old module that a heavy process imported
-    before a CIQ rollback and roll-forward has no take_turn (11-24: 60 clients lost every offered start for 60-97 min).
+    before a CIQ rollback and roll-forward has no take_turn.
     Re-import the module of the current release; the next pass says hello again with the job's first queue time, so
     the job keeps its place. After CIQ_HEAL_TRIES failed heals the job stays queued, asks for no start for
-    CIQ_HEAL_PAUSE_S at a time and alerts once (rule R147: never exit for this). Waiting for room never comes here."""
+    CIQ_HEAL_PAUSE_S at a time and alerts once without exiting. Waiting for room never comes here."""
     global ciq_client
     heal = _GATE_JOB.setdefault("ciq_heal", {"fails": 0})
     heal["fails"] += 1
@@ -6916,10 +6698,8 @@ def ciq_client_failed(error):
     if heal["fails"] <= CIQ_HEAL_TRIES:
         import importlib
         old = ciq_client
-        try:
+        with suppress(Exception):
             old._drop(failed=False)        # leave the queue now; the next hello takes the place back
-        except Exception:
-            pass
         sys.modules.pop("ciq_client", None)
         importlib.invalidate_caches()
         try:
@@ -6938,7 +6718,7 @@ def ciq_client_failed(error):
                              CIQ_HEAL_PAUSE_S))
 
 
-def _try_reserve(name, cfg, lr, info, probe, start_record=None):
+def _try_reserve(name, cfg, lr, info, probe):
     """Register a measured placement under the shared admission lock."""
     refusals = _GATE_JOB.setdefault("reservation_refusals", {})
     refusals.pop(name, None)
@@ -6950,24 +6730,20 @@ def _try_reserve(name, cfg, lr, info, probe, start_record=None):
     if "disk_need_gb" in info:
         info["disk_need_gb"] = candidate_disk_need(name, cfg, info["disk_need_gb"])
     os.makedirs(LOCAL_RUN, exist_ok=True)
-    with open(os.path.join(LOCAL_RUN, ".lock"), "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with locks.held(os.path.join(LOCAL_RUN, ".lock")):
         if host_excluded(name, cfg):
             return reject("host excluded during admission")
-        checked_turn = name in _GATE_JOB.get("ciq_memory_turns", ())
-        checked_disk = name in _GATE_JOB.get("ciq_checked_probes", {})
+        checked_turn = _GATE_JOB.has_host("ciq_memory_turns", name)
+        checked_disk = _GATE_JOB.has_host("ciq_checked_probes", name)
         if blocked := mini_hard_block(name, p, cfg, checked_turn=checked_turn, checked_disk=checked_disk):
             return reject(blocked)
-        if (blocked := mini_start_slot_block(name, p, cfg)) and not ciq_shadowed(blocked):
+        if blocked := mini_start_slot_block(name, p, cfg):
             return reject(blocked)
         if not take_placement_turn(name):
             return reject("CIQ placement turn expired or could not be confirmed")
-        if start_record is not None:
-            record_whole_host_start(name, start_record, *whole_host_probe(name, p))
-        by_host = _GATE_JOB.get("mem_fp_by_host") or {}
-        write_json_atomic(lr, dict(info, host=name, placed_at=time.time(), mem_ask_gb=_GATE_JOB.get("mem_gb"),
-                                   mem_fp_gb=by_host.get(name) or by_host.get("*"),
-                                   mem_peak_s=host_memory_peak_age(_GATE_JOB, name)))
+        io_state.write_json(lr, dict(info, host=name, placed_at=time.time(), mem_ask_gb=_GATE_JOB.get("mem_gb"),
+                                   mem_fp_gb=_GATE_JOB.for_host("mem_fp_by_host", name),
+                                   mem_peak_s=_GATE_JOB.for_host("mem_peak_by_host", name)))
         return True
 
 
@@ -6978,11 +6754,9 @@ def queue_note(msg, state, quiet=False, **fields):
     state["t"] = time.time()
     if not quiet:
         say(msg)
-    try:
+    with suppress(OSError):
         with open(os.path.join(DATA, "queue.log"), "a") as f:
             f.write(json.dumps(dict(ts=now_iso(), pid=os.getpid(), msg=msg, **fields)) + "\n")
-    except OSError:
-        pass
 
 
 def record_outside_start(rec, plug, machine):
@@ -6992,11 +6766,11 @@ def record_outside_start(rec, plug, machine):
                machine=machine, started_at=now_iso())
 
 
-# ====================== Pro admission ======================
+# ====================== caller admission ======================
 # Jobs come in four kinds: quick (one-file lint/format/tsc/vitest/node --test), medium, heavy (suites, builds,
-# project-wide tsc) and browser. Quick jobs start on the Pro right away; medium/heavy may spill to the Pro only
+# project-wide tsc) and browser. Quick jobs start on the caller right away; medium/heavy may spill to the caller only
 # when the minis are full and they've waited long enough (pro.pro_bias_s).
-# Every Pro start must pass the reserve: >= pro.min_avail_gb_after GB still available after the job's static
+# Every caller start must pass the reserve: >= pro.min_avail_gb_after GB still available after the job's static
 # memory guess (pro.mem_gb), no swap-ins/outs in the last minute (vm_stat deltas, not swap used), load1 <
 # pro.max_load1, and per-kind / overflow concurrency caps. Pressure only blocks new admissions; running jobs finish.
 LOCAL_OVERFLOW_TOOLS = ["eslint", "prettier", "vitest run", "vitest related", "tsc", "node --test"]   # only with explicit files
@@ -7026,16 +6800,14 @@ PRO_DEFAULTS = {
 
 
 def pro_cfg(cfg):
-    d = dict(PRO_DEFAULTS)
-    d.update({k: v for k, v in (cfg.get("local_lane") or {}).items() if not k.startswith("_")})
-    return d
+    return fleet.settings(cfg, "local_lane", PRO_DEFAULTS)
 
 
 PRO_KIND_CPUS = {"quick": 1, "medium": 2, "heavy": 3, "browser": 2}
 
 
 def pro_job_cpus(kind, want=None):
-    """CPUs a Pro job counts against pro.max_cpus: the job's min cpus (what a Pro copy caps vitest to), else by kind."""
+    """CPUs a caller job counts against pro.max_cpus: the job's min cpus (what a caller copy caps vitest to), else by kind."""
     if want and int(want[0]) > 0:
         return max(1, int(want[0]))
     return PRO_KIND_CPUS.get(kind, 2)
@@ -7044,12 +6816,6 @@ def pro_job_cpus(kind, want=None):
 def pro_refused(cfg, extra_env):
     value = extra_env.get("COMPUTE_PRO_OK", os.environ.get("COMPUTE_PRO_OK"))
     return pro_cfg(cfg).get("require_opt_in") is True and value != "1"
-
-
-def pro_opt_out(extra_env):
-    """True when the caller set COMPUTE_PRO_OK=0 (env or -e): the job never runs on the Pro."""
-    value = extra_env.get("COMPUTE_PRO_OK", os.environ.get("COMPUTE_PRO_OK"))
-    return value is not None and str(value).strip() == "0"
 
 
 def pro_browser_refusal(command, cfg):
@@ -7160,9 +6926,7 @@ def job_kind(argv, shell, cmdstr, cls, cfg, forced_class=None):
         return "quick"                                 # lint/format/typecheck of files never starts a browser
     if browserish or cls == "browser":
         return "browser"
-    if any(re.search(p, cmdstr) for p in pc["heavy_patterns"]):
-        return "heavy"
-    return "medium"
+    return "heavy" if any(re.search(p, cmdstr) for p in pc["heavy_patterns"]) else "medium"
 
 
 def _vm_swaps():
@@ -7193,10 +6957,8 @@ def pro_swap_rate():
     old = [x for x in samples if 50 <= now - x[0] <= 180] or [x for x in samples if now - x[0] >= 5]
     if not samples or now - samples[-1][0] >= 5:
         samples.append([now, cur])
-        try:
-            write_json_atomic(f, samples)
-        except Exception:
-            pass
+        with suppress(Exception):
+            io_state.write_json(f, samples)
     if old:
         t0, v0 = min(old, key=lambda x: abs((now - x[0]) - 60))
     else:
@@ -7209,7 +6971,7 @@ def pro_swap_rate():
 
 
 def pro_mem_avail_gb():
-    """GB the Pro has available: kern.memorystatus_level (memory_pressure's 'free percentage') x hw.memsize."""
+    """GB the caller has available: kern.memorystatus_level (memory_pressure's 'free percentage') x hw.memsize."""
     if not is_mac():
         return None, None
     try:
@@ -7234,7 +6996,7 @@ def pro_admit(kind, cfg, tools=(), lr=None, info=None):
         return False, reason
     if lr is not None and _GATE_JOB:
         missing = [tool for tool in tools if not shutil.which(tool)]
-        enforced = dict(cfg, disk_gate=dict(cfg.get("disk_gate") or {}, enabled=True, floor_observe_hosts=[]))
+        enforced = dict(cfg, disk_gate=dict(fleet.section(cfg, "disk_gate"), enabled=True, floor_observe_hosts=[]))
         disk_ok, disk_reason = disk_gate(LOCAL_HOST, enforced)
         reason = ("required tool unavailable: " + ", ".join(missing) if missing else
                   "job directory is not writable" if not os.access(PRO_BASE if os.path.isdir(PRO_BASE) else DATA, os.W_OK) else
@@ -7259,8 +7021,7 @@ def pro_admit(kind, cfg, tools=(), lr=None, info=None):
         return False, "Pro swapping (%.0f pages/min over %ds)" % (sw, win)
     need = float((pc.get("mem_gb") or {}).get(kind, 2))
     os.makedirs(LOCAL_RUN, exist_ok=True)
-    with open(os.path.join(LOCAL_RUN, ".lock"), "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with locks.held(os.path.join(LOCAL_RUN, ".lock")):
         try:
             free = pro_free_gb()
         except OSError:
@@ -7294,11 +7055,11 @@ def pro_admit(kind, cfg, tools=(), lr=None, info=None):
             return False, "Pro " + gnote
         why = "Pro admits %s: load1 %.1f, mem %.1f GB avail -> %.1f after, swap %.0f/min, Pro jobs %d; %s" % (
             kind, load1, avail, after, sw, len(run), gnote)
-        if lr and _GATE_JOB.get("merge_batch_managed") and ciq_note("take", LOCAL_HOST) is False:
+        if lr and _GATE_JOB.merge_batch_managed and ciq_note("take", LOCAL_HOST) is False:
             say("CIQ refused the %s start: the merge batch turn moved; waiting again" % LOCAL_HOST)
             return False, "CIQ refused the start: the merge batch turn moved"
         if lr:
-            write_json_atomic(lr, dict(info or {}, pid=os.getpid(), host=LOCAL_HOST, cpus=0, kind=kind, mem_gb=need,
+            io_state.write_json(lr, dict(info or {}, pid=os.getpid(), host=LOCAL_HOST, cpus=0, kind=kind, mem_gb=need,
                                        start=now, no_kill=True))
         return True, why
 
@@ -7306,23 +7067,19 @@ def pro_admit(kind, cfg, tools=(), lr=None, info=None):
 def measured_pro(cfg):
     path = os.path.join(CACHE, "measured-pro.json")
     cached = {}
-    try:
+    with suppress(OSError, ValueError, KeyError, TypeError):
         with open(path) as stream:
             cached = json.load(stream)
         if time.time() - cached["t"] < 5:
             cpu, mem = cached["cpu_pct"], cached["mem_pct"]
             if cpu is not None and mem is not None:
                 return (100 - cpu) / 100 if 0 <= cpu < 100 and 0 <= mem < 90 else None
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
     cpu, state, _ = pro_cpu_pct(cached.get("cpu_state"), ewma_s=10.0)
     _, free = pro_mem_avail_gb()
     mem = 100 - free if free is not None else None
-    try:
+    with suppress(OSError):
         ensure_cache()
-        write_json_atomic(path, {"t": time.time(), "cpu_pct": cpu, "mem_pct": mem, "cpu_state": state})
-    except OSError:
-        pass
+        io_state.write_json(path, {"t": time.time(), "cpu_pct": cpu, "mem_pct": mem, "cpu_state": state})
     if cpu is None or mem is None or not (0 <= cpu < 100 and 0 <= mem < 90):
         return None
     return (100 - cpu) / 100
@@ -7332,7 +7089,7 @@ def admission_jobs(name, probe):
     """Reconcile remote jobs with live local registrations, keeping confirmed completions out."""
     rows = {}
     completed = (probe or {}).get("completed") or {}
-    own_job = (_GATE_JOB or {}).get("job")
+    own_job = _GATE_JOB.id
     for i, row in enumerate((probe or {}).get("running") or []):
         if isinstance(row, dict):
             # A previous attempt with the same id may still be executing remotely.
@@ -7391,7 +7148,7 @@ def _measured_mini(name, p, cfg, relax=False, need=0, allow_gc=False, reason=Non
         if reason is not None:
             reason["reason"] = blocked
         return None
-    cores = p.get("ncpu") or (cfg.get("machines") or {}).get(name, {}).get("cores") or 10
+    cores = p.get("ncpu") or fleet.machine(cfg, name).get("cores") or 10
     return (measured_idle_cores(p, cores) or 0.0) / cores
 
 
@@ -7430,11 +7187,6 @@ def mini_hard_block(name, p, cfg, allow_gc=False, defer_memory=False, checked_tu
 
 def probe_memory_timestamp(probe):
     return positive(probe.get("memory_at")) or positive(probe.get("_probe_t"))
-
-
-def host_memory_peak_age(job, host):
-    ages = job.get("mem_peak_by_host") or {}
-    return ages.get(host) or ages.get("*")
 
 
 def ciq_host_probe(name, probe, cfg):
@@ -7485,7 +7237,7 @@ def overflow_requested(env, cls, forced_host, strict_host):
     still go to an outside runner when the queue gives the go."""
     asked = env.get("COMPUTE_OVERFLOW") == "1" or any(
         env.get(outside_job.switch(name, "OVERFLOW")) == "1" for name in outside_names())
-    return asked and (cls == "browser" or bool(forced_host and strict_host) or bool(_GATE_JOB.get("preland")))
+    return asked and (cls == "browser" or bool(forced_host and strict_host) or _GATE_JOB.preland)
 
 
 def job_argv(args, shell):
@@ -7506,14 +7258,22 @@ def ciq_no_answer(miss):
     """The words for one pass that had no answer from the queue. The queue did not stop
     (callers read "no queue socket" as an outage and asked whether to resend); the job keeps its place and waits."""
     miss = miss or {}
-    why = str(miss.get("why") or "no answer")
+    why = miss.get("why", "no answer")
     seconds = miss.get("s")
     timing = "%s, %.1f s" % (why, float(seconds)) if seconds else why
     return "queue did not answer this pass (%s); the job keeps waiting, do not resend" % timing
 
 
+CIQ_SILENT = {}           # since: the time of the first pass in a row that had no answer from the queue
+
+
+def ciq_silent_since():
+    at = time.localtime(CIQ_SILENT["since"])
+    return time.strftime("%H:%M %Z" if at[:3] == time.localtime()[:3] else "%d %b %H:%M %Z", at)
+
+
 def ciq_closed(candidates, capacity_reasons, why, note=None):
-    """Fail closed. No host (mini or Pro) is a candidate in this pass; the job waits for the queue."""
+    """Fail closed. No host (mini or caller) is a candidate in this pass; the job waits for the queue."""
     reason = "queue required (CIQ_REQUIRED): " + why
     for _, name in candidates:
         capacity_reasons[name] = reason
@@ -7528,28 +7288,30 @@ def ciq_pass(cls, forced, hard_pin, reserve, started, want, candidates, capacity
     """Tell this pass to the queue. In order mode, keep only the minis where it is this job's turn.
     With ciq_required, a pass without the queue's order keeps no candidate (no fail open). Without the order, the
     configured machines stay only when the routing file sets local_fallback true (one caller, no queue)."""
-    current_job = _GATE_JOB or {}
+    current_job, cfg = _GATE_JOB or {}, cfg or {}
     required = (ciq_required(cfg) or current_job.get("gate_wait_until") is not None
-                or bool(current_job.get("quiet_hotfix") or current_job.get("merge_batch_managed")))
-    managed_hosts = set((cfg or {}).get("machines") or ())    # the queue orders every machine
+                or bool(current_job.get("merge_batch_managed"))
+                or (bool(current_job.get("merge_batch")) and "merge_batch_managed" not in current_job
+                    and not cfg.get("_queue_optional")))
+    managed_hosts = set(cfg.get("machines") or ())    # the queue orders every machine
 
     def no_order(why, note=None):
         if required:
             ciq_closed(candidates, capacity_reasons, why, note=note)
-        elif not (cfg or {}).get("_queue_optional"):
+        elif not cfg.get("_queue_optional"):
             for item in [item for item in candidates if item[1] in managed_hosts]:
                 candidates.remove(item)
                 capacity_reasons[item[1]] = ("ciq required by local_fallback false: start ciq (ciq.py serve; ciq.py "
                                              "mode order) or set local_fallback true for one caller; " + why)
 
-    if _GATE_JOB:
-        _GATE_JOB.pop("ciq_closed", None)
-        _GATE_JOB.pop("ciq_memory_turns", None)
-        _GATE_JOB.pop("ciq_checked_probes", None)
-        _GATE_JOB.pop("ciq_placement_turns", None)
-    if not ciq_client or not _GATE_JOB:
-        if _GATE_JOB:
-            no_order("the ciq client is not installed")
+    if not _GATE_JOB:
+        return None
+    _GATE_JOB.pop("ciq_closed", None)
+    _GATE_JOB.pop("ciq_memory_turns", None)
+    _GATE_JOB.pop("ciq_checked_probes", None)
+    _GATE_JOB.pop("ciq_placement_turns", None)
+    if not ciq_client:
+        no_order("the ciq client is not installed")
         return None
     heal = _GATE_JOB.get("ciq_heal") or {}
     if heal.get("alert"):
@@ -7564,8 +7326,8 @@ def ciq_pass(cls, forced, hard_pin, reserve, started, want, candidates, capacity
         for _, name in candidates:
             if name != LOCAL_HOST and probes.get(name):
                 probe = probes[name]
-                report = ciq_host_probe(name, probe, cfg or {})
-                if cfg and name in cfg.get("machines", {}):
+                report = ciq_host_probe(name, probe, cfg)
+                if name in managed_hosts:
                     disk = []
                     enforced = dict(cfg, disk_gate=dict(cfg.get("disk_gate") or {}, enabled=True,
                                                        floor_observe_hosts=[]))
@@ -7586,16 +7348,20 @@ def ciq_pass(cls, forced, hard_pin, reserve, started, want, candidates, capacity
             job["merge_batch_local"] = any(name == LOCAL_HOST for _, name in candidates)
         reply = ciq_client.report(job, cls, forced, hard_pin, reserve is None, started, want, candidates,
                                   capacity_reasons, incapable, slotless, queue_probes)
-        if (required or managed_hosts) and not (reply and reply.get("mode") == "order"):
+        ordered = (reply or {}).get("mode") == "order"
+        if (required or managed_hosts) and not ordered:
             if not reply:
+                CIQ_SILENT.setdefault("since", time.time())
                 text = ciq_no_answer(getattr(ciq_client, "last_miss", lambda: None)())
                 no_order(text, note=text)
             else:
+                CIQ_SILENT.clear()
                 no_order("queue mode %s" % reply.get("mode"))
             return reply
+        CIQ_SILENT.clear()
         # A dry run (`heavy where`) gets the same answer as a real run. The local agent claims a GitHub runner after
         # `where` says yes; a yes that ignored a kept mini, the burst limit or an earlier job cost 17 of 37 claims.
-        if reply and reply.get("mode") == "order":
+        if ordered:
             turn = reply.get("turn") or ()
             if reply.get("placement") is True:
                 _GATE_JOB["ciq_placement_turns"] = [name for name in turn if name in managed_hosts]
@@ -7623,44 +7389,24 @@ def ciq_pass(cls, forced, hard_pin, reserve, started, want, candidates, capacity
         return None
 
 
-# ---- STRICT-RULES-ROOT step 7: heavy's own rules take the mode of CIQ's rule registry ----------
-# The part cap, the 85 % memory guard and the probe check are heavy's decisions. CIQ's registry (ciq_rules) gives
-# each rule a mode, enforce or shadow (policy rules.<id>.mode or a self-demotion). Heavy sends a part-cap refusal to
-# CIQ as a router guard of a fitting host; CIQ refuses it as before in enforce. Each reply lists the text patterns
-# of the router rules in shadow (router_shadow); heavy skips its own check of a text that one of them matches.
-PROBE_SHADOW_MAX_AGE_S = 600     # probe_missing in shadow: the last good sample of the host, at most this old
-
-
-def ciq_router_shadow(reply=None):
-    """The compiled patterns of the router rules in shadow: this reply's router_shadow, or the client's last reply."""
-    if reply is None:
-        state = getattr(ciq_client, "_S", None) if ciq_client else None
-        reply = state.get("reply") if isinstance(state, dict) else None
-    shadow = (reply or {}).get("router_shadow") if isinstance(reply, dict) else None
-    out = []
-    for texts in (shadow.values() if isinstance(shadow, dict) else ()):
-        for text in texts if isinstance(texts, list) else ():
-            try:
-                out.append(re.compile(str(text), re.S))
-            except re.error:
-                pass
-    return out
-
-
-def ciq_shadowed(text, reply=None):
-    """True when CIQ runs the registry rule of this refusal text in shadow mode (it refuses nothing)."""
-    return bool(text) and any(pattern.search(str(text)) for pattern in ciq_router_shadow(reply))
-
-
 def ciq_router_guards_supported():
-    return bool(ciq_client) and "router_guards" in getattr(ciq_client, "REPORT_KEYS", ())
+    return "router_guards" in getattr(ciq_client, "REPORT_KEYS", ())
+
+
+def prefer_other_than_caller(candidates, probes, incapable, slotless, capacity_reasons, placement):
+    """Only the queue knows which answering minis are closed. Wait for its order before excluding the caller."""
+    if LOCAL_HOST not in (_GATE_JOB.get("prefer_not") or ()):
+        return
+    denied = (placement or {}).get("deny") or {}
+    closed = {name for name, refusal in denied.items() if refusal.get("kind") == "closed"}
+    prefer_other_hosts(candidates, probes, set(incapable) | closed, slotless, capacity_reasons, _GATE_JOB, time.time())
 
 
 def drop_router_guard_candidates(candidates, capacity_reasons, placement):
     """A router-guard candidate stays only when CIQ gave the order and decided the guards (reply router_guards);
-    otherwise heavy's own refusal holds, as before step 7."""
-    guards = (_GATE_JOB or {}).get("router_guards") or {}
-    if not guards or ((placement or {}).get("mode") == "order" and (placement or {}).get("router_guards") is True):
+    otherwise Heavy keeps its own refusal."""
+    guards, placement = _GATE_JOB.get("router_guards") or {}, placement or {}
+    if not guards or (placement.get("mode") == "order" and placement.get("router_guards") is True):
         return
     for item in [item for item in candidates if item[1] in guards]:
         candidates.remove(item)
@@ -7675,7 +7421,7 @@ def final_check_note(name, why):
     queue.log line per job and host per 60 s (`final check refused job=<id> host=<h> lane=<lane>: <reason>`), so the
     wait that ciq counts as `turn` has a named reason. queue.log only (not the caller's stderr)."""
     try:
-        key = ((_GATE_JOB or {}).get("job"), name)
+        key = (_GATE_JOB.id, name)
         if time.time() - _FINAL_NOTES.get(key, 0) < 60:
             return
         _FINAL_NOTES[key] = time.time()
@@ -7703,14 +7449,14 @@ def ciq_proto():
         number = ciq_client.proto()
     except Exception:
         return 2
-    return number if isinstance(number, int) and not isinstance(number, bool) else 2
+    return number if type(number) is int else 2
 
 
 def ciq_note(event, name, why=None, provider=None):
     """Tell the queue about a take or a lost turn. A take returns False only when the queue refused it (a client that
     reads the answer; an older client returns None, and the start goes ahead as before)."""
     try:
-        if ciq_client and _GATE_JOB and not _GATE_JOB.get("dry"):
+        if _GATE_JOB and not _GATE_JOB.get("dry"):        # no client: an AttributeError, as any other failure
             if event == "take":
                 return ciq_client.take(name, provider=provider)
             ciq_client.lost(name, why)
@@ -7742,38 +7488,34 @@ def outside_needs(want):
         os_filter=facts.get("os"), cpus=want[0], mem_gib=job.get("mem_gb"),
         capabilities=job_capabilities(job, facts.get("os") or "linux"), browser=job.get("job_class") == "browser",
         docker=job.get("needs_docker"), services=job.get("shared_services") or job.get("services"),
-        timing_sensitive=facts.get("timing_sensitive"), whole_host=facts.get("timing_sensitive"),
+        timing_sensitive=False, whole_host=False,
         git=facts.get("git") or "none", commit=facts.get("commit"), repo=facts.get("repo"),
         node=job.get("node_requirement"), gate=bool(job.get("preland") or job_queue_lane(job) == "gate"))
 
 
 def outside_claim(cfg, placement, want, hard_pin, guarded):
-    """One placement pass of the plug path. -> (host, why, cpus) of a take, or the reason for no outside start in
-    this pass. Heavy asks a plug only on the queue's go, and only the installed plug that the go names."""
+    """Ask the plug on the queue's go. Return (host, why, cpus) on a take or the reason this pass waits."""
     if refusal := outside_placement_refusal(cfg, hard_pin, guarded):
         return refusal
-    found = outside_job.go(placement)
-    if found is None:
+    if (found := outside_job.go(placement)) is None:
         return ciq_overflow_reason() if placement else "overflow_needs_queue_order"
     name, go_class = found
-    plug = next((one for one in outside.plugs() if one.name == name), None)
-    if plug is None:
+    if (plug := next((one for one in outside.plugs() if one.name == name), None)) is None:
         return "plug %s is not installed" % name
     if guarded and gate_guard_stopped(gate_guard_state(name)):
         return "gate_guard_stopped"
-    if wait := outside_job.may_ask(os.environ, time.monotonic()):
+    if wait := outside_job.may_ask(os.environ, outside_job.retry_clock(), name):
         return wait
     job = _GATE_JOB
     needs = outside_needs(want)
-    try:
+    age_s = 0.0
+    with suppress(TypeError, ValueError):
         age_s = max(0.0, time.time() - float(os.environ.get("HEAVY_REEXEC_QUEUED_AT") or job.get("unit_batch_queued_at") or time.time()))
-    except (TypeError, ValueError):
-        age_s = 0.0
     offer = outside.offer(plug, {"job": str(job.get("job")), "lane": job_queue_lane(job), "kind": str(job.get("kind") or ""),
                                  "project": str(job.get("project") or ""), "age_s": round(age_s, 1), "local_room": False},
                           needs, allow_paid=outside.paid_allowed())
     if not offer.take:
-        outside_job.count_refusal(os.environ, time.monotonic())
+        outside_job.count_refusal(os.environ, outside_job.retry_clock(), name, offer.why)
         return "plug %s: %s" % (name, str(offer.why)[:outside_job.WHY_MAX])
     if offer.cls != go_class:
         queue_note("%s offer class %s is not the go's class %s job=%s; the start uses the offer's class"
@@ -7782,6 +7524,7 @@ def outside_claim(cfg, placement, want, hard_pin, guarded):
     peak_admission.LEASE_HOSTS.add(name)          # an outside run is no host's CPU history
     if ciq_note("take", name, provider=name) is False:
         _OUTSIDE.clear()
+        outside_job.count_refusal(os.environ, outside_job.retry_clock(), name)
         say("CIQ refused the %s start: the merge batch turn moved; waiting again" % name)
         return "ciq_refused_take"
     return name, "mini capacity unavailable; %s outside runner" % name, max(1, int(want[0]))
@@ -7838,7 +7581,7 @@ def outside_run(job, why, cpus):
         remote_ref = dict(rr_header(rr), inputs=[{key: one[key] for key in ("path", "local", "size", "sha256")}
                                                  for one in rr["inputs"]]) if rr else None
         request = outside_job.start_request(
-            _OUTSIDE["job"], job_id, offer, _OUTSIDE["needs"], root, files, (cfg.get("sync") or {}).get("never_sync_globs"),
+            _OUTSIDE["job"], job_id, offer, _OUTSIDE["needs"], root, files, fleet.section(cfg, "sync").get("never_sync_globs"),
             job["rel_cwd"], job_argv(job["args"], job["shell"]), env_out, env_paths, job["pulls"], job["pull_changed"],
             job["default_node"], remote_ref, job["git_commit"], job["git_refs"] if job["git_commit"] else None,
             rec.get("node_heap_budget_gib"), outside_deadline(cfg, guard, job["expected_s"]), run["queued_at"])
@@ -7850,6 +7593,9 @@ def outside_run(job, why, cpus):
                 outside_accepted(run, event["machine"])
             elif event["ev"] == "out":
                 output.write(event["fd"], event["data"], run["streams"])
+            elif event["ev"] == "beat":
+                with suppress(OSError):
+                    io_state.write_json(run["lr"], dict(run["lr_row"], live=dict(event["live"], t=time.time())))
         try:
             end = outside.start(plug, request, on_event, allow_paid=outside.paid_allowed())
         except outside_job.Abort as abort:
@@ -7864,23 +7610,21 @@ def outside_run(job, why, cpus):
                 shutil.rmtree(run["hold_dir"], ignore_errors=True)
             else:
                 retire_hold(run["hold_dir"])
-        try:
+        with suppress(OSError):
             os.unlink(job["lr"])
-        except OSError:
-            pass
 
 
 def outside_accepted(run, machine):
     """The plug claimed a machine. A machine that failed this job before, that is drained, or (for a guarded gate)
     that is on the slow-box list is not used: the run is left before execution and the plug cancels."""
     name, rec, cfg = outside_plug(), run["rec"], run["cfg"]
-    if machine and (machine in _INFRA_ATTEMPT.get("failed_outside_machines", set())
+    if machine and (machine in _INFRA_ATTEMPT.failed_outside_machines
                     or infra_health(cfg).drained(name + ":" + machine, run["cls"])):
         raise outside_job.Abort("previously_failed_machine")
     if run["guard"] and slow_box_listed(machine):
         raise outside_job.Abort("slow_box_listed")
-    run.update(machine=machine, accepted=True)
-    write_json_atomic(run["lr"], dict(run["lr_info"], host=name, cpus=run["cpus"], state="running", **{lk("machine"): machine}))
+    run.update(machine=machine, accepted=True, lr_row=dict(run["lr_info"], host=name, cpus=run["cpus"], state="running", **{lk("machine"): machine}))
+    io_state.write_json(run["lr"], run["lr_row"])
     rec[lk("machine")] = machine
     write_job_state("running", name)
     record_outside_start(rec, name, machine)
@@ -7892,20 +7636,15 @@ def outside_requeue(run, stage, reason, owned_host_only=False, health=False, ref
     time. A job that cannot requeue (--single-attempt) ends as infrastructure. Never returns."""
     name, rec = outside_plug(), run["rec"]
     if health and run["machine"]:
-        try:
+        with suppress(OSError, ValueError, RuntimeError):
             infra_health(run["cfg"]).fail(name + ":" + str(run["machine"]), run["cls"], reason)
-        except (OSError, ValueError, RuntimeError):
-            pass
+    failure = dict(host=name, backend=name, exit=98, attempt_class="infra", attempt_reason=reason, command_ended=False)
     if run["single_attempt"]:
-        rec.update(host=name, backend=name, exit=98, attempt_class="infra", attempt_reason=reason, command_ended=False,
-                   retry_blocked="single attempt requested")
+        rec.update(failure, retry_blocked="single attempt requested")
         log_job(rec)
         raise InfraTerminal()
-    try:
-        log_job(dict(rec, host=name, backend=name, exit=98, retrying=True, attempt_class="infra", attempt_reason=reason,
-                     command_ended=False, **{lk("error_stage"): stage}))
-    except OSError:
-        pass
+    with suppress(OSError):
+        log_job(dict(rec, **failure, retrying=True, **{lk("error_stage"): stage}))
     retire_hold(run["hold_dir"])
     requeue_outside(run["lr"], stage, run["queued_at"], owned_host_only, refusal)
 
@@ -7920,13 +7659,11 @@ def outside_guard_not_final(run, kind, reason, rc, stage):
         log_job(rec)
         raise InfraTerminal()
     sys.stderr.write("[heavy] %s gate not final (%s); the job goes back to the queue (a Mac only after its third requeue)\n" % (name, reason))
-    try:
+    with suppress(Exception):
         log_job(dict(rec, host=name, backend=name, exit=rc if isinstance(rc, int) else 98, retrying=True,
                      attempt_class=name + "-guard", attempt_reason=reason,
                      **{lk("guard"): {"kind": kind, "reason": reason}, lk("machine"): machine, lk("error_stage"): stage,
                         lk("held_output"): retire_hold(run["hold_dir"]) or rec.get("attempt_outputs")}))
-    except Exception:
-        pass
     gate_guard_account(run["guard"], kind, run["job_id"], machine, reason, rec.get(lk("phases")))
     requeue_outside_guard(machine, run["lr"], reason, run["queued_at"])
 
@@ -7963,7 +7700,9 @@ def outside_end(run, end, output, staged, env_pulls):
     record_outside_facts(rec, facts, say_line=action != outside_job.REFUSED)
     rec.update(backend=name, duration_s=round(time.time() - run["started"], 2))
     if action == outside_job.REFUSED:
-        outside_job.count_refusal(os.environ, time.monotonic(), end.why, at_start=True)
+        if ("lease", None) in facts.items():
+            rec["command_started"] = False
+        outside_job.count_refusal(os.environ, outside_job.retry_clock(), name, end.why)
         queue_note("%s refused job=%s reason=start: %s" % (name, run["job_id"], why), {}, quiet=True)
         return outside_requeue(run, "prepare", "%s refused the start: %s" % (name, why), owned_host_only=local_next, refusal=True)
     if action == outside_job.REQUEUE:
@@ -8001,7 +7740,7 @@ def outside_end(run, end, output, staged, env_pulls):
     if action in (outside_job.RETRY, outside_job.INFRA):
         warn("%s execution or copy-back failed: %s" % (name, why))
         reason = "%s %s failed: %s" % (name, end.stage, why)
-        _INFRA_ATTEMPT["last_stage"] = staged
+        _INFRA_ATTEMPT.last_stage = staged
         if action == outside_job.RETRY:
             retry_attempt(rec, cfg, name, reason, run["started"], end.stage == "copy_back")
         else:
@@ -8023,11 +7762,9 @@ def outside_end(run, end, output, staged, env_pulls):
             rec.update(attempt_class="infra", attempt_reason=guest, retry_blocked="single attempt requested")
         warn("%s guest infra end on box %s: %s" % (name, machine, guest))
         if guest.startswith("slow box") and not guard:
-            try:
+            with suppress(Exception):
                 slow_box_append(machine, run["job_id"], guest, rec.get(lk("phases")))
                 queue_note("%s slow box machine=%s job=%s reason=%s" % (name, machine, run["job_id"], guest), {})
-            except Exception:
-                pass
     receipt = {"ok": True, "done": end.copied, "total": end.copied}
     rec.update(host=name, backend=name, reason=run["why"], cpus=run["cpus"], queued_s=round(run["queued"], 2), exit=end.exit,
                copy_back=receipt, **{lk("machine"): machine, lk("env"): end.env_id or name})
@@ -8050,18 +7787,15 @@ def ciq_overflow_reason():
 
 def ciq_sleep(seconds):
     """Wait for the next pass. In order mode the queue wakes this client when a place can be free."""
-    woke = False
-    try:
-        woke = bool(ciq_client) and ciq_client.wait(seconds)
-    except Exception:
-        woke = False
-    if not woke:
-        time.sleep(seconds)
+    with suppress(Exception):            # no client, or one that failed
+        if ciq_client.wait(seconds):
+            return
+    time.sleep(seconds)
 
 
 def configured_requirement_failure(cfg, platform=None, role=None):
     """A missing declared requirement can fail without probing for live capacity."""
-    machines = cfg.get("machines") or {}
+    machines = fleet.section(cfg, "machines")
     possible = [name for name in machines if not platform or host_platform(name, cfg) == platform]
     if platform and not possible:
         return "no configured host can meet the %s platform requirement" % platform
@@ -8072,14 +7806,14 @@ def configured_requirement_failure(cfg, platform=None, role=None):
 
 AVOID_HOST_REASON = "avoid-host: the caller asked for another host"
 FAILED_HOST_REASON = "infra retry: this job already failed on this host"
-STORAGE_RESERVE_ATTEMPTS = len(SSH_PREAUTH_BACKOFF_S) + 1
+STORAGE_RESERVE_ATTEMPTS = SSH_PREAUTH_BACKOFF.attempts
 EXCLUSION_FLAGS = frozenset(("--avoid-host", "COMPUTE_AVOID_HOSTS"))
 
 
 def job_excluded_hosts(job=None):
     """One set of hosts this job must not use, with the reason: the caller's --avoid-host / COMPUTE_AVOID_HOSTS
-    and the hosts where an infra attempt of this job already failed (retries). Rule R030 and the retries never
-    clear it (rule R066: an excluded host stays excluded; when all allowed hosts are full, an outside runner or wait).
+    and the hosts where an infra attempt of this job already failed (retries). The router clears an agent's
+    own exclusions in the work lane; every other lane keeps them (when all allowed hosts are full, an outside runner or wait).
     -> {host: reason}."""
     job = _GATE_JOB if job is None else job
     out = {str(name): FAILED_HOST_REASON for name in (job.get("infra_failed_hosts") or ()) if name}
@@ -8091,14 +7825,14 @@ def job_excluded_hosts(job=None):
 
 def configured_hosts_for_job(names, cfg, job, role):
     """Standing platform and lane restrictions. A drained or busy host still counts."""
-    machines = cfg.get("machines") or {}
+    machines = fleet.section(cfg, "machines")
     return [name for name in names if name in machines
             and (not role or role in (machines.get(name) or {}).get("roles", ()))
             and not host_job_refusal(name, cfg, job)]
 
 
 def outside_owned_fallback(cfg, names, excluded, role):
-    """Standing eligibility for the replay of an outside run. Guard replays disable the Pro."""
+    """Standing eligibility for the replay of an outside run. Guard replays disable the caller."""
     for name in names:
         machine = cfg["machines"].get(name)
         if (machine is not None and name not in excluded and not host_excluded(name, cfg)
@@ -8119,9 +7853,8 @@ def waiting_cannot_help(cfg, probes):
 
 
 def outside_possible():
-    """True when heavy's own rules let this job go outside, its refusal bound is not spent and a plug is installed."""
-    return (bool(_GATE_JOB.get("outside_ok")) and outside_job.refusals(os.environ)[0] < outside_job.REFUSAL_LIMIT
-            and bool(outside_names()))
+    """True when heavy's own rules and an installed plug may still let this job go outside."""
+    return _GATE_JOB.outside_ok and any(outside_job.refusals(os.environ, name)[1] < math.inf for name in outside_names())
 
 
 def hosts_file():
@@ -8149,13 +7882,13 @@ def placement_exclusions(names, cfg, role, excluded, no_alternative):
     eligible = configured_hosts_for_job(names, cfg, _GATE_JOB, role)
     storage_failure = None
     if storage_excluded:
-        eligible = [name for name in eligible if not host_excluded(name, cfg)
+        eligible = [name for name in eligible if not host_name_excluded(name, cfg)
                     and not host_skips_command(cfg["machines"][name], _GATE_JOB)]
         storage_failure = gate_paths.reserve_failure_reason(eligible, excluded, STORAGE_RESERVE_ATTEMPTS)
     if no_alternative and eligible and all(name in excluded for name in eligible):
         if storage_failure:
             return eligible, storage_failure, storage_failure
-        if all(name in _INFRA_ATTEMPT["failed_hosts"] for name in eligible):
+        if all(name in _INFRA_ATTEMPT.failed_hosts for name in eligible):
             return eligible, None, "all compatible hosts already failed this job"
         return eligible, None, excluded_message(eligible, excluded)
     return eligible, storage_failure, None
@@ -8164,8 +7897,8 @@ def placement_exclusions(names, cfg, role, excluded, no_alternative):
 @headroom_runtime.process_passes
 def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_host=False, avoid=None):
     """Try this pass's eligible hosts in CPU order, subject to pins and work placement policy."""
-    role = "docker" if _GATE_JOB.get("needs_docker") else ("browser" if cls == "browser" else None)
-    hard_pin = bool(forced) and (strict_host or bool(_GATE_JOB.get("needs_docker")))
+    role = "docker" if _GATE_JOB.needs_docker else ("browser" if cls == "browser" else None)
+    hard_pin = bool(forced) and (strict_host or _GATE_JOB.needs_docker)
     preferred = class_prefer(cls, cfg)
     names = list(dict.fromkeys(([forced] if forced else []) + preferred + (list(cfg["machines"]) if forced else [])))
     if hard_pin:
@@ -8174,14 +7907,13 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
     qstate = {}
     started = time.time()
     unreachable_passes, down_since = 0, None
-    if _GATE_JOB.get("preland") and reserve is not None:
+    if _GATE_JOB.preland and reserve is not None:
         os.makedirs(LOCAL_RUN, exist_ok=True)
-        with open(os.path.join(LOCAL_RUN, ".lock"), "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with locks.held(os.path.join(LOCAL_RUN, ".lock")):
             lane_mark(hosts=names)
     while True:
         headroom_runtime.next_process_pass()
-        if _GATE_JOB.get("preland") and reserve is not None:
+        if _GATE_JOB.preland and reserve is not None:
             lane_mark(hosts=names)
         if reserve is not None:
             reexec_if_code_changed()
@@ -8227,12 +7959,12 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
         slotless = []
         incapable = {}
         capacity_reasons = {}
-        _GATE_JOB.pop("router_guards", None)          # step 7: this pass's part-cap texts for CIQ
+        _GATE_JOB.pop("router_guards", None)          # this pass's part-cap texts for CIQ
         for name in current_names:
             machine = cfg["machines"].get(name, {})
-            if host_excluded(name, cfg) or (role and role not in machine.get("roles", [])):
-                rule_why = host_job_refusal(name, cfg) if name in cfg["machines"] else None
-                if rule_why:
+            rule_why = host_job_refusal(name, cfg)
+            if rule_why or host_name_excluded(name, cfg) or (role and role not in machine.get("roles", [])):
+                if rule_why and name in cfg["machines"]:
                     incapable[name] = rule_why          # `where` names the job rule (lane, repo, class)
                 continue
             if name in excluded:
@@ -8241,15 +7973,15 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
                 avoid_note = globals().setdefault("_AVOID_HOST_NOTE", {})
                 kind, _, why = excluded[name].partition(": ")
                 queue_note("%s job=%s host=%s refused: %s"
-                           % (kind, _GATE_JOB.get("job", "unknown"), name, why), avoid_note, quiet=True)
+                           % (kind, (_GATE_JOB.id or "unknown"), name, why), avoid_note, quiet=True)
                 continue
             avoided = None if hard_pin else copyin_avoided(name)
             if avoided:
                 incapable[name] = avoided                # a copy-in gave up here; other hosts first
                 continue
-            if reserve is not None and not hard_pin and name != LOCAL_HOST and not _GATE_JOB.get("seedable"):
+            if reserve is not None and not hard_pin and name != LOCAL_HOST and not _GATE_JOB.seedable:
                 held_slots, slot_limit = slot_use.get(name, (0, 0))
-                if copy_in_host_blocked(name, avoid, total_full, held_slots, slot_limit, _GATE_JOB.get("small_copy") or copy_stays_on_home(name, cfg)):
+                if copy_in_host_blocked(name, avoid, total_full, held_slots, slot_limit, _GATE_JOB.small_copy or copy_stays_on_home(name, cfg)):
                     slotless.append(name)
                     continue
             # machines.<x>.skip_patterns (regexes on the command): a host that lacks what the command
@@ -8257,34 +7989,30 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
             if host_skips_command(machine, _GATE_JOB):
                 continue
             p = admission_probe(name, cfg)
-            if not p and ciq_shadowed("host probe unavailable"):
-                p = last_good_probe(name, cfg, PROBE_SHADOW_MAX_AGE_S)     # step 7: probe_missing in shadow
             probes[name] = p
             if reserve is not None:
                 healthy, health_reason = host_preflight(name, cls, cfg, p, tools)
                 if not healthy:
                     incapable[name] = health_reason
                     continue
-            if not p or not all(t in p.get("tools", tools) for t in tools):
+            elif not p or not all(t in p.get("tools", tools) for t in tools):
                 incapable.setdefault(name, "host probe unavailable (unreachable or timed out)" if not p else
                                      "tool missing: %s" % ",".join(t for t in tools if t not in p.get("tools", tools)))
                 continue
-            missing_cap = job_capability_block(p, _GATE_JOB)
-            if missing_cap:
+            elif missing_cap := job_capability_block(p, _GATE_JOB):
                 incapable[name] = missing_cap
                 continue
             detail = {}
-            capacity = measured_mini(name, p, cfg, allow_gc=bool(_GATE_JOB) and not _GATE_JOB.get("dry", False),
+            capacity = measured_mini(name, p, cfg, allow_gc=bool(_GATE_JOB) and not _GATE_JOB.dry,
                                      reason=detail, defer_memory=True)
             blocked = mini_start_slot_block(name, p, cfg) if capacity is not None and reserve is not None else None
             capacity_reasons[name] = blocked or detail.get("reason", "reservation lost or another final gate refused")
             if capacity is not None and blocked and ciq_router_guards_supported():
-                # step 7: the part cap goes to CIQ as a router guard; CIQ refuses it in enforce mode
-                _GATE_JOB.setdefault("router_guards", {})[name] = [blocked]
+                # the part cap goes to CIQ as a router guard; CIQ refuses it in enforce mode
+                _GATE_JOB.note_host("router_guards", name, [blocked])
                 candidates.append((capacity, name))
             elif capacity is not None and not blocked:
                 candidates.append((capacity, name))
-        prefer_other_hosts(candidates, probes, incapable, slotless, capacity_reasons, _GATE_JOB, time.time())
         down = (no_alternative or storage_failure) and eligible and down_hosts(eligible, excluded, probes, incapable, slotless)
         down_since = (down_since or time.time()) if down else None
         gave_up_on_down_hosts = down and time.time() - down_since >= DOWN_GIVE_UP_S
@@ -8293,9 +8021,10 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
         spec = _GATE_JOB.get("node_requirement")
         if reserve is not None and spec and not candidates and not outside_possible():
             hosts = configured_hosts_for_job(current_names, cfg, _GATE_JOB, role)
-            if nowhere := node_nowhere(spec, hosts, probes, node_need.inventory(PRO_BASE) if pro_try else None, node_pin=_GATE_JOB.get("node_pin")):
+            if nowhere := node_nowhere(spec, hosts, probes, node_need.inventory(PRO_BASE) if pro_try else None, node_pin=_GATE_JOB.node_pin):
                 _GATE_JOB["no_host_fail"] = True
                 return None, nowhere, 0
+        prefer_other_hosts(candidates, probes, incapable, slotless, capacity_reasons, _GATE_JOB, time.time())
         pro_why = None
         if pro_try and not hard_pin:
             capacity = measured_pro(cfg)
@@ -8308,17 +8037,18 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
         gate_ranked = gate_admission.rank_gate_hosts(_GATE_JOB, candidates, probes, incapable, order, cfg, wait_reached)
         placement = ciq_pass(cls, forced, hard_pin, reserve, started, want, candidates, capacity_reasons, incapable,
                              slotless, probes, cfg=cfg)
+        prefer_other_than_caller(candidates, probes, incapable, slotless, capacity_reasons, placement)
         drop_router_guard_candidates(candidates, capacity_reasons, placement)
         if (placement or {}).get("home_pressure") is True:
             candidates[:] = [item for item in candidates if item[1] != LOCAL_HOST]
         if not gate_ranked:
             candidates.sort(key=order)
         for index, (capacity, name) in enumerate(candidates):
-            if name != LOCAL_HOST and name not in _GATE_JOB.get("ciq_memory_turns", ()):
+            if name != LOCAL_HOST and not _GATE_JOB.has_host("ciq_memory_turns", name):
                 if blocked := mini_memory_block(name, probes[name], cfg):
                     capacity_reasons[name] = blocked
                     if reserve is not None:
-                        _GATE_JOB.setdefault("reservation_refusals", {})[name] = blocked
+                        _GATE_JOB.note_host("reservation_refusals", name, blocked)
                         ciq_note("lost", name, blocked)
                     continue
             if name == LOCAL_HOST:
@@ -8330,17 +8060,17 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
                 why = "measured idle %.2f cores" % -order((capacity, name))[0]
             if ok:
                 if reserve is not None and name != LOCAL_HOST:
-                    if name not in _GATE_JOB.get("ciq_placement_turns", ()):
+                    if not _GATE_JOB.has_host("ciq_placement_turns", name):
                         ciq_note("take", name)
                     ranked = ",".join("%s/%.2f" % (candidate, -order((score, candidate))[0])
                                       for score, candidate in candidates[index:] if candidate != LOCAL_HOST)
                     queue_note("CPU placement job=%s lane=%s task=%s host=%s %s eligible_idle=%s" %
-                               (_GATE_JOB.get("job"), job_queue_lane(_GATE_JOB), _GATE_JOB.get("task"), name, why, ranked), {})
+                               (_GATE_JOB.id, job_queue_lane(_GATE_JOB), _GATE_JOB.task, name, why, ranked), {})
                 return name, why, 0 if name == LOCAL_HOST else want[0]
-            if reserve is not None and name == LOCAL_HOST and _GATE_JOB.get("merge_batch_managed"):
+            if reserve is not None and name == LOCAL_HOST and _GATE_JOB.merge_batch_managed:
                 ciq_note("lost", name, why)
             if reserve is not None and name != LOCAL_HOST:
-                refusal = (_GATE_JOB.get("reservation_refusals") or {}).get(name)
+                refusal = _GATE_JOB.of_host("reservation_refusals", name)
                 ciq_note("lost", name, refusal)
                 final_check_note(name, refusal)
         if reserve is None:
@@ -8363,7 +8093,7 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
         if refused_note.get("reason") != claimed:
             refused_note.clear()
             refused_note["reason"] = claimed
-        queue_note("%s refused job=%s reason=%s" % ((outside_job.go(placement) or (outside_plug(),))[0], _GATE_JOB.get("job", "unknown"), claimed), refused_note, quiet=True)
+        queue_note("%s refused job=%s reason=%s" % ((outside_job.go(placement) or (outside_plug(),))[0], (_GATE_JOB.id or "unknown"), claimed), refused_note, quiet=True)
         avoid = set()                                  # only the first pass after a slot timeout skips that host
         reachable = any(p and all(t in p.get("tools", tools) for t in tools) for p in probes.values())
         if reserve is not None and not gate_admission.fleet_gate(_GATE_JOB) and waiting_cannot_help(cfg, probes):
@@ -8373,6 +8103,7 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
                 return None, storage_failure or no_host_message(probes), 0
         else:
             unreachable_passes = 0
+        left = agent_suite.wait_left(_GATE_JOB.get("way_home"), started, ciq_client, queue_note)
         if not reachable and not hard_pin and not slotless:
             reason = ("no reachable job host has %s (%s)" % (",".join(tools), checked_hosts(probes)) if tools
                       else "no job host is reachable (%s)" % checked_hosts(probes))
@@ -8387,8 +8118,9 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
             note_started = started
         waited = max(0.0, time.time() - note_started)
         if hard_pin and not probes.get(forced):
-            queue_note("%s unreachable (%s pin); waiting (%.0fs)" %
-                       (forced, "strict" if strict_host else "docker", waited), qstate)
+            queue_note("%s unreachable (%s pin); waiting (%.0fs)" % (forced, "strict" if strict_host else "docker", waited), qstate)
+        elif CIQ_SILENT:
+            queue_note("the queue does not answer since %s; waiting (%.0fs)" % (ciq_silent_since(), waited), qstate)
         else:
             blocked = ["%s: lacks %s" % (n, why) for n, why in incapable.items()]
             for name, p in probes.items():
@@ -8397,68 +8129,22 @@ def pick_measured(cls, cfg, forced, want, tools, reserve, kind, pro_try, strict_
                 blocked.append("%s: %s" % (name, capacity_reasons.get(name, "unknown refusal")))
             for _, name in candidates:
                 if name != LOCAL_HOST:
-                    detail = (_GATE_JOB.get("reservation_refusals") or {}).get(name)
+                    detail = _GATE_JOB.of_host("reservation_refusals", name)
                     blocked.append("%s: %s" % (name, detail or "reservation refused without a reason"))
             queue_note("no eligible measured host; waiting (%.0fs%s%s%s)" %
                        (waited,
                         ("; copy-in slots full on " + ",".join(slotless)) if slotless else "",
-                        ("; preferred " + forced) if forced and not hard_pin else "",
-                        ("; " + "; ".join(blocked)) if blocked else ""), qstate)
-        delay = cfg.get("queue_poll_s", 10) + random.random() * 3
-        ciq_sleep(gate_admission.gate_poll_delay(_GATE_JOB, wait_reached, delay))
-
-
-def whole_max_busy():
-    """The queue's whole-host CPU limit (ciq policy whole_max_busy, default 2.0)."""
-    try:
-        with open(os.path.join(REAL_HOME, ".local", "share", "ciq", "policy.json")) as stream:
-            return float(json.load(stream).get("whole_max_busy", 2.0))
-    except (OSError, ValueError, TypeError, AttributeError):
-        return 2.0
-
-
-def queue_as_whole_host():
-    say("timing-sensitive: the queue gives this job a whole host (no other queue job there, CPU busy <= %g cores); "
-        "waiting for it" % whole_max_busy())
-
-
-def whole_host_probe(host, probe):
-    if not probe:
-        return None, None
-    own = (_GATE_JOB or {}).get("job")
-    others = [row for row in admission_jobs(host, probe) if row.get("job") != own]
-    busy = probe.get("cpu_busy")
-    if isinstance(busy, bool) or not isinstance(busy, (int, float)) or not math.isfinite(busy):
-        busy = None
-    return others, busy
-
-
-def record_whole_host_start(host, rec, others, busy):
-    rec.update(whole_host=others == [],
-               whole_host_others_at_start=len(others) if others is not None else None,
-               whole_host_busy_at_start=round(busy, 2) if busy is not None else None)
-    say("timing-sensitive: starts on %s: other queue jobs there %s, CPU busy %s cores at start%s" % (
-        host, len(others) if others is not None else "unknown", "unknown" if busy is None else "%.1f" % busy,
-        " (no probe)" if others is None else
-        " (NOT alone: %s)" % ", ".join(str(row.get("job")) for row in others[:3]) if others else ""))
-
-
-TIMING_COPYIN_MAX_FAILS = 3
-
-
-def timing_copyin_failed(rec, host, error):
-    failures = rec.setdefault("timing_copyin_failures", [])
-    failures.append({"host": host, "error": str(error)[-200:], "t": round(time.time(), 1)})
-    return len(failures) >= TIMING_COPYIN_MAX_FAILS
+                        ("; preferred " + forced) if forced and not hard_pin else "", "".join("; " + one for one in blocked)), qstate)
+        ciq_sleep(min(left, gate_admission.gate_poll_delay(_GATE_JOB, wait_reached, cfg.get("queue_poll_s", 10) + random.random() * 3)))
 
 
 def classify(cmdstr, cfg):
     import re
     low = cmdstr.lower()
-    for pat in cfg.get("classify", {}).get("generic_patterns", []):
+    for pat in fleet.section(cfg, "classify").get("generic_patterns", []):
         if re.search(pat, low):
             return "generic"
-    for pat in cfg.get("classify", {}).get("browser_patterns", []):
+    for pat in fleet.section(cfg, "classify").get("browser_patterns", []):
         if pat in low:
             return "browser"
     return "compute"
@@ -8513,15 +8199,13 @@ def snapshot_root(cwd, toplevel):
     (37,945 files, 2 GB, changing) to a mini; the copy-in failed 4 times and a whole-host job held a mini 22 minutes."""
     if not toplevel:
         return None
-    try:
+    with suppress(OSError):
         top = os.path.realpath(toplevel)
         path = os.path.realpath(cwd)
         while path != top and path.startswith(top + os.sep):
             if os.path.isfile(os.path.join(path, SEED_MARKER)) and not os.path.lexists(os.path.join(path, ".git")):
                 return path
             path = os.path.dirname(path)
-    except OSError:
-        pass
     return None
 
 
@@ -8547,13 +8231,13 @@ def copyin_avoid_host(host, cfg, error):
         window = float(((cfg or {}).get("sync") or {}).get("copyin_avoid_s", COPYIN_AVOID_S))
     except (TypeError, ValueError):
         window = COPYIN_AVOID_S
-    if _GATE_JOB is not None and host and window > 0:
-        _GATE_JOB.setdefault("copyin_avoid", {})[host] = (time.time() + window, str(error)[-120:])
+    if host and window > 0:
+        _GATE_JOB.note_host("copyin_avoid", host, (time.time() + window, str(error)[-120:]))
 
 
 def copyin_avoided(name, now=None):
     """The reason this job skips <name> now (a copy-in gave up there less than copyin_avoid_s ago), or None."""
-    got = ((_GATE_JOB or {}).get("copyin_avoid") or {}).get(name)
+    got = _GATE_JOB.of_host("copyin_avoid", name)
     now = time.time() if now is None else now
     if not got or got[0] <= now:
         return None
@@ -8564,44 +8248,11 @@ def copy_in_host_blocked(name, avoid, total_full, held, limit, bypass_slots):
     return name in avoid or bool(not bypass_slots and (total_full or (limit and held >= limit)))
 
 
-def small_copy_tree(root, limit=SMALL_COPY_BYTES):
-    """Conservative pre-placement upper bound; uncertain or large trees are not small."""
-    if not root or not os.path.isdir(root):
-        return False
-    total = 0
-    entries = 0
-    def fail(error):
-        raise error
-    try:
-        for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail):
-            dirs[:] = [name for name in dirs if name != '.git']
-            entries += len(dirs) + len(files)
-            if entries > SMALL_COPY_MAX_ENTRIES:
-                return False
-            for name in files:
-                if name == '.git':
-                    continue
-                info = os.lstat(os.path.join(directory, name))
-                if stat.S_ISLNK(info.st_mode):
-                    continue
-                if not stat.S_ISREG(info.st_mode):
-                    return False
-                total += info.st_size
-                if total > limit:
-                    return False
-        return True
-    except OSError:
-        return False
-
-
-def small_copy_files(root, files, limit=SMALL_COPY_BYTES):
-    """Measure the files actually selected for sync; unknown sizes require a slot."""
+def _small_copy_within_limit(paths, limit):
     total = 0
     try:
-        for rel in files:
-            if rel.endswith('/'):
-                continue
-            info = os.lstat(os.path.join(root, rel))
+        for path in paths:
+            info = os.lstat(path)
             if stat.S_ISLNK(info.st_mode):
                 continue
             if not stat.S_ISREG(info.st_mode):
@@ -8612,6 +8263,30 @@ def small_copy_files(root, files, limit=SMALL_COPY_BYTES):
         return True
     except OSError:
         return False
+
+
+def small_copy_tree(root, limit=SMALL_COPY_BYTES):
+    """Conservative pre-placement upper bound; uncertain or large trees are not small."""
+    if not root or not os.path.isdir(root):
+        return False
+    def walk_paths():
+        entries = 0
+        def fail(error):
+            raise error
+        for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail):
+            dirs[:] = [name for name in dirs if name != '.git']
+            entries += len(dirs) + len(files)
+            if entries > SMALL_COPY_MAX_ENTRIES:
+                raise OSError("too many entries")
+            for name in files:
+                if name != '.git':
+                    yield os.path.join(directory, name)
+    return _small_copy_within_limit(walk_paths(), limit)
+
+
+def small_copy_files(root, files, limit=SMALL_COPY_BYTES):
+    """Measure the files actually selected for sync; unknown sizes require a slot."""
+    return _small_copy_within_limit((os.path.join(root, rel) for rel in files if not rel.endswith('/')), limit)
 
 
 def small_copy_preflight(root, cfg, is_git, cwd, cmdstr):
@@ -8653,7 +8328,7 @@ def never_synced(rel, untracked, sc, is_git):
 def list_files(root, cfg, is_git):
     """Files and links to transfer, with explicit directory entries for gitlinks."""
     env = git_copy_env()
-    sc = cfg.get("sync", {})
+    sc = fleet.section(cfg, "sync")
     out = []
 
     def gitlinks(directory):
@@ -8695,9 +8370,8 @@ def list_files(root, cfg, is_git):
             continue
         seen.add(rel)
         parts = rel.split("/")
-        if never_synced(rel, untracked, sc, is_git):
-            continue
-        if any(os.path.islink(os.path.join(root, *parts[:i])) for i in range(1, len(parts))):
+        if any((never_synced(rel, untracked, sc, is_git),
+                any(os.path.islink(os.path.join(root, *parts[:i])) for i in range(1, len(parts))))):
             continue
         p = os.path.join(root, rel)
         if os.path.islink(p) or os.path.isfile(p):
@@ -8764,7 +8438,7 @@ def referenced_ignored(root, cwd, cmdstr, have, cfg, max_files=200, max_bytes=20
         toks = shlex.split(cmdstr, posix=True)
     except ValueError:
         toks = cmdstr.split()
-    sc = cfg.get("sync", {})
+    sc = fleet.section(cfg, "sync")
     bases, extra, total = [cwd], [], 0
     rroot = os.path.realpath(root)
     for i, t in enumerate(toks):
@@ -8842,7 +8516,7 @@ def storage_ready(select_host, cfg, root, job_id, lr, info, dry=False):
                 raise StorageReserveError("copy_policy_preflight_failed", "current copy policy could not be installed before reservation")
             busy_copies = set()
             _GATE_JOB["overlay"] = overlay = overlay_copy_rule(cfg, host, root)
-            per_job_copy = overlay or cfg["machines"][host].get("cleanup_job_copies") or _GATE_JOB.get("git_bases")
+            per_job_copy = overlay or cfg["machines"][host].get("cleanup_job_copies") or _GATE_JOB.git_bases
             while True:
                 registered = dict(info, cpus=cpus, disk_need_gb=candidate_disk_need(host, cfg, job_disk_need(cfg)))
                 wt_name = claim_wt(root, host, lr, registered, avoid=busy_copies,
@@ -8852,9 +8526,14 @@ def storage_ready(select_host, cfg, root, job_id, lr, info, dry=False):
                     release_copy_reservation()
                 _GATE_JOB["copy_reservation"] = (backend, job_id, wt_name, root)
                 try:
-                    backend.storage(job_id, action="reserve", wt_name=wt_name, worktree=root,
-                                    copy_policy_protocol=1, git_source_known=_GATE_JOB.get("git_source_known"),
-                                    copy_busy=cfg.get("copy_busy"))   # end ended jobs' holders; else a sibling
+                    saved = pending_collections(host, getattr(backend, "base", None))
+                    reply = backend.storage(job_id, action="reserve", wt_name=wt_name, worktree=root,
+                                            owner_host=caller_name(cfg),
+                                            copy_policy_protocol=1, git_source_known=_GATE_JOB.get("git_source_known"),
+                                            disk_probe=disk_probe_command(host, cfg), acknowledgments=[row[2] for row in saved],
+                                            copy_busy=cfg.get("copy_busy"))   # end ended jobs' holders; else a sibling
+                    if saved and isinstance(reply.get("acknowledgments"), list):
+                        settle_collections(saved, reply["acknowledgments"])
                     break
                 except RuntimeError as error:
                     fingerprint = gate_paths.reserve_fingerprint(error)
@@ -8873,7 +8552,7 @@ def storage_ready(select_host, cfg, root, job_id, lr, info, dry=False):
                 fingerprint = gate_paths.reserve_fingerprint(error)
                 counts[fingerprint] += 1
                 exhausted = counts[fingerprint] >= STORAGE_RESERVE_ATTEMPTS
-            write_json_atomic(lr, info)
+            io_state.write_json(lr, info)
             release_copy_reservation()
             if requeue := getattr(ciq_client, "requeue", None):
                 prefix = {"HEAVY_GATE_STORAGE_FLOOR": "storage reservation disk floor",
@@ -8894,7 +8573,7 @@ def storage_ready(select_host, cfg, root, job_id, lr, info, dry=False):
 
 def claim_wt(root, host, lr, info, avoid=(), fixed=None):
     base = rr_wt_name(root) if _RR.get("commit") else wt_name_for(root)
-    return gate_paths.claim_wt(base, LOCAL_RUN, host, lr, info, write_json_atomic, avoid=avoid, fixed=fixed)
+    return gate_paths.claim_wt(base, LOCAL_RUN, host, lr, info, io_state.write_json, avoid=avoid, fixed=fixed)
 
 
 def e2e_profile(root, rel_cwd, args, cfg):
@@ -8921,10 +8600,14 @@ LINUX_MEMORY_LINES = ("; /usr/bin/awk '/^SwapTotal:/{t=$2} /^SwapFree:/{f=$2} EN
                       "; /usr/bin/awk '/^pswpin /{print \"Swapins: \" $2 \".\"} /^pswpout /{print \"Swapouts: \" $2 \".\"}' /proc/vmstat")
 
 
-def host_excluded(name, cfg):
+def host_name_excluded(name, cfg):
     never = cfg.get("never_use_hosts", [])
     return (name == LOCAL_HOST or cfg["machines"].get(name, {}).get("ssh_host", name) == LOCAL_HOST or name in never
-            or cfg["machines"].get(name, {}).get("ssh_host", name) in never or host_job_refusal(name, cfg) is not None)
+            or cfg["machines"].get(name, {}).get("ssh_host", name) in never)
+
+
+def host_excluded(name, cfg):
+    return host_name_excluded(name, cfg) or host_job_refusal(name, cfg) is not None
 
 
 def host_skips_command(machine, job):
@@ -8936,7 +8619,7 @@ HOST_PLATFORMS = ("darwin", "linux")
 
 def host_platform(name, cfg):
     """machines.<x>.platform; a machine without the key is a Mac (darwin)."""
-    return str(((cfg.get("machines") or {}).get(name) or {}).get("platform") or "darwin").lower()
+    return fleet.platform(cfg, name)
 
 
 HOST_SECRET_ENV = r"(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH)"
@@ -8950,7 +8633,7 @@ def strict_pin_rule_refusal(host, cfg):
     """The standing rule (config, not load) of machines.<host> that refuses the job being placed when the
     caller pins it with --strict-host, or None. Every host_job_refusal reason is such a rule: it changes only with
     routing.json (enabled, platform/--os, jobs.heavy, repos, deny_any, lane_off, ...)."""
-    if not host or host not in (cfg.get("machines") or {}):
+    if not host or host not in fleet.section(cfg, "machines"):
         return None
     try:
         return host_job_refusal(host, cfg, dict(_GATE_JOB, strict_pin=True))
@@ -8975,25 +8658,23 @@ def host_job_refusal(name, cfg, job=None):
       (empty = any), never deny_any [regex], never a requirement outside requirements_ok, never docker or shared
       services unless "docker" is in requirements_ok, never an -e key that looks like a secret (secret_env regex).
     With no job (status, where without a command) only `enabled` applies."""
-    machine = (cfg.get("machines") or {}).get(name) or {}
+    machine = fleet.machine(cfg, name)
     if machine.get("enabled") is False:
         return "host off (machines.%s.enabled false)" % name
     job = _GATE_JOB if job is None else job
-    want_os = (job or {}).get("os")
+    want_os = job.get("os")
     if want_os and host_platform(name, cfg) != want_os:
         return "%s: platform %s, job wants --os %s" % (name, host_platform(name, cfg), want_os)
-    if "headed-session" in ((job or {}).get("requirements") or ()) and "headed-session" not in machine.get("roles", ()):
+    if "headed-session" in (job.get("requirements") or ()) and "headed-session" not in machine.get("roles", ()):
         return "%s: headed-session capability not offered" % name
+    if not (cmd := job.get("cmd")):
+        return None
     # machines.<x>.lane_off {repo key or "*": [lanes]} closes lanes on a host WITHOUT the strict job rule of a jobs
     # block (jobs.lane_off alone would make the host refuse every job that the jobs rule does not allow)
-    if job and job.get("cmd") and not job.get("local_agent_ci"):
-        why = lane_off_refusal(name, machine.get("lane_off"), job)
-        if why:
-            return why
+    if not job.get("local_agent_ci") and (why := lane_off_refusal(name, machine.get("lane_off"), job)):
+        return why
     rule = machine.get("jobs")
     if not isinstance(rule, dict):
-        return None
-    if not job or not job.get("cmd"):
         return None
     if job.get("local_agent_ci") and rule.get("local_agent") is True:
         if job_queue_lane(job) in ("release", "revert"):
@@ -9005,7 +8686,6 @@ def host_job_refusal(name, cfg, job=None):
     # takes a Mac, an outside runner or waits.
     if rule.get("heavy") == "runners_and_linux_only" and str((job or {}).get("os") or "").lower() != "linux":
         return "%s: only runner containers and --os linux jobs (jobs.heavy runners_and_linux_only)" % name
-    cmd = job.get("cmd") or ""
     allowed = set(rule.get("requirements_ok") or [])
     if (job.get("needs_docker") or job.get("shared_services") or job.get("services")) and "docker" not in allowed:
         return "%s: no docker or services jobs" % name
@@ -9025,8 +8705,7 @@ def host_job_refusal(name, cfg, job=None):
     matches = rule.get("match_any") or []
     if matches and not any(re.search(pattern, cmd, re.I) for pattern in matches):
         return "%s: command matches no allowed pattern" % name
-    repos = rule.get("repos") or []
-    if repos:
+    if repos := rule.get("repos"):
         if "repo_key" not in job:
             job["repo_key"] = job_repo_key(job["root"]) if job.get("root") else None
         if job["repo_key"] not in repos:
@@ -9042,15 +8721,13 @@ def lane_off_refusal(name, lane_off, job):
     if not isinstance(lane_off, dict) or not lane_off:
         return None
     lane = job_queue_lane(job)
-    if is_runner_launch(job) and lane not in ("release", "revert"):
+    if RUNNER_RX.match(str(job["cmd"])) and lane not in ("release", "revert"):
         return None
     if "repo_key" not in job:
         job["repo_key"] = job_repo_key(job["root"]) if job.get("root") else None
     # The key "*" is every repo (for example: gate-lane jobs of every repo stay off a host)
     lanes = list(lane_off.get(job.get("repo_key")) or []) + list(lane_off.get("*") or [])
-    if lane in lanes:
-        return "%s: %s lane of %s not offered" % (name, lane, job.get("repo_key"))
-    return None
+    return "%s: %s lane of %s not offered" % (name, lane, job.get("repo_key")) if lane in lanes else None
 
 
 _NUM = r"(-?[0-9]+(?:\.[0-9]+)?)"
@@ -9093,13 +8770,11 @@ def refused_line(name, reason):
             fields = {key: found.group(index) for key, index in groups.items() if found.group(index) is not None}
             break
     if rule == "cpu_room":
-        try:
+        with suppress(KeyError, ValueError):
             if "target" in fields:
                 fields["room"] = "%.1f" % (float(fields["target"]) - float(fields["busy"]) - float(fields["pending"]))
             elif not fields:
                 fields = {"room": "0.0"}
-        except (KeyError, ValueError):
-            pass
     parts = ["refused", "host=%s" % name, "rule=%s" % rule] + ["%s=%s" % (k, v) for k, v in fields.items()]
     return " ".join(parts) + " why=" + json.dumps(text[:200])
 
@@ -9120,13 +8795,11 @@ def where_result(host, cls, kind, cpus, why, refusals=None, strict_pin=None, cfg
         lines = [refused_line(name, reason) for name, reason in sorted(refusals.items())]
         if strict_pin and strict_pin not in refusals:
             lines.append(refused_line(strict_pin, "host %s is not a candidate for this job (no probe, tool or role)" % strict_pin))
-        try:
+        with suppress(BrokenPipeError):
             sys.stdout.flush()
             for line in lines:
                 sys.stderr.write(line + "\n")
             sys.stderr.flush()
-        except BrokenPipeError:
-            pass
     print("%s (%s class, %s kind, %s cpus: %s)" % (host or ("queued" if why.startswith("would queue") else "local"), cls, kind, cpus, why))
 
 
@@ -9158,8 +8831,7 @@ def ancestor_cmdlines(max_depth=12):
 
 def land_tool_lane(cfg, ancestors=None):
     """routing.json land_tool_lanes {"enabled", "rules": [{"ancestor": regex, "lane": gate|batch}]}: a
-    heavy call without a lane whose ancestor process matches a rule (for example a land tool's land.py / land.zsh /
-    batcher.zsh) gets that lane; the first rule that matches any ancestor wins. -> (lane, matched ancestor) or None."""
+    heavy call without a lane whose ancestor process matches a rule gets that lane; the first rule that matches any ancestor wins. -> (lane, matched ancestor) or None."""
     rule = (cfg or {}).get("land_tool_lanes") or {}
     if not isinstance(rule, dict) or rule.get("enabled") is False or not rule.get("rules"):
         return None
@@ -9179,13 +8851,14 @@ def land_tool_lane(cfg, ancestors=None):
     return None
 
 
-def caller_placement_source(cfg, task, land_caller, worker, release):
-    """Identify the tools and agents covered by rule R030."""
+def caller_placement_source(work: agent_placement.Dry, task: Optional[str], land_caller: Optional[tuple[str, str]],
+                            worker: Optional[str], *, release: bool) -> Optional[str]:
+    """Identify the tools and agents whose host selection the router manages."""
     if release:
         return None
-    if land_dry_policy.builder_matches(task):
+    if work == "builder":
         return CALLER_LABELS["author_preflight"] if str(task).startswith("author-preflight-") else "builder preflight"
-    if land_dry_policy.matches({"task": task}, cfg):
+    if work == "land_dry":
         return CALLER_LABELS["land_dry"]
     if land_caller:
         return CALLER_LABELS["land_tool_next"] if "/land-next/" in land_caller[1] else CALLER_LABELS["land_tool"]
@@ -9195,14 +8868,12 @@ def caller_placement_source(cfg, task, land_caller, worker, release):
 def log_caller_placement(job, caller, task, project, ignored, kept, dry):
     if not caller or not (ignored or kept):
         return
-    try:
+    with suppress(OSError):
         with open(os.path.join(DATA, "queue.log"), "a") as stream:
             for message, flags in (("caller placement ignored", ignored), ("caller placement kept", kept)):
                 for flag in sorted(flags):
                     print(json.dumps(dict(ts=now_iso(), msg=message, job=job, caller=caller,
                                           task=task, project=project, flag=flag, dry=dry)), file=stream)
-    except OSError:
-        pass
 
 
 def bundle_archive(cfg, cwd, argv):
@@ -9243,27 +8914,20 @@ def stage_resources(cfg, job):
 
 
 def job_queue_lane(job):
-    """The queue lane of a job: hotfix/release/revert/gate for pre-land and gate jobs (a pre-land mark, --kind gate, or a
-    named gate lane), else the named lane (work, batch), else work."""
-    named = str((job or {}).get("named_lane") or os.environ.get("COMPUTE_LANE") or "").strip().lower()
+    """A named CI lane takes precedence over hotfix and gate inference."""
+    job = job or {}
+    named = str(job.get("named_lane") or os.environ.get("COMPUTE_LANE", "")).strip().lower()
     if named in ("hotfix", "release", "gate", "batch", "revert"):
         return named
-    if (job or {}).get("hotfix"):
+    if job.get("hotfix"):
         return "hotfix"
-    if (job or {}).get("preland") or (job or {}).get("lane") or (job or {}).get("kind") == "gate":
-        return "gate"
-    return named or "work"
-
-
-def quiet_hotfix_requested(lane, hotfix, env):
-    """A caller can request a quiet Mac for a job in the hotfix lane."""
-    return (lane == "hotfix" or (not lane and hotfix)) and env.get("COMPUTE_TIMING_SENSITIVE") == "1"
+    return "gate" if any((job.get("preland"), job.get("lane"), job.get("kind") == "gate")) else named or "work"
 
 
 def machine_docker_start(host, cfg):
     """machines.<x>.docker_start lets the runner bring a dead daemon back for that host (for example: colima
     start); the global docker_start stays empty (another service on the other hosts owns Colima starts)."""
-    machine = (cfg.get("machines") or {}).get(host) or {}
+    machine = fleet.machine(cfg, host)
     return list(machine.get("docker_start", cfg.get("docker_start", [])) or [])
 
 
@@ -9323,12 +8987,12 @@ def service_relay(plan, host, be, cfg, job_id):
         say("e2e services for %s on %s: postgres %s, redis %s (per-job containers, ready in %.1fs; relay admits only %s and this Pro)"
             % (plan["name"], services_host, up["pg"], up["redis"], time.time() - started, host))
         if services_host != host:
-            # Mini-to-mini TCP is blocked. A separate SSH session carries loopback ports through this Pro.
+            # Mini-to-mini TCP is blocked. A separate SSH session carries loopback ports through this caller.
             for attempt in range(3):
                 ports = random.sample(range(20000, 60001), 2)
                 fw = ["-R", "127.0.0.1:%d:%s" % (ports[0], up["pg"]),
                       "-R", "127.0.0.1:%d:%s" % (ports[1], up["redis"])]
-                fwd_proc = subprocess.Popen(be.ssh_base(mux=False) + ["-N", "-o", "ExitOnForwardFailure=yes"] + fw + [be.host],
+                fwd_proc = subprocess.Popen(be.ssh_base() + ["-N", "-o", "ExitOnForwardFailure=yes"] + fw + [be.host],
                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 time.sleep(2)
                 if fwd_proc.poll() is None:
@@ -9374,11 +9038,9 @@ def service_relay(plan, host, be, cfg, job_id):
 def svc_call(host, cfg, what, req, timeout=180):
     be = backend_for(host, cfg)
     for i in range(3):
-        try:
+        with suppress(Exception):
             if be.probe() is not None:     # also pushes the current runner when it changed
                 break
-        except Exception:
-            pass
         time.sleep(2)
     else:
         raise RuntimeError("services host %s unreachable (3 probes)" % host)
@@ -9394,12 +9056,10 @@ def svc_call(host, cfg, what, req, timeout=180):
 
 def kick_cleanup(host):
     """After a job: run the mini cleanup for that host in the background (detached, rate-limited in cleanup.py)."""
-    try:
+    with suppress(Exception):
         subprocess.Popen(["/usr/bin/python3", os.path.join(DATA, "cleanup.py"), "--host", host, "--after-job"],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True, env=dict(os.environ, COMPUTE_LOCAL="1"))
-    except Exception:
-        pass
+                         cwd="/", start_new_session=True, env=dict(os.environ, COMPUTE_LOCAL="1"))
 
 
 def ack_done(path, record):
@@ -9408,26 +9068,42 @@ def ack_done(path, record):
     reading acknowledged ones (about 3,000 CPU-s an hour)."""
     done = os.path.join(os.path.dirname(path), "done")
     os.makedirs(done, exist_ok=True)
-    write_json_atomic(path, record)
+    io_state.write_json(path, record)
     os.replace(path, os.path.join(done, os.path.basename(path)))
 
 
-def retry_saved_collections(host, cfg):
+def pending_collections(host, base=False):
+    """(attempted_at, path, record) of the saved acknowledgments still pending on host; with `base`, only those of
+    that storage root."""
     pending = []
     for path in glob.glob(os.path.join(DATA, "collection-acks", "*.json")):
-        try:
-            with open(path) as stream:
-                record = json.load(stream)
-            if record.get("host") == host and record.get("state") == "pending":
-                pending.append((record.get("attempted_at", 0), path, record))
-        except (OSError, ValueError):
-            continue
+        record = io_state.read_object(path)
+        attempted_at = record.get("attempted_at", 0)
+        if (isinstance(record.get("job"), str) and isinstance(attempted_at, (int, float)) and record.get("host") == host
+                and record.get("state") == "pending" and (base is False or record.get("storage_base_dir") == base)):
+            pending.append((attempted_at, path, record))
+    return sorted(pending)
+
+
+def settle_collections(pending, results):
+    by_job = {row.get("job"): row for row in results if isinstance(row, dict)}
+    for _, path, record in pending:
+        record["attempted_at"] = time.time()
+        if by_job.get(record["job"], {}).get("action") in ("outputs-saved", "already-removed"):
+            record["state"] = "acknowledged"
+            ack_done(path, record)
+        else:
+            io_state.write_json(path, record)
+
+
+def retry_saved_collections(host, cfg):
+    pending = pending_collections(host)
     if not pending:
         return []
     try:
         results = []
         groups = {}
-        for _, _, record in sorted(pending):
+        for _, _, record in pending:
             base = record.get("storage_base_dir")
             if base is not None and not gate_paths.allowed(cfg["machines"][host], base):
                 raise ValueError("unconfigured collection storage root")
@@ -9438,17 +9114,9 @@ def retry_saved_collections(host, cfg):
                 backend.m = dict(backend.m, base_dir=base)
             reply = backend.storage(None, action="outputs-saved-batch", acknowledgments=records)
             results.extend(reply["acknowledgments"])
-        by_job = {row["job"]: row for row in results}
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
-        by_job = {}
-        results = [dict(job=row[2]["job"], action="held", reason="acknowledgment unavailable") for row in sorted(pending)]
-    for _, path, record in sorted(pending):
-        record["attempted_at"] = time.time()
-        if by_job.get(record["job"], {}).get("action") in ("outputs-saved", "already-removed"):
-            record["state"] = "acknowledged"
-            ack_done(path, record)
-        else:
-            write_json_atomic(path, record)
+        results = [dict(job=row[2]["job"], action="held", reason="acknowledgment unavailable") for row in pending]
+    settle_collections(pending, results)
     return results
 
 
@@ -9481,13 +9149,11 @@ def preserve_copyback_partials(paths):
                 exclude = result.stdout.strip()
                 if not os.path.isabs(exclude):
                     exclude = os.path.join(directory, exclude)
-                with open(exclude, "a+") as stream:
-                    fcntl.flock(stream, fcntl.LOCK_EX)
+                with locks.held(exclude, opener=lambda path: open(path, "a+")) as stream:
                     stream.seek(0)
                     rule = name + "/"
                     if rule not in stream.read().splitlines():
                         stream.write("\n" + rule + "\n")
-                    fcntl.flock(stream, fcntl.LOCK_UN)
             except (OSError, subprocess.SubprocessError):
                 warn("partial data could not be moved or git-ignored: %s" % path)
     return found
@@ -9495,14 +9161,22 @@ def preserve_copyback_partials(paths):
 
 class MiniProofMonitor:
     def __init__(self, backend, job_id, stage):
-        self.backend, self.job_id = backend, job_id
         self.stop_event = threading.Event()
         self.error = None
+        self.streaming = True
+        self.stream = ssh_transport.DetachedSession(backend.host, backend.ssh_options(),
+                                                    backend.remote_command("proof-stream"))
         def call(request):
-            if self.stop_event.is_set() and threading.current_thread() is self.thread:
+            if self.stop_event.is_set():
                 raise RuntimeError("proof receiver stopping")
-            command = backend.remote_command("detached")
-            result = backend._ssh(command, timeout=20, mux=True, input=json.dumps(dict(request, job=job_id)))
+            request["job"] = job_id
+            if self.streaming:
+                try:
+                    return self.stream.exchange(request, timeout=19)
+                except (OSError, ValueError, subprocess.SubprocessError, ssh_transport.DetachedStreamUnsupported):
+                    self.streaming = False
+                    return call(request)
+            result = backend._ssh(backend.remote_command("detached"), timeout=20, mux=True, input=json.dumps(request))
             if result.returncode:
                 raise RuntimeError("proof transport exit %d" % result.returncode)
             return json.loads(result.stdout)
@@ -9517,13 +9191,20 @@ class MiniProofMonitor:
         self.thread.start()
 
     def _run(self):
-        while not self.stop_event.is_set():
-            try:
-                self.receiver.sync()
-                self.error = None
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-                self.error = type(error).__name__
-            self.stop_event.wait(1)
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    self.receiver.sync()
+                    self.error = None
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    if self.streaming and isinstance(error, ProofProtocolError):
+                        self.streaming = False
+                        self.stream.close()
+                        continue
+                    self.error = type(error).__name__
+                self.stop_event.wait(1)
+        finally:
+            self.stream.close()
 
     def finish(self, final=True):
         self.stop_event.set()
@@ -9531,13 +9212,12 @@ class MiniProofMonitor:
         if self.thread.is_alive():
             self.error = "proof receiver did not stop"
             return self.receiver.statistics()
+        self.streaming = False
         if not final:
             return self.receiver.statistics()
+        self.stop_event.clear()
         try:
-            if not self.receiver.finish():
-                self.error = "proof stream incomplete; using copy-back"
-            else:
-                self.error = None
+            self.error = None if self.receiver.finish() else "proof stream incomplete; using copy-back"
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             self.error = type(error).__name__
         result = self.receiver.statistics()
@@ -9549,24 +9229,17 @@ class MiniProofMonitor:
 def collect_outputs(be, job_id, wt_name, root, pulls, env_pulls, pull_changed, owned, save_ack=False, reconcile=False):
     """Copy the job's outputs into a stage, then publish them all into root and the env folders, one copy-back
     into root at a time. A failed or refused copy-back publishes nothing; its stage goes to the Trash."""
-    collected = False
     plain = openrsync_client(RSYNC)
     partial_dir = ".heavy-partial-" + job_id
     rsync_path = be.remote_command("pull-rsync " + shlex.quote(job_id) + " " + shlex.quote(wt_name)) if owned else None
     copy = copy_back.CopyBack(job_id, root, env_output_roots(root, be.cfg))
     lock = copy_back.lock(os.path.join(DATA, "copyback-locks"), root)
     try:
-        for attempt, wait_s in enumerate(COPYBACK_BACKOFF_S, 1):
-            if attempt > 1:
-                delay = wait_s + random.uniform(0, 1)
-                queue_note("copy-back retry host=%s job=%s attempt=%d/%d backoff=%.1fs exit=%s stderr=%s" %
-                           (be.name, job_id, attempt, len(COPYBACK_BACKOFF_S), delay,
-                            diagnostic[0], retry_stderr(diagnostic[1])), {})
-                time.sleep(delay)
+        def attempt(number):
             state = dict(phase=0, done=0, total=0, reason=None, total_known=True,
                          partial_dir=partial_dir, plain=plain, reconcile=reconcile, rsync_path=rsync_path, copy=copy)
             be._copyback = state
-            failures = []
+            failures, diagnostic = [], None
             for phase in ((0,) if plain else (0, 1)):
                 state["phase"] = phase
                 for fn, args in ([(be.pull, (wt_name, p, root)) for p in pulls] +
@@ -9584,9 +9257,17 @@ def collect_outputs(be, job_id, wt_name, root, pulls, env_pulls, pull_changed, o
                         diagnostic = state.get("diagnostic", (rc, b""))
                         if not state["reason"]:
                             state["reason"] = "copy-back exit %s" % rc
-            collected = not failures
-            if collected or any(rc not in COPYBACK_TRANSPORT_RC for rc in failures):
-                break
+            transport = failures and all(rc in COPYBACK_TRANSPORT_RC for rc in failures)
+            return (retry.Transient if transport else retry.Finished)((state, not failures, diagnostic))
+
+        def pause(number, tried):
+            delay = COPYBACK_BACKOFF.pause(number)
+            if delay is not None:
+                queue_note("copy-back retry host=%s job=%s attempt=%d/%d backoff=%.1fs exit=%s stderr=%s" %
+                           (be.name, job_id, number + 1, COPYBACK_BACKOFF.attempts, delay,
+                            tried[2][0], retry_stderr(tried[2][1])), {})
+            return delay
+        state, collected, diagnostic = retry.retry(attempt, pause).value
         if collected:
             try:
                 copy.publish()
@@ -9619,6 +9300,9 @@ def collect_outputs(be, job_id, wt_name, root, pulls, env_pulls, pull_changed, o
 
 
 def acknowledge_collection(be, job_id, copied_bytes, pulls, save_ack=True):
+    """Tell the host the job's outputs are saved. A runner that holds replies also takes saved acknowledgments with
+    its next reserve, so then the saved record is left pending for the after-job cleanup (kick_cleanup) or that
+    reserve, whichever comes first, and the client exits one SSH session sooner."""
     path = os.path.join(DATA, "collection-acks", job_id + ".json") if save_ack else None
     record = dict(job=job_id, host=be.name, state="pending", attempted_at=time.time(),
                   copied_bytes=copied_bytes, pulls=pulls) if path else None
@@ -9626,8 +9310,10 @@ def acknowledge_collection(be, job_id, copied_bytes, pulls, save_ack=True):
         record["storage_base_dir"] = be.base
     if path:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        write_json_atomic(path, record)
-    for attempt in range(2):
+        io_state.write_json(path, record)
+        if "wait_s" in (getattr(be, "end_reply", None) or {}) and not be.m.get("cleanup_router_only"):
+            return dict(job=job_id, action="outputs-pending")
+    for _ in range(2):
         try:
             result = be.storage(job_id, copied_bytes=copied_bytes, pulls=pulls)
             if path:
@@ -9639,16 +9325,22 @@ def acknowledge_collection(be, job_id, copied_bytes, pulls, save_ack=True):
     return None
 
 
+def _docker_package_args(argv):
+    if argv and os.path.basename(argv[0]) == "docker":
+        workdir = ("-w", "--workdir")
+        end = next((i for i, a in enumerate(argv) if a == "npm" and not argv[i - 1].startswith("-")), len(argv))
+        return [a for prev, a in zip([None, *argv], argv[:end]) if prev not in workdir and a.partition("=")[0] not in workdir] + list(argv[end:])
+
+
 def install_targets(argv, rel_cwd):
     """Dirs whose node_modules the command needs: cwd plus npm -w/--workspace/--prefix/-C targets."""
-    t = [rel_cwd]
-    for i, a in enumerate(argv):
-        for flag in ("-w", "--workspace", "--prefix", "-C", "--dir"):
-            if a == flag and i + 1 < len(argv):
-                t.append(os.path.normpath(os.path.join(rel_cwd, argv[i + 1])))
-            elif a.startswith(flag + "="):
-                t.append(os.path.normpath(os.path.join(rel_cwd, a.split("=", 1)[1])))
-    return t
+    argv = _docker_package_args(argv) or argv
+    targets, flags = [rel_cwd], ("-w", "--workspace", "--prefix", "-C", "--dir")
+    for i, arg in enumerate(argv):
+        flag, eq, value = arg.partition("=")
+        if flag in flags:
+            targets.extend(os.path.join(rel_cwd, p) for p in ([value] if eq else argv[i + 1:i + 2]))
+    return [d for d in map(os.path.normpath, targets) if d.partition("/")[0] not in ("", "..")]
 
 
 DEPCHECK_PY = r"""
@@ -9686,34 +9378,28 @@ print(json.dumps(out))
 
 
 def dep_check_dirs(root, argv, rel_cwd, cmdstr, cfg, package_dirs=None):
-    """Dirs a reused copy needs node_modules in: root, the job's install targets, apps/X or packages/X named in the
-    command (e.g. `cd apps/frontend && ...`), plus install.also; each mapped to its nearest package.json dir.
-    package_dirs (--remote-ref): the folders with a package.json in the commit; no work tree file is read."""
+    """Find nearest package manifests for a reused copy. Remote refs use only the commit index."""
     ds = ["."] + install_targets(argv, rel_cwd)
-    for m in re.finditer(r"(?<![\w.-])((?:\.\./)*(?:apps|packages)/[\w.@-]+)", cmdstr or ""):
-        ds.append(os.path.normpath(os.path.join(rel_cwd, m.group(1))) if m.group(1).startswith("..") else m.group(1))
+    cs = cmdstr or ""
+    paths = re.findall(r"(?<![\w.-])(?:\.\./)*(?:apps|packages)/[\w.@-]+", " ".join(_docker_package_args(argv) or [cs]))
+    ds += [os.path.join(rel_cwd, p) if p.startswith("..") else p for p in paths]
     # A bare root `make lint|build|test|check` walks the Makefile's APP_DIRS;
     # install.root_make_dirs lists those dirs so the copy gets their node_modules (apps/landing had none).
-    cs = cmdstr or ""
     if (os.path.normpath(rel_cwd) == "." and "APP_DIRS=" not in cs and not re.search(r"(?:^|[\s;&|(])cd\s", cs)
             and re.search(r"(?<![\w./-])make(?:\s+-(?!C\b|-directory\b)\S+)*\s+(?:lint|build|test|check)\b", cs)):
-        ds += cfg.get("install", {}).get("root_make_dirs", [])
-    for rule in cfg.get("install", {}).get("command_targets", []):
-        if (job_repo_key(root) in rule.get("repos", []) and
-                command_matches_rule(cs, rule)):
+        ds += fleet.section(cfg, "install").get("root_make_dirs", [])
+    for rule in fleet.section(cfg, "install").get("command_targets", []):
+        if job_repo_key(root) in rule.get("repos", []) and command_matches_rule(cs, rule):
             ds.extend(rule.get("dirs", []))
-    also = cfg.get("install", {}).get("also", {})
-    for d in list(ds):
-        ds += also.get(os.path.normpath(d), [])
+    also = fleet.section(cfg, "install").get("also", {})
+    ds += [extra for d in ds for extra in also.get(os.path.normpath(d), [])]
     has = (lambda d: d in package_dirs) if package_dirs is not None else (lambda d: os.path.isfile(os.path.join(root, d, "package.json")))
     out = []
-    for d in ds:
-        d = os.path.normpath(d)
-        while d not in (".", "") and not d.startswith("..") and not has(d):
-            d = os.path.dirname(d) or "."
-        if not d.startswith("..") and d not in out and has(d):
-            out.append(d)
-    return out
+    for d in (p for p in map(os.path.normpath, ds) if p.partition("/")[0] not in ("", "..")):
+        while d and not has(d):
+            d = os.path.dirname(d)
+        out.append(d)
+    return list(dict.fromkeys(filter(None, out)))
 
 
 def copy_dep_problems(be, wt_name, dirs):
@@ -9778,9 +9464,9 @@ BROWSER_EXECUTABLE_ENV = ("CHROME_PATH", "CHROMIUM_PATH", "PUPPETEER_EXECUTABLE_
 
 
 def translate_env_paths(env, root, job_id, cfg, note=True, *, linux_host=False):
-    """Env values that are Pro paths can't be used on a mini. Rewrite them:
+    """Env values that are caller paths can't be used on a mini. Rewrite them:
     inside the worktree -> same file in the mini's copy; a Playwright browser build -> the mini's browser cache;
-    any other dir/file on the Pro -> a per-job scratch dir on the mini (copied back after the run unless it's
+    any other dir/file on the caller -> a per-job scratch dir on the mini (copied back after the run unless it's
     a profile/cache/tmp dir, and only when it is below one of env_output_roots()).
     Returns {NAME: spec} for the runner and the list of (remote_rel, local_path) to pull."""
     import re
@@ -9857,11 +9543,9 @@ def kill_tree(pid, grace=5):
         out = ""
     kids = {}
     for line in out.splitlines():
-        try:
+        with suppress(ValueError):
             a, b = line.split()
             kids.setdefault(int(b), []).append(int(a))
-        except ValueError:
-            pass
     tree, st = [], [pid]
     while st:
         q = st.pop()
@@ -9869,10 +9553,8 @@ def kill_tree(pid, grace=5):
         st += kids.get(q, [])
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for q in tree:
-            try:
+            with suppress(OSError):
                 os.kill(q, sig)
-            except OSError:
-                pass
         if sig == signal.SIGTERM:
             time.sleep(grace)
 
@@ -9900,10 +9582,8 @@ def stop_group(p, grace=1.0):
     except OSError:
         pass
     finally:
-        try:
+        with suppress(OSError):
             os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            pass
         p.wait()
 
 
@@ -9911,11 +9591,9 @@ def _raise_nice(target):
     """preexec_fn for run_local: only ever RAISE niceness. A caller already at a higher nice (an agent wrapper sets 19,
     renice_watch 20) cannot lower it without root (EPERM), which used to crash Popen with 'Exception occurred in
     preexec_fn'. Never raises."""
-    try:
+    with suppress(Exception):
         if int(target) > os.getpriority(os.PRIO_PROCESS, 0):
             os.setpriority(os.PRIO_PROCESS, 0, int(target))
-    except Exception:
-        pass
 
 
 def run_local(argv, shell, reason, rec, nice=20, host="local", cap_s=None, extra_env=None, loud=True):
@@ -9965,7 +9643,7 @@ def run_local(argv, shell, reason, rec, nice=20, host="local", cap_s=None, extra
     try:
         rc = p.wait(timeout=cap_s)
     except subprocess.TimeoutExpired:
-        # generous safety cap only (pro.safety_cap_s, 30 min): Pro-routed jobs are otherwise never killed mid-run
+        # generous safety cap only (pro.safety_cap_s, 30 min): caller-routed jobs are otherwise never killed mid-run
         warn("safety cap: still running after %ds on the Pro; stopping it (pro.safety_cap_s in routing.json)" % cap_s)
         kill_tree(p.pid)
         rc = p.wait()
@@ -9975,7 +9653,9 @@ def run_local(argv, shell, reason, rec, nice=20, host="local", cap_s=None, extra
         raise
     finally:
         ssh_transport.release_watch(watcher, writer)
-    rec.update(host=host, duration_s=round(time.time() - t0, 2), exit=rc, warning=reason)
+    if host == LOCAL_HOST:
+        ciq_batch_finished(rec.get("job"), host, rec.get("merge_batch"))
+    rec.update(host=host, platform=sys.platform, duration_s=round(time.time() - t0, 2), exit=rc, warning=reason)
     log_job(rec)
     return rc
 
@@ -10016,7 +9696,7 @@ def mirror_refresh_refusal(host, cfg, probe):
         return "CI storage budget measurement unavailable"
     if used >= required_cap:
         return "CI storage budget %.2f / %.2f GiB" % (used / 2**30, required_cap / 2**30)
-    enforced = dict(cfg, disk_gate=dict(cfg.get("disk_gate") or {}, enabled=True, floor_observe_hosts=[]))
+    enforced = dict(cfg, disk_gate=dict(fleet.section(cfg, "disk_gate"), enabled=True, floor_observe_hosts=[]))
     ok, reason = disk_gate(host, enforced, probe, need=0)
     return None if ok else reason
 
@@ -10107,12 +9787,12 @@ def cmd_status(cfg):
     print("limits: mem free >= %s%%" % MEMORY_GUARD["min_mem_free_pct"])
     try:                                                   # copy-in slots and the adaptive total cap
         used, cap, per_host = copy_slots_in_use(cfg)
-        recent = recent_copy_ins(float(adaptive_cfg(cfg.get("sync") or {})["window_s"]))
+        recent = recent_copy_ins(float(adaptive_cfg(fleet.section(cfg, "sync"))["window_s"]))
         rates = sorted(r["mb"] / max(r["s"], 0.1) for r in recent if float(r.get("mb") or 0) >= 5 and r.get("s"))
         print("copy-ins: %d/%d total from this machine (adaptive cap, max %d); per host %s; last %d min: %d copies, median %s MB/s per copy" % (
-            used, cap, int(adaptive_cfg(cfg.get("sync") or {})["max_total"]),
+            used, cap, int(adaptive_cfg(fleet.section(cfg, "sync"))["max_total"]),
             ", ".join("%s %d/%d" % (n, h, l) for n, (h, l) in sorted(per_host.items())),
-            int(adaptive_cfg(cfg.get("sync") or {})["window_s"]) // 60, len(recent),
+            int(adaptive_cfg(fleet.section(cfg, "sync"))["window_s"]) // 60, len(recent),
             ("%.2f" % rates[len(rates) // 2]) if rates else "n/a"))
     except Exception as error:
         print("copy-ins: (unavailable: %s)" % error)
@@ -10157,12 +9837,6 @@ class RefJobError(Exception):
         self.code = code
 
 
-def __init__(self, stage, error):
-        super().__init__("stage %s: %s" % (stage, type(error).__name__))
-        self.stage = stage
-        self.error_type = type(error).__name__
-
-
 def proof_token(value):
     """One proof-line value: no spaces, only safe characters."""
     text = "na" if value is None or value == "" else str(value)
@@ -10203,7 +9877,7 @@ def ref_job_comparisons(root, names, *, fetch_missing, include_head):
     refs = _REF_JOB.get("git_bases")
     if refs is None:
         refs = resolve_git_bases(root, names, fetch_missing=fetch_missing)
-    head = ref_job_resolve(root, None)[1] if include_head else None
+    head = ref_job_resolve(root, None)[0] if include_head else None
     _REF_JOB["git_bases"] = refs
     return refs, head
 
@@ -10212,7 +9886,7 @@ def default_job_git_revisions(root, cfg):
     head = ref_job_git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").stdout.strip()
     if not re.fullmatch(r"[0-9a-f]{40}", head):
         return None
-    branch = (cfg.get("project_base_branches") or {}).get(job_repo_key(root))
+    branch = fleet.section(cfg, "project_base_branches").get(job_repo_key(root))
     if branch:
         landing = "refs/remotes/origin/" + branch
     else:
@@ -10228,11 +9902,8 @@ def default_job_git_revisions(root, cfg):
     return head, None
 
 
-def ref_job_resolve(cwd, ref):
-    """-> (repo top, commit, tree) for REF (HEAD without REF) of the repository of cwd. RefJobError 78 if none."""
-    top = git_root(cwd)
-    if not top:
-        raise RefJobError(REF_JOB_USAGE_EXIT, "heavy: --ref and --proof need a Git repository; %s is not in one" % cwd)
+def ref_job_resolve(top, ref):
+    """-> (commit, tree) for REF (HEAD without REF) in the repository at top. RefJobError 78 if none."""
     name = "HEAD" if ref is None else ref
     if not name.strip() or name.startswith("-") or any(c in name for c in "\0\n\r"):
         raise RefJobError(REF_JOB_USAGE_EXIT, "heavy: --ref %r is not a commit id or a ref" % name)
@@ -10246,7 +9917,7 @@ def ref_job_resolve(cwd, ref):
     tree = found.stdout.strip()
     if found.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", tree):
         raise RefJobError(REF_JOB_USAGE_EXIT, "heavy: cannot read the tree of %s in %s" % (commit, top))
-    return top, commit, tree
+    return commit, tree
 
 
 def ref_job_tree_commit(top, name):
@@ -10278,21 +9949,21 @@ def ref_remove_tree(top, path):
     """Remove a temporary work tree of heavy. When git cannot remove it, move it to the Trash (never delete)."""
     if not os.path.lexists(path):
         return True
-    try:
+    with suppress(OSError, subprocess.SubprocessError):
         ref_job_git(top, "worktree", "remove", "--force", "--force", path)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    if not os.path.lexists(path):
-        return True
+    return not os.path.lexists(path) or ref_trash_tree(path)
+
+
+def ref_trash_tree(path):
     try:
         os.makedirs(REGISTRATION_TRASH, exist_ok=True)
         target = os.path.join(REGISTRATION_TRASH, "ref-tree-%s-%d-%d" % (os.path.basename(path), os.getpid(), int(time.time() * 1000)))
         os.rename(path, target)
-        warn("temporary work tree %s moved to %s (git could not remove it)" % (path, target))
-        return True
     except OSError as error:
-        warn("could not remove temporary work tree %s: %s" % (path, error))
+        warn("could not move temporary work tree %s to Trash: %s" % (path, error))
         return False
+    warn("temporary work tree %s moved to %s" % (path, target))
+    return True
 
 
 def ref_checkout(top, commit, cfg=None):
@@ -10300,9 +9971,9 @@ def ref_checkout(top, commit, cfg=None):
     flock for the life of this process. A slot folder whose lock is free is left from a dead process: it is removed
     before use. The path of a slot is stable, so a mini reuses its copy (and node_modules) for the next run."""
     held = _REF_JOB.get("checkout")
-    if held and held["commit"] == commit and os.path.isdir(held["path"]):
-        return held["path"]
     if held:
+        if held["commit"] == commit and os.path.isdir(held["path"]):
+            return held["path"]
         ref_release_checkout()
     found = ref_job_git(top, "rev-parse", "--git-common-dir")
     if found.returncode != 0:
@@ -10310,7 +9981,7 @@ def ref_checkout(top, commit, cfg=None):
     common = os.path.realpath(os.path.join(top, found.stdout.strip()))
     base = os.path.join(WORKTREE_SLOT_DIR, hashlib.sha1(common.encode()).hexdigest()[:12])
     os.makedirs(base, exist_ok=True)
-    name = os.path.basename(common[:-5] if common.endswith("/.git") else common) or "tree"
+    name = os.path.basename(common.removesuffix("/.git")) or "tree"
     limit, min_free = ref_tree_limits()
     waited_at, said_at = time.time(), 0.0
     while True:
@@ -10328,20 +9999,11 @@ def ref_checkout(top, commit, cfg=None):
 
 def ref_tree_limits():
     """(slots per repository, GB of free disk needed to make a NEW slot folder) from routing.json
-    worktree_slots {max_slots, min_free_gb}. 20 parallel workers can hold all 16 slots (each slot is held for the
-    whole queue wait); `heavy --ref` used to exit with a refusal then. A tree is about 0.7 GB (a web app, without
-    node_modules); the bound is free disk, not the count."""
-    try:
-        with open(site_routing_path()) as stream:
-            cfg = json.load(stream)
-            rule = (cfg.get("worktree_slots") or {}) if isinstance(cfg, dict) else {}
-    except (OSError, ValueError, AttributeError):
-        rule = {}
-    if not isinstance(rule, dict):
-        rule = {}
+    worktree_slots {max_slots, min_free_gb}. A worker holds its slot throughout the queue wait."""
+    rule = fleet.section(io_state.read_object(site_routing_path()), "worktree_slots")
     slots, floor = rule.get("max_slots"), rule.get("min_free_gb")
-    slots = int(slots) if isinstance(slots, (int, float)) and not isinstance(slots, bool) and 1 <= slots <= 512 else WORKTREE_MAX_SLOTS
-    floor = float(floor) if isinstance(floor, (int, float)) and not isinstance(floor, bool) and floor >= 0 else 40.0
+    slots = int(slots) if type(slots) in (int, float) and 1 <= slots <= 512 else WORKTREE_MAX_SLOTS
+    floor = float(floor) if type(floor) in (int, float) and floor >= 0 else 40.0
     return slots, floor
 
 
@@ -10382,6 +10044,28 @@ def cheap_ref_prefix(folder):
     return "heavy-ref-" + hashlib.sha256(os.path.realpath(folder).encode()).hexdigest()[:16]
 
 
+def clear_cheap_ref_path(path, force=False):
+    """Under the slot's flock, clear an idle checkout or move a non-Git orphan to Trash."""
+    from remote.cr_remote import copy_has_process
+    git_entry = os.path.join(path, ".git")
+    if any(map(os.path.islink, (os.path.dirname(path), path, git_entry))):
+        raise RuntimeError("cheap-worktree slot path has a symlink: %s" % path)
+    if not os.path.lexists(path):
+        return
+    if copy_has_process(path):
+        raise RuntimeError("cheap-worktree slot path is in use: %s" % path)
+    if not force and not os.path.lexists(git_entry):
+        if os.path.isdir(path) and ref_trash_tree(path):
+            return
+        raise RuntimeError("could not move unregistered cheap-worktree slot path to Trash: %s" % path)
+    result = cheap_ref_command(["--remove", *(["--force"] if force else []), path])
+    if result.returncode or os.path.lexists(path):
+        cheap_ref_event("remove_error", path, exit=result.returncode)
+        raise RuntimeError("cheap-worktree --remove refused for %s (exit %d): %s" %
+                           (path, result.returncode, retry_stderr(result.stderr)))
+    cheap_ref_event("removed", path)
+
+
 def remove_cheap_ref(folder, dry=False):
     """Under the slot's flock, remove its registered cheap checkout, if any."""
     marker = os.path.join(folder, CHEAP_REF_RECORD)
@@ -10394,40 +10078,27 @@ def remove_cheap_ref(folder, dry=False):
     path = record.get("path") if isinstance(record, dict) else None
     if not isinstance(path, str) or not os.path.isabs(path) or os.path.normpath(path) != path:
         raise ValueError("invalid cheap-worktree slot path")
-    prefix = cheap_ref_prefix(folder)
     parent = os.path.dirname(path)
-    if os.path.basename(parent) != prefix or os.path.islink(parent):
+    if os.path.basename(parent) != cheap_ref_prefix(folder) or os.path.islink(parent):
         raise ValueError("invalid cheap-worktree slot path")
     if not dry:
-        if os.path.lexists(path):
-            result = cheap_ref_command(["--remove", "--force", path])
-            if result.returncode or os.path.lexists(path):
-                cheap_ref_event("remove_error", path, exit=result.returncode)
-                raise RuntimeError("cheap-worktree --remove refused (exit %d): %s" %
-                                   (result.returncode, retry_stderr(result.stderr)))
-            cheap_ref_event("removed", path)
-        try:
+        clear_cheap_ref_path(path, force=True)
+        with suppress(OSError):
             os.rmdir(parent)
-        except OSError:
-            pass
         os.unlink(marker)
     return path
 
 
 def make_cheap_ref(top, commit, folder, name, cfg, lock):
-    location = cheap_ref_command(["--where"], cfg, lock)
+    refused = cheap_ref_command(["--where"], cfg, lock)
     path = None
-    if location.returncode:
-        refused = location
-    else:
-        root = location.stdout.strip()
+    if not refused.returncode:
+        root = refused.stdout.strip()
         if not os.path.isabs(root) or not os.path.isdir(root) or "\n" in root:
             raise ValueError("cheap-worktree --where returned an invalid folder")
-        prefix = cheap_ref_prefix(folder)
-        path = os.path.join(os.path.realpath(root), prefix, name)
-        if os.path.lexists(path):
-            raise RuntimeError("unregistered cheap-worktree slot path already exists")
-        write_json_atomic(os.path.join(folder, CHEAP_REF_RECORD), {"path": path})
+        path = os.path.join(os.path.realpath(root), cheap_ref_prefix(folder), name)
+        clear_cheap_ref_path(path)
+        io_state.write_json(os.path.join(folder, CHEAP_REF_RECORD), {"path": path})
         refused = cheap_ref_command(["--method", "cow", "--deps", "off", top, commit, path], cfg, lock)
         if not refused.returncode:
             if refused.stdout.strip() != path or not os.path.isfile(os.path.join(path, ".git")):
@@ -10438,9 +10109,9 @@ def make_cheap_ref(top, commit, folder, name, cfg, lock):
             # The tool did not acquire this destination. A later sweep must
             # not mistake the competing checkout for ours.
             os.unlink(os.path.join(folder, CHEAP_REF_RECORD))
-        else:
-            remove_cheap_ref(folder)
-    if refused.returncode not in (1, 3, 4, 5, 7, 8):
+            raise RuntimeError("cheap-worktree slot contention at %s (exit %d)" % (path, refused.returncode))
+        remove_cheap_ref(folder)
+    if refused.returncode not in (1, 5, 7, 8):
         raise RuntimeError("cheap-worktree failed (exit %d): %s" %
                            (refused.returncode, retry_stderr(refused.stderr)))
     cheap_ref_event("fallback", path, exit=refused.returncode)
@@ -10450,7 +10121,9 @@ def make_cheap_ref(top, commit, folder, name, cfg, lock):
 
 
 def ref_try_slot(top, commit, base, name, limit, min_free, cfg):
-    """One pass over the slots: the path of a new work tree in a free slot, or None when no slot is free."""
+    """Use the first usable slot. Report a checkout error only after trying the other slots."""
+    from remote.cr_remote import copy_has_process
+    last_error = None
     for slot in range(limit):
         folder = os.path.join(base, "slot-%d" % slot)
         if not os.path.isdir(folder):
@@ -10464,22 +10137,15 @@ def ref_try_slot(top, commit, base, name, limit, min_free, cfg):
             lock.close()
             continue
         legacy_path = os.path.join(folder, name)
-        if os.path.lexists(legacy_path) or os.path.lexists(os.path.join(folder, CHEAP_REF_RECORD)):
-            from remote.cr_remote import copy_has_process, process_copy_paths
-            if copy_has_process(folder, process_copy_paths([folder])):
-                lock.close()
-                continue
         try:
             remove_cheap_ref(folder)
             if os.path.lexists(legacy_path):
-                say("removing temporary work tree %s left by a process that ended" % legacy_path)
-                if not ref_remove_tree(top, legacy_path):
+                if copy_has_process(folder) or not ref_remove_tree(top, legacy_path):
                     lock.close()
                     continue
             os.makedirs(folder, exist_ok=True)
-            path = None
-            if cfg is not None and sys.platform.startswith("linux") and caller_name(cfg) == AGENT_HOME_HOST:
-                path = make_cheap_ref(top, commit, folder, name, cfg, lock)
+            path = (make_cheap_ref(top, commit, folder, name, cfg, lock)
+                    if cfg is not None and sys.platform.startswith("linux") and caller_name(cfg) == AGENT_HOME_HOST else None)
             cheap = path is not None
             if not cheap:
                 path = legacy_path
@@ -10490,37 +10156,57 @@ def ref_try_slot(top, commit, base, name, limit, min_free, cfg):
                     raise RuntimeError((made.stderr or made.stdout).strip()[-300:])
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             lock.close()
-            raise RefJobError(PROOF_NONE_EXIT, "heavy: could not make a work tree of %s: %s" % (commit, error)) from error
+            warn("--ref: skipping %s: %s" % (folder, error))
+            last_error = error
+            continue
         except BaseException:
             lock.close()
             raise
         _REF_JOB["checkout"] = {"top": top, "commit": commit, "path": path, "lock": lock, "cheap_slot": folder if cheap else None}
         say("--ref: running the tree of %s in %s" % (commit[:12], path))
         return path
+    if last_error is not None:
+        raise RefJobError(PROOF_NONE_EXIT, "heavy: could not make a work tree of %s: %s" % (commit, last_error)) from last_error
     return None
 
 
-def ref_release_checkout():
+def cmd_ref_cleanup():
+    global CHEAP_WORKTREE, DATA
+    data = json.loads(os.environ.pop("HEAVY_REF_CLEANUP"))
+    CHEAP_WORKTREE, DATA = data["cheap_worktree"], data["data"]
+    _REF_JOB["checkout"] = dict(data, lock=os.fdopen(int(data["lock_fd"]), "a"))
+    ref_release_checkout()
+    return 0
+
+
+def ref_release_checkout(background=False):
     """Leave the temporary work tree, remove it and free its slot. Safe to call twice."""
     held = _REF_JOB.pop("checkout", None)
     if not held:
         return
-    try:
+    with suppress(OSError):
         os.chdir(_REF_JOB.get("orig_cwd") or held["top"])
-    except OSError:
-        pass
     try:
-        if held.get("cheap_slot"):
-            remove_cheap_ref(held["cheap_slot"])
-        else:
-            ref_remove_tree(held["top"], held["path"])
+        if background and hasattr(held.get("lock"), "fileno"):
+            dup_fd = fcntl.fcntl(held["lock"].fileno(), fcntl.F_DUPFD, 10)
+            payload = json.dumps(dict(top=held["top"], path=held["path"], cheap_slot=held.get("cheap_slot"),
+                                      lock_fd=dup_fd, cheap_worktree=CHEAP_WORKTREE, data=DATA))
+            try:
+                proc = subprocess.Popen([sys.executable, "-B", os.path.realpath(__file__), "__ref-cleanup"],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        env=dict(((k, os.environ[k]) for k in os.environ.keys() - {"HEAVY_RERUN", rerun.UNITS_ENV, "HEAVY_ATTEMPT_FILE", nested_heavy.NESTED_PARENT_ENV}), HEAVY_REF_CLEANUP=payload),
+                                        close_fds=True, start_new_session=True, pass_fds=(dup_fd,))
+            finally:
+                os.close(dup_fd)
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=POST_RESULT_CLEANUP_S)
+            return
+        remove_cheap_ref(held["cheap_slot"]) if held.get("cheap_slot") else ref_remove_tree(held["top"], held["path"])
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         warn("temporary work tree cleanup deferred: %s" % error)
     finally:
-        try:
+        with suppress(OSError):
             held["lock"].close()
-        except OSError:
-            pass
 
 
 def ref_job_copy_pulls():
@@ -10548,23 +10234,14 @@ def ref_job_copy_pulls():
 
 
 def reexec_heavy(argv, env):
-    if _INFRA_ATTEMPT.get("pin_notice_sent"):
-        context = {}
-        with suppress(ValueError):
-            context = json.loads(env.get("HEAVY_INFRA_CONTEXT", "{}"))
-        env["HEAVY_INFRA_CONTEXT"] = json.dumps(dict(
-            context if isinstance(context, dict) else {}, pin_notice_pid=os.getpid()))
     ref_job_before_exec()
     os.execve(sys.executable, argv, env)
 
 
 def ref_job_before_exec():
-    """heavy re-executes itself (code change, outside requeue): leave and remove the temporary work tree first. The
-    new process starts from the caller's folder and makes its own."""
-    try:
+    """Leave the temporary checkout before heavy re-executes."""
+    with suppress(Exception):
         ref_release_checkout()
-    except Exception:
-        pass
 
 
 def proof_path(tree, cmd16, env_class):
@@ -10575,7 +10252,7 @@ def proof_format(record, stored=False):
     parts = ["HEAVY-PROOF v1"] + ["%s=%s" % (key, proof_token(record.get(key))) for key in PROOF_KEYS]
     if record.get("remote_ref"):          # --remote-ref lines only; a --ref line is unchanged
         parts.append("inputs=%s" % proof_token(record.get("inputs") or "none"))
-    parts.append("stored=%d" % (1 if stored else 0))
+    parts.append("stored=%d" % bool(stored))
     if record.get("verdict") == "none":
         parts.append("reason=%s" % proof_token(record.get("reason") or "unknown"))
     return " ".join(parts)
@@ -10625,7 +10302,7 @@ def proof_store(record):
     try:
         os.makedirs(PROOF_DIR, mode=0o700, exist_ok=True)
         path = proof_path(record["tree"], record["cmd"], record["env_class"])
-        write_json_atomic(path, proof_redact(record))
+        io_state.write_json(path, proof_redact(record))
         return path
     except (OSError, KeyError, TypeError, ValueError) as error:
         warn("proof record not stored: %s" % error)
@@ -10663,10 +10340,10 @@ def proof_outcome(rec, code, signum=None):
         reason = "queue_deadline"
     elif isinstance(command_exit, int) and command_exit >= 128:
         reason = "command_signal_%d" % (command_exit - 128)
-    elif rec.get("attempt_class") == "infra" or rec.get("retrying"):
-        reason = "infra_%s" % (host or "none")
     elif not host:
         reason = "no_host"
+    elif rec.get("attempt_class") == "infra" or rec.get("retrying"):
+        reason = "infra_%s" % host
     else:
         reason = "heavy_exit_%s" % code
     out.update(verdict="none", exit=code if isinstance(code, int) else None, reason=reason)
@@ -10681,23 +10358,16 @@ def ref_job_finish(code, signum=None):
     outcome = proof_outcome(_REF_JOB.get("last_rec"), code, signum)
     record = dict(facts, **outcome)
     record.update(stored=0, t=time.time(), time=now_iso())
-    if outside_host(outcome["where"]):
-        record["env_class"] = outcome["where"]
-    elif outcome["where"] != "none":
-        record["env_class"] = "mini"
-    else:
-        record["env_class"] = "mini"
+    record["env_class"] = outcome["where"] if outside_host(outcome["where"]) else "mini"
     record["line"] = proof_format(record)
     if outcome["verdict"] in ("pass", "fail"):
         path = proof_store(record)
         if path:
             say("proof record %s" % path)
-    try:
+    with suppress(BrokenPipeError, OSError):
         sys.stderr.flush()
         sys.stdout.write(record["line"] + "\n")
         sys.stdout.flush()
-    except (BrokenPipeError, OSError):
-        pass
     return outcome["exit"] if outcome["verdict"] in ("pass", "fail") else PROOF_NONE_EXIT
 
 
@@ -10725,7 +10395,10 @@ def ref_job_begin(cmdstr, opts, extra_env, pulls, dry, cfg=None):
     if rr:                        # the commit's tree from the object store; no work tree is read
         top, commit, tree = rr["top"], rr["commit"], rr["tree"]
     else:
-        top, commit, tree = ref_job_resolve(orig, opts["ref"])
+        top = git_root(orig)
+        if not top:
+            raise RefJobError(REF_JOB_USAGE_EXIT, "heavy: --ref and --proof need a Git repository; %s is not in one" % orig)
+        commit, tree = ref_job_resolve(top, opts["ref"])
     rel = os.path.relpath(os.path.realpath(orig), os.path.realpath(top))
     _REF_JOB["orig_top"] = top
     if opts["ref"] is None and not rr:
@@ -10738,8 +10411,8 @@ def ref_job_begin(cmdstr, opts, extra_env, pulls, dry, cfg=None):
                     "extra_env": dict(extra_env), "ref": opts["ref"], "repo": top}
     if rr:
         _REF_JOB["facts"].update(remote_ref=True, inputs=rr["digest"], input_files=[[e["path"], e["sha256"]] for e in rr["inputs"]])
-    if opts["proof"] and not opts["proof_fresh"] and not dry and not node_need.per_host(node_need.declared(
-            top, os.path.join(top, rel), None, rr or {"commit": commit}, ref_job_git)):
+    if (opts["proof"] and not opts["proof_fresh"] and not dry and not pulls and not opts["pull_changed"]
+            and not node_need.per_host(node_need.declared(top, os.path.join(top, rel), None, rr or {"commit": commit}, ref_job_git))):
         stored = proof_lookup(tree, cmd16, "mini", rel, extra_env, max_age,
                            inputs=rr["digest"] if rr else None, remote_ref=bool(rr))
         if stored:
@@ -10787,6 +10460,7 @@ def outside_command_end(rec, end):
 #   the remote side before the command. Any of these that fails ends with exit 75 and `reason=<reason>`:
 #   object_unavailable, mirror_off, pack_too_large, tree_mismatch, input_path, input_mismatch, no_mirror_on_box,
 #   submodules_unsupported. A wrong option or input ends with exit 2 before any transfer.
+import git_seed_common
 from git_seed_common import (CREDENTIAL_GLOBS, CopySeedConnectTimeout, NeverSyncRefused, RemoteRefRefused, caller_ignore_env,
                              check_seed_reply, delta as seed_delta, fallback_mirror_key, git_copy_env, never_sync_pattern)
 RR_USAGE_EXIT = 2
@@ -10931,10 +10605,6 @@ def rr_tree_problems(found, rels, rel_cwd):
     return problems
 
 
-def rr_rel_cwd(cwd, top):
-    return os.path.relpath(os.path.realpath(cwd), os.path.realpath(top))
-
-
 def rr_prepare(cwd, commit, specs):
     """laptop side of --remote-ref, before any transfer. -> the job dict (also kept in _RR).
     RRUsage (exit 2) or RemoteRefRefused (exit 75, object_unavailable or input_mismatch)."""
@@ -10954,7 +10624,7 @@ def rr_prepare(cwd, commit, specs):
     tree = found.stdout.strip()
     if found.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", tree):
         raise RemoteRefRefused("object_unavailable", "cannot read the tree of %s in %s" % (commit, top))
-    rel_cwd = rr_rel_cwd(cwd, top)
+    rel_cwd = os.path.relpath(os.path.realpath(cwd), os.path.realpath(top))
     rels = [rel for _, rel in pairs]
     asked = sorted({"/".join(rel.split("/")[:i]) for rel in rels for i in range(1, len(rel.split("/")) + 1)}
                    | ({rel_cwd} if rel_cwd not in (".", "") else set()))
@@ -11019,13 +10689,11 @@ def rr_refusal_reason(text):
 def rr_refuse(rec, refusal, host=None, *, option="--remote-ref"):
     """End the job before execution, with a reason and an exit-75 receipt."""
     message = "heavy: %s: reason=%s: %s" % (option, refusal.reason, refusal.detail or "refused")
-    try:
+    with suppress(BrokenPipeError, OSError):
         sys.stderr.write(message + "\n")
         sys.stderr.flush()
-    except (BrokenPipeError, OSError):
-        pass
-    rec.update(host=host, exit=RR_REFUSE_EXIT, warning=message[:500], command_ended=False, proof_reason=refusal.reason,
-               remote_ref_reason=refusal.reason)
+    rec.update(host=host, exit=RR_REFUSE_EXIT, reason=message[:500], warning=message[:500], command_ended=False,
+               proof_reason=refusal.reason, remote_ref_reason=refusal.reason)
     log_job(rec)
     return RR_REFUSE_EXIT
 
@@ -11033,7 +10701,7 @@ def rr_refuse(rec, refusal, host=None, *, option="--remote-ref"):
 def retry_git_bases(rec, cfg, host, refusal):
     """Give a pre-execution Git comparison refusal one other host by default."""
     rec.update(command_ended=False, git_base_refusal=refusal.detail, proof_reason=refusal.reason)
-    _INFRA_ATTEMPT["limit"] = max(1, _INFRA_ATTEMPT["limit"])
+    _INFRA_ATTEMPT.limit = max(1, _INFRA_ATTEMPT.limit)
     retry_attempt(rec, cfg, host, "--git-base: " + refusal.detail, started=False)
     return rr_refuse(rec, refusal, host, option="--git-base")
 
@@ -11073,7 +10741,7 @@ def cmd_seed_marker(argv):
 
 def finish_failed_placement(rec, why, registration):
     if not gate_paths.finish_failed_reservation(why, rec, registration):
-        previous = _INFRA_ATTEMPT.get("last_failure")
+        previous = _INFRA_ATTEMPT.last_failure
         if not previous:
             return None
         rec = dict(previous, retrying=False, warning=why)
@@ -11084,149 +10752,103 @@ def finish_failed_placement(rec, why, registration):
     return 98
 
 
+def job_config():
+    """routing.json and the policies read from it, for a job and for the subcommands that need the fleet."""
+    cfg = load_cfg()
+    refresh_copy_hygiene(cfg)
+    refresh_seed_marker_policy(cfg)
+    with suppress(TypeError, ValueError):  # history_tail_mb: newest MB of jobs.log / jobs-timing.log read per call (0 = all)
+        import placement as _placement
+        _placement.HISTORY_TAIL_BYTES = int(float(cfg.get("history_tail_mb", 32)) * 1048576) or None
+    return cfg
+
+
+def run_tool(tool):
+    """Run a subcommand of heavy_cli.TOOLS. The tools before job_config() read no routing config."""
+    name, args = tool.name, list(tool.args)
+    if name == "log" and args[:1] == ["--failures"]:
+        import failure_records
+        return failure_records.show(DATA, args[1:])
+    if name == "long-report":                            # the day's long jobs per project
+        return cmd_long_report(args)
+    if name == "config-check":                           # check a routing.json before it is installed
+        return cmd_config_check(args)
+    if name == "config":                                 # the effective routing config, one leaf per line
+        import config_show
+        return config_show.main(sys.modules[__name__], args)
+    if name == "seed-marker":
+        return cmd_seed_marker(args)
+    if name == "ref-cleanup":
+        return cmd_ref_cleanup()
+    if name == "help":
+        print(__doc__)
+        return 0
+    cfg = job_config()
+    if name == "runner-inventory":
+        # Requires the inventory extension on the caller.
+        import runner_inventory
+        return runner_inventory.main(sys.modules[__name__], cfg, args)
+    if name == "gate-capacity":
+        import gate_capacity
+        return gate_capacity.main(sys.modules[__name__], cfg, args)
+    if name == "status":
+        return cmd_status(cfg)
+    if name == "log":
+        return cmd_log(int(args[0]) if args else 20)
+    if name == "mirrors":                                # pre-fill the minis' Git mirrors
+        return cmd_mirrors(cfg, args)
+    if name == "grant-hold":                             # the holder of a `where --hold` grant (internal)
+        return cmd_grant_hold(args[0])
+    if name == "pro-gc":                                 # caller job copies (internal)
+        return cmd_pro_gc(cfg)
+    if name == "pro-warm":
+        return cmd_pro_warm(cfg, args[0], args[1], json.loads(args[2]))
+    assert_never(name)
+
+
+def skip_derived_git_base(os_filter, git_state, git_sync_setting):
+    """True when Heavy must not derive a comparison Git base: COMPUTE_GIT_SYNC=0, or --os linux without git."""
+    return not git_state and (git_sync_setting == "0" or (os_filter == "linux" and git_sync_setting != "1"))
+
+
 def _main():
     global QUIET, VERBOSE
     gate = gate_admission.GateOptions(time.time())
     prog = globals().get("_CLI_ALIAS") or os.path.basename(sys.argv[0])
-    args, removed_env, removed = outside_job.removed_options(sys.argv[1:], os.environ, agent_inplace.VALUED)
+    args, removed_env, removed = outside_job.removed_options(sys.argv[1:], os.environ, heavy_cli.VALUED)
     if removed:
         sys.argv[1:] = args                              # a re-exec and the in-place path read sys.argv
         for name in removed_env:
             del os.environ[name]
         sys.stderr.write(outside_job.REMOVED_NOTICE % ", ".join(removed) + "\n")
-    if args[:1] == ["long-report"]:                     # the day's long jobs per project
-        return cmd_long_report(args[1:])
-    if args[:1] == ["config-check"]:                    # check a routing.json before it is installed
-        return cmd_config_check(args[1:])
-    if args[:2] in (["config", "show"], ["config", "sources"]):   # the effective routing config, one leaf per line
-        import config_show
-        return config_show.main(sys.modules[__name__], args[1:])
-    if args[:1] == ["seed-marker"]:
-        return cmd_seed_marker(args[1:])
-    if not args or args[0] in ("-h", "--help", "help"):
-        print(__doc__ if args[1:2] == ["all"] else quick_help())
-        return 0
-    cfg = load_cfg()
-    refresh_copy_hygiene(cfg)
-    refresh_seed_marker_policy(cfg)
-    try:                                                 # history_tail_mb: newest MB of jobs.log / jobs-timing.log read per call (0 = all)
-        import placement as _placement
-        _placement.HISTORY_TAIL_BYTES = int(float(cfg.get("history_tail_mb", 32)) * 1048576) or None
-    except (TypeError, ValueError):
-        pass
-    if args[:1] == ["--runner-inventory"]:
-        import runner_inventory
-        return runner_inventory.main(sys.modules[__name__], cfg, args[1:])
-    if args[:1] == ["gate-capacity"]:
-        import gate_capacity
-        return gate_capacity.main(sys.modules[__name__], cfg, args[1:])
-    if args[:1] == ["status"]:
-        return cmd_status(cfg)
-    if args[:1] == ["log"]:
-        return cmd_log(int(args[1]) if len(args) > 1 else 20)
-    if args[:1] == ["mirrors"]:                          # pre-fill the minis' Git mirrors
-        return cmd_mirrors(cfg, args[1:])
-    if args[:1] == ["__grant-hold"] and len(args) == 2:  # the holder of a `where --hold` grant (internal)
-        return cmd_grant_hold(args[1])
-    if args[:1] == ["__pro-gc"]:                         # Pro job copies (internal)
-        return cmd_pro_gc(cfg)
-    if args[:1] == ["__pro-warm"] and len(args) >= 4:
-        return cmd_pro_warm(cfg, args[1], args[2], json.loads(args[3]))
-    dry = False
-    if args[:1] == ["where"]:
-        dry, args = True, args[1:]
-
-    forced_host = forced_class = declared_kind = declared_task = None
-    deadline_flags = {"COMPUTE_QUEUE_DEADLINE_S"} if "COMPUTE_QUEUE_DEADLINE_S" in os.environ else set()
-    retry_arg = os.environ.get("COMPUTE_RETRY_INFRA")
-    strict_host = os.environ.get("COMPUTE_STRICT_HOST") == "1"
-    os_filter = (os.environ.get("COMPUTE_OS") or "").strip().lower() or None     # --os darwin|linux
-    local = install_all = no_install = pull_changed = explicit_suite = probe_run = False
-    services, pulls, extra_env, declared_requirements = [], [], {}, set()
-    lane_from_cli = False
-    ref = proof_max_age = None
-    proof = proof_fresh = False
-    remote_ref, input_specs = None, []              # --remote-ref COMMIT [--input LOCAL=REL]...
-    git_state_requested = False
-    git_base_names = []
-    hold_s = grant_token = None
-    avoid_hosts = {x.strip() for name in ("COMPUTE_AVOID_HOSTS", "COMPUTE_AVOID_HOST")
-                   for x in (os.environ.get(name) or "").split(",") if x.strip()}
-    placement_flags = {key for key, present in
-                       (("COMPUTE_STRICT_HOST", strict_host), ("COMPUTE_AVOID_HOSTS", bool(avoid_hosts)))
-                       if present}
-    darwin_flags = {"COMPUTE_OS=darwin"} if os_filter == "darwin" else set()
-    if prog in ("pw", "browser"):
-        forced_class = "browser"
-    while args and args[0].startswith("-"):
-        a = args.pop(0)
-        if a == "--":
-            break
-        elif a == "--host":
-            forced_host = args.pop(0)
-            placement_flags.add(a)
-        elif a == "--strict-host":
-            strict_host = True
-            placement_flags.add(a)
-        elif a == "--avoid-host":
-            avoid_hosts.add(args.pop(0).strip())
-            placement_flags.add(a)
-        elif a == "--os":
-            os_filter = args.pop(0).strip().lower()
-            if os_filter == "darwin":
-                darwin_flags.add("--os darwin")
-        elif a == "--queue-deadline":
-            args.pop(0)
-            deadline_flags.add(a)
-        elif a == "--retry-infra": retry_arg = args.pop(0)
-        elif a == "--class": forced_class = args.pop(0)
-        elif a == "--kind": declared_kind = args.pop(0)
-        elif a == "--task": declared_task = args.pop(0)
-        elif a in ("--needs", "--requires"):
-            declared_requirements.update(x.strip() for x in args.pop(0).split(",") if x.strip())
-        elif a == "--suite": explicit_suite = True
-        elif a == "--hold": hold_s = args.pop(0)              # `heavy where --hold S` reserves the place
-        elif a == "--grant": grant_token = args.pop(0)        # redeem a `where --hold` grant
-        elif a == "--probe-run": probe_run = True
-        elif a == "--ref": ref = args.pop(0)
-        elif a == "--git-state": git_state_requested = True
-        elif a == "--git-base":
-            if not args:
-                return ref_job_usage_exit("--git-base needs an origin tracking ref")
-            git_base_names.append(args.pop(0))
-            git_state_requested = True
-        elif a == "--remote-ref": remote_ref = args.pop(0)
-        elif a == "--input": input_specs.append(args.pop(0))
-        elif a == "--lane":
-            os.environ["COMPUTE_LANE"] = args.pop(0)
-            lane_from_cli = bool(os.environ["COMPUTE_LANE"].strip())
-        elif a == "--long": os.environ["COMPUTE_LONG"] = args.pop(0)      # reason for a long job
-        elif a == "--proof": proof = True
-        elif a == "--proof-max-age": proof_max_age = args.pop(0)
-        elif a == "--proof-fresh": proof_fresh = True
-        elif a == "--local": local = True
-        elif a == "--install-all": install_all = True
-        elif a == "--pull-changed": pull_changed = True
-        elif a == "--no-install": no_install = True
-        elif a == "--services": services += [s for s in args.pop(0).split(",") if s]
-        elif a == "--pull": pulls.append(args.pop(0))
-        elif a == "-e":
-            k, v = args.pop(0).split("=", 1); extra_env[k] = v
-        elif a in ("-q", "--quiet"): QUIET = True
-        elif a in ("-v", "--verbose"): VERBOSE = True
-        elif not gate.parse(a, args):
-            raise SystemExit("[heavy] unknown option %s (see heavy help all)" % a)
-    # HEAVY_PROBE_RUN=1 is --probe-run for a probe that starts heavy through another tool
-    probe_run = probe_run or os.environ.get("HEAVY_PROBE_RUN") == "1"
-    _INFRA_ATTEMPT["single_attempt"] = single_attempt = gate.single_attempt
-    gate.validate(local or forced_host == LOCAL_HOST or grant_token or hold_s)
+    command = heavy_cli.parse_command(args)
+    if command.kind == "tool":
+        return run_tool(command)
+    cfg = job_config()
+    dry = command.dry
+    try:
+        flags, args = heavy_cli.parse_flags(command.argv, os.environ, prog, gate.parse)
+    except heavy_cli.Usage as error:
+        if error.flag == "--git-base":
+            return ref_job_usage_exit("--git-base needs an origin tracking ref")
+        raise SystemExit("[heavy] %s" % error)
+    os.environ.update((name, value) for name, value in (("COMPUTE_LANE", flags.lane), ("COMPUTE_LONG", flags.long))
+                      if value is not None)
+    QUIET = QUIET or flags.quiet
+    VERBOSE = flags.verbose
+    forced_host, strict_host, os_filter, local, grant_token = flags.host, flags.strict_host, flags.os, flags.local, flags.grant
+    no_install, services, pulls, extra_env = flags.no_install, list(flags.services), list(flags.pulls), dict(flags.env)
+    placement_flags = set(flags.placement_flags)
+    _INFRA_ATTEMPT.single_attempt = single_attempt = gate.single_attempt
+    gate.validate(local or forced_host == LOCAL_HOST or grant_token or flags.hold)
     fleet_gate = gate.fleet_only
     nested_parent = os.environ.get(nested_heavy.NESTED_PARENT_ENV)
-    archive_job = not nested_parent and remote_ref is None and ref is None and bundle_archive(cfg, os.getcwd(), args)
+    no_ref = flags.ref is None and flags.remote_ref is None
+    archive_job = not nested_parent and no_ref and bundle_archive(cfg, os.getcwd(), args)
     has_lane = bool(str(os.environ.get("COMPUTE_LANE") or "").strip())
     caller_worker = worker_identity(os.environ)
     on_agent_host = sys.platform.startswith("linux") and caller_name(cfg) == AGENT_HOME_HOST
-    audit_placement = bool(placement_flags or darwin_flags)
+    audit_placement = bool(placement_flags or flags.darwin_flags)
     land_lane = land_tool_lane(cfg) if not has_lane or audit_placement or caller_worker or on_agent_host else None
     if land_lane and not has_lane:
         os.environ["COMPUTE_LANE"] = land_lane[0]
@@ -11235,10 +10857,10 @@ def _main():
         os.environ["COMPUTE_LANE"] = "release"
         os_filter = os_filter or "darwin"
     if local and caller_name(cfg) == AGENT_HOME_HOST and (
-            job_queue_lane({}) == "release" or is_release(declared_kind, os.environ)):
+            job_queue_lane({}) == "release" or is_release(flags.kind, os.environ)):
         raise SystemExit("[heavy] the release lane cannot run locally on %s" % AGENT_HOME_HOST)
     if not args:
-        print(quick_help())
+        print(__doc__)
         return 2
     if forced_host == AGENT_HOME_HOST and strict_host and not caller_worker:
         # A strict pin asks for a job on that host. The agents' home host takes no jobs, and only an agent's own
@@ -11246,33 +10868,29 @@ def _main():
         sys.stderr.write("[heavy] refused: a strict pin to %s from a caller that is not an agent; %s runs only agent "
                          "work in place and takes no jobs\n" % (AGENT_HOME_HOST, AGENT_HOME_HOST))
         return PIN_RULE_EXIT
-    placement_caller = None
+    dry_work = agent_placement.dry_kind(flags.task, cfg)
     gate_env = dict(os.environ, **extra_env)
     explicit_gate_marker = any(gate_env.get(key) for key in PRIORITY_MARKERS)
-    release_placement = job_queue_lane({}) == "release" or is_release(declared_kind, gate_env)
-    if audit_placement:
-        placement_caller = caller_placement_source(
-            cfg, declared_task, land_lane, caller_worker, release_placement)
-        if (placement_caller == "agent" and on_agent_host and forced_host in (cfg.get("machines") or {})
-                and forced_host != AGENT_HOME_HOST and job_queue_lane({}) == "work"
-                and not (single_attempt or fleet_gate or explicit_gate_marker or gate_repo(gate_env)
-                         or is_preland(declared_kind, declared_task, gate_env))):
-            placement_caller = None     # an explicit fleet host submits the agent's own work to the queue
-        if placement_caller:
-            # Rule R030 ignores host pins. A host exclusion is kept in every lane.
-            host_pin_notice("the router places agent and land-tool work (rule R030); to exclude a host use --avoid-host",
-                            pin_given=forced_host is not None or strict_host)
-            forced_host, strict_host = None, False
+    placement_lane = job_queue_lane({})
+    release_placement = placement_lane == "release" or is_release(flags.kind, gate_env)
+    caller_source = caller_placement_source(dry_work, flags.task, land_lane, caller_worker, release=release_placement)
+    placement_caller = caller_source if audit_placement else None
+    if (placement_caller == "agent" and on_agent_host and forced_host in fleet.section(cfg, "machines")
+            and forced_host != AGENT_HOME_HOST and placement_lane == "work"
+            and not (single_attempt or fleet_gate or explicit_gate_marker or gate_repo(gate_env)
+                     or is_preland(flags.kind, flags.task, gate_env))):
+        placement_caller = None     # an explicit fleet host submits the agent's own work to the queue
+    if placement_caller:
+        host_pin_notice("the router places agent and land-tool work", pin_given=forced_host is not None or strict_host)
+        forced_host, strict_host = None, False
     if forced_host == AGENT_HOME_HOST:
         placement_caller = placement_caller or "caller"
         host_pin_notice("the agents' home host runs agent work in place and takes no jobs",
                         pin_given=forced_host is not None)
         forced_host, strict_host = None, False
-    if hold_s is not None and not dry:
+    if flags.hold is not None and not dry:
         raise SystemExit("[heavy] --hold belongs to `heavy where`; run the job with --grant TOKEN")
-    if _INFRA_ATTEMPT.get("slow_host_retried"):
-        os_filter, forced_host, strict_host, grant_token = "darwin", None, False, None
-    if _INFRA_ATTEMPT.get("ssh_retry"):
+    if _INFRA_ATTEMPT.ssh_retry:
         forced_host, strict_host, grant_token = None, False, None
     if grant_token and not dry:
         granted = grant_redeem(grant_token)
@@ -11281,54 +10899,53 @@ def _main():
             placement_flags.add("--grant")
         elif granted:
             forced_host, strict_host = granted["host"], True
-    rr = None
-    if git_state_requested:
-        if ref is None and remote_ref is None:
-            sys.stderr.write("heavy: %s needs --ref or --remote-ref\n" % ("--git-base" if git_base_names else "--git-state"))
+    rr = project_git_base = comparison_head = None
+    if flags.git_state:
+        if no_ref:
+            sys.stderr.write("heavy: %s needs --ref or --remote-ref\n" % ("--git-base" if flags.git_bases else "--git-state"))
             return RR_USAGE_EXIT
         extra_env["HEAVY_GIT_STATE"] = "explicit-commit-v1"
-    git_bases = {}
-    comparison_head = None
-    caller_root = project_git_base = None
+    git_bases, roots = {}, {}
+    def root_for(cwd):
+        if cwd not in roots and (top := git_root(cwd)):
+            roots[cwd] = top
+        return roots.get(cwd)
+
     # A probe checks a host on a pinned checkout. The project base moves on, so its snapshot pack grows without bound.
-    linux_without_git = (os_filter == "linux" and not git_state_requested
-                         and extra_env.get("COMPUTE_GIT_SYNC", os.environ.get("COMPUTE_GIT_SYNC")) != "1")
-    if not local and not probe_run and not git_base_names and remote_ref is None and not linux_without_git:
-        caller_root = git_root(os.getcwd())
-        project_git_base = project_git.default_git_base(caller_root)
-    if git_base_names or project_git_base:
+    git_sync_setting = extra_env.get("COMPUTE_GIT_SYNC", os.environ.get("COMPUTE_GIT_SYNC"))
+    without_git = skip_derived_git_base(os_filter, flags.git_state, git_sync_setting)
+    if not local and not flags.probe_run and not flags.git_bases and flags.remote_ref is None and not without_git:
+        project_git_base = project_git.default_git_base(root_for(os.getcwd()))
+    if flags.git_bases or project_git_base:
         if local:
             return ref_job_usage_exit("--git-base needs a managed job copy")
-        caller_root = caller_root or git_root(os.getcwd())
-        if not caller_root:
+        if not (caller_root := root_for(os.getcwd())):
             return ref_job_usage_exit("--git-base needs a Git worktree")
         try:
-            git_bases, comparison_head = ref_job_comparisons(
-                caller_root, git_base_names or [project_git_base],
-                fetch_missing=bool(project_git_base), include_head=ref is None and remote_ref is None)
+            git_bases, comparison_head = ref_job_comparisons(caller_root, flags.git_bases or [project_git_base],
+                                                            fetch_missing=bool(project_git_base), include_head=no_ref)
         except (RefJobError, ValueError, OSError, subprocess.SubprocessError) as error:
             if not project_git_base:
                 return ref_job_usage_exit(str(error))
-            sys.stderr.write("heavy: derived Git base unavailable: refs/remotes/%s; continuing without the comparison ref\n"
-                             % project_git_base)
+            sys.stderr.write(f"heavy: derived Git base unavailable: refs/remotes/{project_git_base}; continuing without the comparison ref\n")
     if git_bases:
         cfg = dict(cfg, local_fallback=False)
         _GATE_JOB["git_bases"] = git_bases
         extra_env["HEAVY_GIT_BASE_IDENTITY"] = hashlib.sha256(json.dumps(git_bases, sort_keys=True).encode()).hexdigest()
     legacy_git_identity = extra_env.get("HEAVY_GIT_STATE")
     refresh_git_identity(cfg, extra_env, legacy_git_identity)
-    if input_specs and remote_ref is None:
+    if flags.inputs and flags.remote_ref is None:
         sys.stderr.write("heavy: --input needs --remote-ref\n")
         return RR_USAGE_EXIT
-    if remote_ref is not None:
+    if flags.remote_ref is not None:
         # Checked before any routing or transfer; --ref makes a tree on this machine
-        bad = [name for name, on in (("--ref", ref is not None), ("--local", local), ("--pull-changed", pull_changed),
+        bad = [name for name, on in (("--ref", flags.ref is not None), ("--local", local), ("--pull-changed", flags.pull_changed),
                                      ("--host " + LOCAL_HOST, forced_host == LOCAL_HOST)) if on]
         if bad:
             sys.stderr.write("heavy: --remote-ref cannot be combined with %s\n" % ", ".join(bad))
             return RR_USAGE_EXIT
         try:
-            rr = rr_prepare(os.getcwd(), remote_ref, input_specs)
+            rr = rr_prepare(os.getcwd(), flags.remote_ref, flags.inputs)
         except RRUsage as error:
             sys.stderr.write(str(error) + "\n")
             return RR_USAGE_EXIT
@@ -11337,28 +10954,26 @@ def _main():
             return RR_REFUSE_EXIT
         say("--remote-ref: commit %s, tree %s, %d input(s)%s" % (rr["commit"][:12], rr["tree"][:12], len(rr["inputs"]),
                                                               " (inputs %s)" % rr["digest"][:12] if rr["digest"] else ""))
-    if land_dry_policy.builder_matches(declared_task):
-        os.environ['COMPUTE_LANE'] = 'work'
     try:
-        os_filter = land_dry_policy.constraints(declared_task, cfg,
-                        str(os.environ.get("COMPUTE_LANE") or "").strip().lower(), os_filter, local)
+        os_filter = agent_placement.dry_platform(dry_work, str(os.environ.get("COMPUTE_LANE") or "").strip().lower(),
+                                                 os_filter, local=local)
     except ValueError as error:
         raise SystemExit("[heavy] " + str(error))
-    if land_dry_policy.matches({'task': declared_task}, cfg):
+    if dry_work != "plain":
         os.environ['COMPUTE_LANE'] = 'work'
     lane_problem = queue_lane_problem(os.environ.get("COMPUTE_LANE"), extra_env)
     if lane_problem:
         raise SystemExit("[heavy] " + lane_problem)
-    unknown_requirements = declared_requirements - CAPABILITY_REQUIREMENTS
+    unknown_requirements = flags.needs - CAPABILITY_REQUIREMENTS
     if unknown_requirements:
         raise SystemExit("[heavy] unknown requirements: " + ", ".join(sorted(unknown_requirements)))
     if os_filter is not None and os_filter not in HOST_PLATFORMS:
         raise SystemExit("[heavy] --os / COMPUTE_OS must be darwin or linux")
-    ego_lite = "headed-session" in declared_requirements
-    if gui_need := next((name for name in ("gui_session", "headed-session") if name in declared_requirements), None):
+    needs_headed_session = "headed-session" in flags.needs
+    if gui_need := next((name for name in ("gui_session", "headed-session") if name in flags.needs), None):
         if local or os_filter == "linux":
             raise SystemExit("[heavy] %s requires a managed Mac host" % gui_need)
-        missing = ("no configured gui_session probe" if gui_need == "gui_session" and gui_need not in capability_probes(cfg) else configured_requirement_failure(cfg, "darwin", "headed-session" if ego_lite else None))
+        missing = ("no configured gui_session probe" if gui_need == "gui_session" and gui_need not in capability_probes(cfg) else configured_requirement_failure(cfg, "darwin", "headed-session" if needs_headed_session else None))
         if missing:
             raise SystemExit("[heavy] " + missing)
         os_filter = "darwin"
@@ -11371,23 +10986,22 @@ def _main():
         raise SystemExit("[heavy] --pull paths must stay inside the worktree")
     shell = len(args) == 1 and any(c in args[0] for c in " ;&|<>$*`()")
     cmdstr = args[0] if shell else " ".join(shlex.quote(a) for a in args)
-    cls = forced_class or classify(cmdstr + " " + os.path.relpath(os.getcwd(), git_root(os.getcwd()) or os.getcwd()), cfg)
-    if not forced_class and cls != "browser" and classify_by_script(cmdstr, os.getcwd()) == "browser":
+    cls = flags.cls or classify(cmdstr + " " + os.path.relpath(os.getcwd(), root_for(os.getcwd()) or os.getcwd()), cfg)
+    if not flags.cls and cls != "browser" and classify_by_script(cmdstr, os.getcwd()) == "browser":
         cls = "browser"
-    pro_forced = forced_host == LOCAL_HOST                    # `--host pro` = Pro copy only (smoke tests)
+    pro_forced = forced_host == LOCAL_HOST                    # `--host pro` = caller copy only (smoke tests)
     if pro_refused(cfg, extra_env):
-        # rule R012: callers never pick a host; the note names no switch, and a caller whose Pro is
-        # off (a Linux caller) prints nothing
-        if (cfg.get("local_lane") or {}).get("enabled", True):
+        # Only show this notice when the local lane is enabled.
+        if fleet.section(cfg, "local_lane").get("enabled", True):
             print("[heavy] pro: not used for this job", flush=True)
         cfg["local_fallback"] = False
         local = False
         if pro_forced:
             forced_host, pro_forced, strict_host = None, False, False
-    ref_job_opts = dict(ref=ref, proof=proof, proof_fresh=proof_fresh,
-                   proof_max_age=proof_max_age, local=local, forced_host=forced_host or pro_forced, strict_host=strict_host,
-                   services=bool(services), install_all=install_all, pull_changed=pull_changed, remote_ref=rr)
-    if ref is not None or proof or proof_fresh or proof_max_age is not None:
+    ref_job_opts = dict(ref=flags.ref, proof=flags.proof, proof_fresh=flags.proof_fresh,
+                   proof_max_age=flags.proof_max_age, local=local, forced_host=forced_host or pro_forced, strict_host=strict_host,
+                   services=bool(services), install_all=flags.install_all, pull_changed=flags.pull_changed, remote_ref=rr)
+    if flags.ref is not None or flags.proof or flags.proof_fresh or flags.proof_max_age is not None:
         try:
             early = ref_job_begin(cmdstr, ref_job_opts, extra_env, pulls, dry, cfg)
         except RefJobError as error:
@@ -11399,12 +11013,10 @@ def _main():
         forced_host = None
 
     cwd = os.getcwd()
-    root = None if archive_job else git_root(cwd)
+    root = None if archive_job else root_for(cwd)
     snapshot = None if rr else snapshot_root(cwd, root)      # a snapshot folder inside another repo is its own root
-    if snapshot:
-        root = None
-    is_git = root is not None
-    root = root or snapshot or cwd
+    is_git = root is not None and not snapshot
+    root = snapshot or root or cwd
     try:
         os_filter = command_platform(root, cmdstr, cfg, os_filter)
     except ValueError as error:
@@ -11418,114 +11030,98 @@ def _main():
         return RR_REFUSE_EXIT
     job_id = "%s-%04x" % (datetime.datetime.now().strftime("%Y%m%d%H%M%S"), random.randint(0, 0xffff))
     attempt_receipt(job_id, dry=dry)
-    ignored = deadline_flags | ((placement_flags - EXCLUSION_FLAGS) if placement_caller else set())
-    kept_exclusions = (placement_flags & EXCLUSION_FLAGS) if placement_caller else set()
-    if routing_env_ignored():
-        ignored.add("COMPUTE_ROUTING_CONFIG")
-    if ignored or kept_exclusions or (placement_caller and darwin_flags):
-        caller = placement_caller or caller_placement_source(cfg, declared_task, land_lane, worker_identity(os.environ),
-                                                              release_placement) or ("release" if release_placement else "caller")
-        log_caller_placement(job_id, caller, declared_task, job_repo_key(root),
-                             ignored, (darwin_flags if placement_caller else set()) | kept_exclusions, dry)
-    if _INFRA_ATTEMPT["root_job"] is None:
-        _INFRA_ATTEMPT["root_job"] = job_id
+    _INFRA_ATTEMPT.root_job = _INFRA_ATTEMPT.root_job or job_id
     try:
-        resource_kind = infer_kind(cmdstr, "test" if declared_kind in ("gate", "preland", "release", "hotfix") else declared_kind, services=bool(services),
-                                   browser=cls == "browser", forced_class=forced_class)
+        resource_kind = infer_kind(cmdstr, "test" if flags.kind in ("gate", "preland", "release", "hotfix") else flags.kind, services=bool(services),
+                                   browser=cls == "browser", forced_class=flags.cls)
     except ValueError as error:
         raise SystemExit("[heavy] " + str(error))
-    if "browser" in declared_requirements:
+    if "browser" in flags.needs:
         resource_kind = "browser"
-    gate_admission.set_retry_limit(_INFRA_ATTEMPT, retry_arg, resource_kind, declared_kind)
+    gate_admission.set_retry_limit(_INFRA_ATTEMPT, flags.retry_infra, resource_kind, flags.kind)
     if (forced_host or pro_forced) and resource_kind != "browser" and not (forced_host and strict_host and cls == "compute"):
         raise SystemExit("[heavy] --host requires a browser job or a strict compute mini pin")
     if resource_kind == "browser":
         cls = "browser"
-    task = declared_task or "%s:%s" % (root, rel_cwd)
-    hotfix = is_hotfix(declared_kind, dict(os.environ, **extra_env))
+    task = flags.task or "%s:%s" % (root, rel_cwd)
     gate_env = dict(os.environ, **extra_env)
+    hotfix = is_hotfix(flags.kind, gate_env)
     local_agent_ci = is_local_agent_ci(cwd, args, dry)
     nonlanding_probe = is_local_agent_maintenance(cwd, args)
     if nonlanding_probe:
         os.environ['COMPUTE_LANE'] = 'work'
-    preland = (is_preland(declared_kind, task, gate_env) or explicit_gate_marker
-               or local_agent_ci or is_project_router_gate(root, cls))
-    requested_lane = str(os.environ.get("COMPUTE_LANE") or "").strip().lower()
-    preland = preland or requested_lane == "revert"
-    if ((requested_lane == "gate" or not preland) and not hotfix and not is_release(declared_kind, gate_env)
-            and agent_gate_is_work(caller_worker, requested_lane, declared_kind, task, land_lane,
-                                   explicit_gate_marker, local_agent_ci, lane_from_cli=lane_from_cli)):
-        os.environ["COMPUTE_LANE"] = "work"
+    named_lane = str(os.environ.get("COMPUTE_LANE") or "").strip().lower()
+    preland = (is_preland(flags.kind, task, gate_env) or explicit_gate_marker
+               or local_agent_ci or is_project_router_gate(root, cls) or named_lane == "revert")
+    release = is_release(flags.kind, gate_env)
+    if ((named_lane == "gate" or not preland) and not hotfix and not release
+            and agent_gate_is_work(caller_worker, named_lane, flags.kind, task, land_lane,
+                                   explicit_gate_marker, local_agent_ci, lane_from_cli=bool((flags.lane or "").strip()))):
+        os.environ["COMPUTE_LANE"] = named_lane = "work"
         preland = False
         say("an agent job without a gate marker runs in the work lane")
-    release = is_release(declared_kind, dict(os.environ, **extra_env))
-    named_lane = str(os.environ.get("COMPUTE_LANE") or "").strip().lower()
-    if agent_batch_is_work(caller_worker, named_lane, declared_task, root, rr, land_lane, gate_env, cfg):
+    elif agent_batch_is_work(caller_worker, named_lane, flags.task, root, rr, land_lane, gate_env, cfg):
         os.environ["COMPUTE_LANE"] = named_lane = "work"
         say("an agent's batch job without a merge-batch identity runs in the work lane")
-    strict_copyback = bool(pulls or pull_changed or release or named_lane == "release"
+    strict_copyback = bool(pulls or flags.pull_changed or release or named_lane == "release"
                            or os.environ.get("HEAVY_STRICT_COPYBACK") == "1")
     lane_demoted = named_lane_demotes(named_lane, preland or lane_job(cmdstr, extra_env), hotfix, release)
-    if land_dry_policy.builder_matches(task) or nonlanding_probe:
-        preland = hotfix = release = False
+    if dry_work == "builder" or nonlanding_probe:
+        hotfix = release = False
         lane_demoted = True
     if lane_demoted:                                 # an explicit --lane wins (see named_lane_demotes)
         preland = False
         say("queue lane %s (named by the caller): the pre-land marks of this job are not used" % named_lane)
-    quiet_hotfix = quiet_hotfix_requested(named_lane, hotfix, gate_env)
-    if quiet_hotfix:
-        if os_filter == "linux":
-            raise SystemExit("[heavy] a timing-sensitive hotfix requires Darwin")
-        os_filter = "darwin"
-        os.environ["COMPUTE_LANE"] = "hotfix"
-        preland = hotfix = True
-        local = pro_forced = False
-        cfg["local_fallback"] = False
+    lane = "release" if release else job_queue_lane(dict(named_lane=named_lane, preland=preland, hotfix=hotfix))
+    audited = (placement_flags | flags.darwin_flags) if placement_caller else set()
+    dropped = (audited & EXCLUSION_FLAGS) if (placement_caller, lane) == ("agent", "work") else set()
+    kept = (audited - dropped) & (EXCLUSION_FLAGS | flags.darwin_flags)
+    ignored = set(flags.deadline_flags) | (audited - kept) | ({"COMPUTE_ROUTING_CONFIG"} if routing_env_ignored() else set())
+    if dropped:
+        say("host exclusion ignored: the router places agent work in the work lane; --os darwin still asks for macOS")
+    caller = placement_caller or caller_source or ("release" if release_placement else "caller")
+    log_caller_placement(job_id, caller, flags.task, job_repo_key(root), ignored, kept, dry)
     inplace_job = dict(
-        lane="release" if release else job_queue_lane(dict(named_lane=named_lane, preland=preland, hotfix=hotfix)),
-        cmd=cmdstr, shell=shell, root=root if is_git else None, tree=root, os=os_filter,
-        needs=declared_requirements | ({"docker"} if "docker" in required_tools(cmdstr, cfg) or declared_kind in DOCKER_KINDS else set()),
-        task=declared_task, kind=declared_kind, land=land_lane, kit=local_agent_ci, job=job_id, cls=cls, gate_env=gate_env,
-        ignored=ignored, probe=probe_run)
+        lane=lane, cmd=cmdstr, shell=shell, root=root if is_git else None, tree=root, os=os_filter,
+        needs=flags.needs | ({"docker"} if "docker" in required_tools(cmdstr, cfg) or flags.kind in DOCKER_KINDS else set()),
+        task=flags.task, kind=flags.kind, land=land_lane, kit=local_agent_ci, job=job_id, cls=cls, gate_env=gate_env,
+        ignored=ignored, probe=flags.probe_run)
     inplace_options = sys.argv[1:len(sys.argv) - len(args)]
     if not dry:                     # an agent's own check runs in place here and never returns
         agent_inplace.enter(sys.modules[__name__], cfg, args, inplace_options, inplace_job)
         write_job_state("queued")
-    # The run history (read_history: up to 2 x 32 MB of logs) is parsed in a forked
-    # child that returns only the numbers below; the waiting client never holds it (a queued client kept ~170 MB of
-    # history objects for its whole wait: 79 queued clients held 8.25 GB on one host).
-    kind = resource_kind if resource_kind == "browser" else job_kind(args, shell, cmdstr, cls, cfg, forced_class)
+    # Parse history in a child so waiting clients retain only the estimates.
+    kind = resource_kind if resource_kind == "browser" else job_kind(args, shell, cmdstr, cls, cfg, flags.cls)
     inplace_reason = dry and agent_inplace.preview(sys.modules[__name__], cfg, args, inplace_options, inplace_job)
     if inplace_reason:              # `heavy where` answers what the real call does
         where_result(None, cls, kind, 0, "runs in place on %s: %s" % (AGENT_HOME_HOST, inplace_reason))
         return 0
     stage = stage_resources(cfg, dict(root=root, kind=kind, named_lane=named_lane, preland=preland, hotfix=hotfix))
-    plan = history_plan(resource_kind, task, cmdstr, cfg, root, is_git, cls, extra_env, explicit_suite,
+    plan = history_plan(resource_kind, task, cmdstr, cfg, root, is_git, cls, extra_env, flags.suite,
                         stage.get("cpu_ask"))
     cost, cost_source = Cost(*plan["cost"]), plan["cost_source"]
     reservation, reservation_source, reservation_samples = plan["reservation"], plan["reservation_source"], plan["reservation_samples"]
     peak_info, mem_signature = plan["peak_info"], plan["mem_signature"]
-    if quiet_hotfix and peak_info:
-        peak_info = dict(peak_info, timing_sensitive=True, tiny=False, short=False, short_kind=None)
     mem_ask_gb, mem_ask_source, mem_ask_samples = plan["mem_ask_gb"], plan["mem_ask_source"], plan["mem_ask_samples"]
     mem_fp_by_host = plan["mem_fp_by_host"]
-    for line in plan.get("notes") or ():
-        verbose_note(line)
+    if VERBOSE:
+        for line in plan.get("notes") or ():
+            say(line)
     tools = required_tools(cmdstr, cfg)
     browser_services = bool(services) and resource_kind == "browser"
     prof = e2e_profile(root, rel_cwd, args, cfg) if not local and not rr else None     # --remote-ref: no working files read
     if prof and pro_forced:
         raise SystemExit("[heavy] e2e profiles require a mini; --host pro is unavailable")
-    needs_docker = (bool(services) and not browser_services) or resource_kind == "docker/services" or "docker" in tools or declared_kind in DOCKER_KINDS or "docker" in declared_requirements
+    needs_docker = (bool(services) and not browser_services) or resource_kind == "docker/services" or "docker" in tools or flags.kind in DOCKER_KINDS or "docker" in flags.needs
     if browser_services and (local or pro_forced):
         raise SystemExit("[heavy] browser services require a mini; --local and --host pro are unavailable")
     if needs_docker and (local or pro_forced):
         raise SystemExit("[heavy] Docker jobs require a Docker mini; --local and --host pro are unavailable")
-    _REF_JOB["armed"] = bool(proof) and not dry          # from here on the job ends with a proof line
+    _REF_JOB["armed"] = bool(flags.proof) and not dry          # from here on the job ends with a proof line
     if not dry and not local:
         queue_start(job_id)
     if needs_docker or browser_services or prof:
-        if not any("docker" in machine.get("roles", ()) for machine in (cfg.get("machines") or {}).values()):
+        if not any("docker" in machine.get("roles", ()) for machine in fleet.section(cfg, "machines").values()):
             raise SystemExit("[heavy] no configured host can meet the Docker services requirement")
         cfg, docker_hosts = wait_docker_machines(cfg, dry)
         if not docker_hosts:
@@ -11551,7 +11147,7 @@ def _main():
                 tools.append("docker")
         if strict_host and forced_host:
             machines = {forced_host: machines[forced_host]}
-        cfg = dict(cfg, machines=machines, local_fallback=False, local_lane=dict(cfg.get("local_lane", {}), enabled=False), _narrowed=True,
+        cfg = dict(cfg, machines=machines, local_fallback=False, local_lane=dict(fleet.section(cfg, "local_lane"), enabled=False), _narrowed=True,
                    classes=narrow_classes(cfg["classes"], machines))
         if dry:
             print("eligible hosts: %s" % ", ".join(machines))
@@ -11563,19 +11159,18 @@ def _main():
            "strict_host": strict_host, "needs_docker": needs_docker,
            "os": os_filter}           # the declared --os / COMPUTE_OS (None = any)
     _GATE_JOB["node_pin"], node_requirement = node_need.job_node(
-        infer_capability_requirements(cmdstr, resource_kind, needs_docker, declared_requirements), root, cwd, None,
-        rr or (_REF_JOB.get("facts") if dry and ref is not None else None), ref_job_git, (cfg.get("install") or {}).get("node_cache_only"))
+        infer_capability_requirements(cmdstr, resource_kind, needs_docker, flags.needs), root, cwd, None,
+        rr or (_REF_JOB.get("facts") if dry and flags.ref is not None else None), ref_job_git, fleet.section(cfg, "install").get("node_cache_only"))
     _GATE_JOB["node_requirement"] = rec["node_requirement"] = node_requirement
     rec.update(project=job_project(root, cfg), job_id=os.environ.get(AGENT_ENV["task_id"]),
                worker=os.environ.get(AGENT_ENV["worker_id"]))
-    rec.update(root_job=_INFRA_ATTEMPT["root_job"], attempt=_INFRA_ATTEMPT["index"] + 1)
+    rec.update(root_job=_INFRA_ATTEMPT.root_job, attempt=_INFRA_ATTEMPT.index + 1)
     if browser_services:
         rec.update(services=services, services_host=service_host)
     family = rec["command_family"] = command_family(cmdstr)
     if reservation is not None:
         rec.update(reservation_cpus=reservation, cpu_reservation_source=reservation_source,
                    cpu_reservation_samples=reservation_samples)
-    rec.update(plan["cpu_mean"])
     if peak_info:
         rec.update(repo=peak_info["repo"], signature_family=peak_info["signature"]["family"],
                    signature_task_shape=peak_info["signature"]["task_shape"],
@@ -11583,21 +11178,18 @@ def _main():
                    peak_reservation_source=peak_info["source"], peak_reservation_samples=peak_info["samples"],
                    cpu_family_p90=peak_info.get("family_p90"),
                    tiny=peak_info["tiny"])
-    if quiet_hotfix:
-        rec["timing_sensitive"] = True
     rec["short"] = bool((peak_info or {}).get("short"))      # the short lane
     rec.update(mem_ask_gb=mem_ask_gb, mem_ask_source=mem_ask_source, mem_ask_samples=mem_ask_samples)   # the memory ask
     rec["node_heap_budget_gib"] = max(4, family_memory_gib(family) or 0, positive(mem_ask_gb) or 0)
     rec["short_kind"] = (peak_info or {}).get("short_kind")
-    # Snapshots and remote refs can have known seed origins while their learned
-    # peak signature is deliberately anonymous. Tag identity separately; retain
-    # the existing peak buckets and reservations.
+    # Snapshot and ref jobs can have a known origin but an anonymous peak signature.
     rec["signature_repo"] = rec.get("repo")
     rec["repo"] = rec.get("repo") or job_repo_key(root)
-    merge_batch = rerun.joins_batch(os.environ) and fleet_config.merge_batch_identity(cfg.get("merge_batch_rules") or (), named_lane, declared_task,
-                                                  rec["repo"], rr["commit"] if rr else None)
-    if merge_batch:
-        rec["merge_batch"] = merge_batch
+    if named_lane == "batch" and rerun.joins_batch(os.environ):
+        repo = rec["repo"] or (batch_tree_repo(root) if flags.suite else None)
+        if merge_batch := fleet_config.merge_batch_identity(cfg.get("merge_batch_rules") or (), named_lane, flags.task,
+                                                            repo, rr["commit"] if rr else None):
+            rec["merge_batch"] = _GATE_JOB["merge_batch"] = merge_batch
     rec.update(gate_identity(os.environ, cfg))
     if not dry:
         publish_queue_identity(rec)
@@ -11611,24 +11203,41 @@ def _main():
                  and job_queue_lane(dict(named_lane=named_lane, preland=preland, hotfix=hotfix, kind=kind)) == "work"
                  and (setup := caller_paths.setup_tool(args, shell))):
         return run_local(args, shell, "--local requested" if local else setup, rec, extra_env=extra_env) if not dry else (print("local") or 0)
+    if not dry and is_git and not rr and not commit_request and git_seed_common.is_partial_clone(root):
+        check_head = comparison_head or (_REF_JOB.get("facts") or {}).get("commit")
+        if not check_head:
+            resolved = ref_job_git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").stdout.strip()
+            check_head = resolved if re.fullmatch(r"[0-9a-f]{40}", resolved) else None
+        if check_head:
+            check_refs = git_bases or None
+            if not check_refs:
+                try:
+                    default_pair = default_job_git_revisions(root, cfg)
+                except RuntimeError:
+                    default_pair = None
+                if default_pair and default_pair[1]:
+                    check_refs = {"base": default_pair[1]}
+            try:
+                git_seed_common.check_partial_clone_objects(root, check_head, check_refs)
+            except NeverSyncRefused as refusal:
+                queue_stop()
+                return rr_refuse(rec, refusal, host=None, option="--git-base" if git_bases else "Git copy")
 
     if dry:
         cfg["queue_timeout_s"] = 0
     t_q = time.time()
     # A repo whose .gitattributes uses LFS needs git-lfs on the host (its tests fail on a host
     # without git-lfs); route it only to hosts whose probe reports git-lfs.
-    try:
+    with suppress(OSError):
         lfs_repo = rr["lfs"] if rr else root and os.path.isfile(os.path.join(root, ".gitattributes")) and "filter=lfs" in open(os.path.join(root, ".gitattributes")).read()
         lfs_cmd = re.search(r"\bgit[ -]lfs\b|\blfs\b", cmdstr) is not None or extra_env.get("HEAVY_NEEDS", "").find("git-lfs") >= 0
         if (lfs_repo or lfs_cmd) and "git-lfs" not in tools:
             tools.append("git-lfs")
-    except OSError:
-        pass
     want = job_cpus(cmdstr, cfg)
     # hard disk floor for forced jobs (not --services / docker): forced mini < disk.hard_floor_gb free -> the other
-    # mini if it has >= disk.min_free_gb, else unchanged; never the Pro from here. Probe errors = OK (fail open).
+    # mini if it has >= disk.min_free_gb, else unchanged; never the caller from here. Probe errors = OK (fail open).
     if forced_host and not strict_host and not needs_docker and forced_host in cfg["machines"] and not host_excluded(forced_host, cfg) and not re.search(r"\bdocker\b", cmdstr):
-        try:
+        with suppress(Exception):
             dc = disk_cfg(cfg)
             fg = mini_free_gb(forced_host, cfg) if dc.get("enabled", True) else None
             if fg is not None and fg < float(dc["hard_floor_gb"]):
@@ -11642,26 +11251,22 @@ def _main():
                         rec["disk_reroute"] = note
                         forced_host = o
                         break
-        except Exception:
-            pass
     os.makedirs(LOCAL_RUN, exist_ok=True)
     lr = os.path.join(LOCAL_RUN, job_id + ".json")
     if not dry:
         headroom_runtime.registrations(LOCAL_RUN, prune=True)
-    disk_profile = None if release or install_all else plan.get("mac_disk_profile")
+    disk_profile = None if release or flags.install_all else plan.get("mac_disk_profile")
     _GATE_JOB.update(job=job_id, project=rec['project'], kind=kind, resource_kind=resource_kind, needs_docker=needs_docker, shared_services=bool(services) and not browser_services, cmd=cmdstr[:2000], root=root, job_class=cls,
                      env_keys=sorted(extra_env), services=bool(services), os=os_filter, local_agent_ci=bool(local_agent_ci),
                      services_host=service_host, caller_origin=_CALLER_IDENTITY.get("caller_origin"),
-                     preland=preland, hotfix=hotfix, quiet_hotfix=quiet_hotfix,
+                     preland=preland, hotfix=hotfix,
                      command_family=rec.get("command_family"),
                      workload=rec["workload"], test_files=rec["test_files"],
                      memory_cost_source=cost_source["memory_gb"], memory_estimate_gb=cost.memory_gb, dry=dry,
                      need_gb=need_gb(kind, cfg), nested_parent=nested_parent, healthy_host=gate.healthy_host,
                      gate_wait_until=gate.wait_until,
                      mac_disk_allowance_gib=disk_profile["gib"] if disk_profile else None)
-    _RERUN_SEED.update(job=job_id, project=rec["project"], kind=declared_kind or kind, lane=job_queue_lane(_GATE_JOB), argv=list(args), options=inplace_options, cwd=os.getcwd(), task=declared_task, prog=prog, started=_RERUN_SEED.get("started") or positive(os.environ.get("HEAVY_REEXEC_QUEUED_AT")) or gate.invocation_at)
-    if merge_batch:
-        _GATE_JOB["merge_batch"] = merge_batch
+    _RERUN_SEED.update(job=job_id, project=rec["project"], kind=flags.kind or kind, lane=job_queue_lane(_GATE_JOB), argv=list(args), options=inplace_options, cwd=os.getcwd(), root=root, task=flags.task, prog=prog, started=_RERUN_SEED.get("started") or positive(os.environ.get("HEAVY_REEXEC_QUEUED_AT")) or gate.invocation_at)
     if stage:
         _GATE_JOB["stage_resources"] = stage
         if stage.get("mem_ask_gib") and mem_ask_gb < float(stage["mem_ask_gib"]):
@@ -11673,7 +11278,7 @@ def _main():
     if not dry:
         log_queue_identity(job_id, preland, hotfix)
     effective_gate = preland or (not lane_demoted and lane_job(cmdstr, extra_env))
-    pin_rule = strict_pin_rule_refusal(forced_host if strict_host and not quiet_hotfix else None, cfg)
+    pin_rule = strict_pin_rule_refusal(forced_host if strict_host else None, cfg)
     if pin_rule:
         # A strict pin to a host whose standing rule refuses this job never starts there;
         # say so at once (stderr) and, for a real run, end now with PIN_RULE_EXIT instead of waiting to a deadline
@@ -11682,13 +11287,11 @@ def _main():
             rec.update(host=None, exit=PIN_RULE_EXIT, warning="strict pin refused by rule: %s" % pin_rule)
             log_job(rec)
             return PIN_RULE_EXIT
-    try:        # which host's rule refused this job (the audit counts what keeps jobs off an overflow host)
-        refused = {h: host_job_refusal(h, cfg) for h in (cfg.get("machines") or {})}
+    with suppress(Exception):  # which host's rule refused this job (the audit counts what keeps jobs off an overflow host)
+        refused = {h: host_job_refusal(h, cfg) for h in fleet.section(cfg, "machines")}
         refused = {h: str(why)[:160] for h, why in refused.items() if why}
         if refused:
             rec["host_refusals"] = refused
-    except Exception:
-        pass
     rec["preland"] = preland
     if lane_demoted:
         rec["caller_mark"] = "preland"               # the mark that the named lane overrode
@@ -11696,30 +11299,28 @@ def _main():
         rec["release"] = True
     if rr:
         rec["tree"] = {"id": rr["tree"], "head": rr["tree"], "changed": 0}
-    elif is_git and not dry:
-        _GATE_JOB["tree"] = job_tree.Pending(root)        # read in log_job; git runs while the job queues
-    _GATE_JOB["infra_failed_hosts"] = _INFRA_ATTEMPT["failed_hosts"]
-    _GATE_JOB.update(avoid_hosts=sorted(h for h in avoid_hosts if h), **rerun_preference(os.environ))
+    elif _GATE_JOB["git_source_known"] and not dry:
+        _GATE_JOB["tree"] = job_tree.Pending(root, seed_marker(root))     # read in log_job; git runs while the job queues
+    _GATE_JOB["infra_failed_hosts"] = _INFRA_ATTEMPT.failed_hosts
+    _GATE_JOB.update(avoid_hosts=[] if dropped else sorted(h for h in flags.avoid_hosts if h), **rerun_preference(os.environ))
     if forced_host and forced_host in _GATE_JOB["avoid_hosts"]:
         raise SystemExit("[heavy] --host %s conflicts with --avoid-host %s" % (forced_host, forced_host))
     _GATE_JOB["mem_signature"] = mem_signature
     _OUTSIDE.clear()
     peak_admission.LEASE_HOSTS.update(outside_names())        # outside runs are no host's CPU history
-    if proof or rr or fleet_gate:
+    if flags.proof or rr or fleet_gate:
         cfg["local_fallback"] = False
     overflow_env = dict(os.environ, **extra_env)
     placement_job = dict(_GATE_JOB, repo_key=job_repo_key(root), lane=effective_gate, release=release)
-    git_sync_setting = extra_env.get("COMPUTE_GIT_SYNC", os.environ.get("COMPUTE_GIT_SYNC"))
     git_sync = git_sync_setting == "1" or (git_sync_setting is None and is_git and bool(re.search(r"\btest-skills\b", cmdstr)))
     # Heavy's own rules for an outside start, before any ask. Everything else (the OS, a browser proof, the Git
     # seed, Node, sizes, host-only capabilities, the command itself) is the plug's answer to the job's needs.
     blocked = (outside_refusal(cfg, placement_job, overflow_env)
-               or ("land_dry" if land_dry_policy.outside_blocked(task, cfg) else None)
+               or ("land_dry" if agent_placement.dry_kind(task, cfg) == "land_dry" else None)
                or ("fleet_gate" if fleet_gate else None)
                or ("strict_pin" if pro_forced else None)
                or ("services_or_profile" if services or prof or needs_docker else None)
-               or ("install_all_unsupported" if install_all else None)
-               or ("unsafe_pull" if any(os.path.isabs(p) or ".." in p.split("/") for p in pulls) else None))
+               or ("install_all_unsupported" if flags.install_all else None))
     _GATE_JOB["outside_trial"] = bool(placement_job.get("outside_trial"))
     if not blocked and not dry:
         env_check = passthrough_env(cfg, extra_env)
@@ -11731,21 +11332,18 @@ def _main():
     if blocked:
         rec[lk("blocked")] = blocked
         queue_note("outside eligibility job=%s denied: %s cmd=%s" % (job_id, blocked, cmdstr[:80]), {}, quiet=True)
-    needs_git_state = bool(git_bases or git_state_requested or git_sync or commit_request)
+    needs_git_state = bool(flags.git_state or git_sync or commit_request or (git_bases and (flags.ref is not None or re.search(r"\bgit\b", cmdstr))))
     ref_facts = _REF_JOB.get("facts") or {}
     pinned = rr["commit"] if rr else (ref_facts.get("commit") if ref_facts.get("ref") is not None else comparison_head)
     outside_commit = pinned if needs_git_state and not (commit_request or {}).get("refs") else None
-    try:
-        repo_slug = project_git.repo_slug(root)
-    except Exception:
-        repo_slug = None
+    repo_slug = project_git.repo_slug(root)
     _GATE_JOB.update(
         outside_ok=not blocked and not dry, outside_reason=blocked or ("dry" if dry else None),
         outside_overflow=bool(not blocked and overflow_requested(overflow_env, cls, forced_host, strict_host)),
-        outside_facts={"os": os_filter, "repo": repo_slug, "timing_sensitive": bool(quiet_hotfix),
+        outside_facts={"os": os_filter, "repo": repo_slug,
                        "git": "commit" if rr or outside_commit else "full" if needs_git_state else "none",
-                       "commit": (rr["commit"] if rr else None) or outside_commit})
-    _GATE_JOB["suite"] = rec["suite"] = explicit_suite or suite_command(cmdstr, cfg)
+                       "commit": rr["commit"] if rr else outside_commit})
+    _GATE_JOB["suite"] = rec["suite"] = flags.suite or suite_command(cmdstr, cfg)
     _GATE_JOB["strict_pin"] = bool(strict_host and forced_host)
     try:
         _GATE_JOB["seedable"] = bool(rr) or (bool(root) and seedable(root, cfg))     # mirror copy-ins need no slot
@@ -11755,34 +11353,28 @@ def _main():
     # --remote-ref: no file list at all, so the copy is small and the index is not read.
     # `heavy where` copies nothing, so it keeps only the cheap tree bound. The full file list cost
     # ~1.1-1.7 s of caller CPU per call on a folder with 20,000 cache files and gave the same answer.
-    _GATE_JOB["small_copy"] = bool(rr) or (extra_env.get("COMPUTE_GIT_SYNC", os.environ.get("COMPUTE_GIT_SYNC")) != "1"
-                                           and (small_copy_tree(root) if dry else small_copy_preflight(root, cfg, is_git, cwd, cmdstr)))
+    _GATE_JOB["small_copy"] = bool(rr) or (git_sync_setting != "1" and (small_copy_tree(root) if dry else small_copy_preflight(root, cfg, is_git, cwd, cmdstr)))
     try:
-        requirements = infer_capability_requirements(cmdstr, resource_kind, needs_docker, declared_requirements)
+        requirements = infer_capability_requirements(cmdstr, resource_kind, needs_docker, flags.needs)
         _GATE_JOB["requirements"] = rec["requirements"] = sorted(requirements)
-        _GATE_JOB["capabilities"] = [] if probe_run else required_capabilities(root, cls, cfg, requirements, cmdstr)
+        _GATE_JOB["capabilities"] = [] if flags.probe_run else required_capabilities(root, cls, cfg, requirements, cmdstr)
     except Exception:
         _GATE_JOB["capabilities"] = []
     rec["capabilities"] = _GATE_JOB["capabilities"] or None
     _GATE_JOB.pop("reservation_cpus", None)
     if reservation is not None:
         _GATE_JOB["reservation_cpus"] = reservation
-    _GATE_JOB["cpu_mean"] = rec["cpu_mean"]
-    _GATE_JOB["peak"] = dict(peak_info or {}, timing_sensitive=True) if quiet_hotfix else peak_info
-    _GATE_JOB["mem_gb"] = mem_ask_gb              # ciq_client sends it as the item's mem_gb
-    _GATE_JOB["mem_fp_by_host"] = mem_fp_by_host  # {host or "*": footprint ask} for CIQ memory admission
-    _GATE_JOB.update(task=task, part=fleet_config.part_cap_facts(cfg, str(task or ""), str(os.environ.get("COMPUTE_LANE") or "").strip()))
-    _GATE_JOB['admission_class'] = queue_admission_class(_GATE_JOB, cfg, dict(os.environ, **extra_env))
-    _GATE_JOB['unit_batch_lane'] = job_queue_lane(_GATE_JOB)
-    _GATE_JOB['unit_batch_protocol'] = extra_env.get('HEAVY_UNIT_BATCH_ADMISSION')
-    _GATE_JOB['unit_batch_max_workers'] = extra_env.get('HEAVY_UNIT_BATCH_MAX_WORKERS')
-    _GATE_JOB['unit_batch_queued_at'] = float(os.environ.get('HEAVY_REEXEC_QUEUED_AT') or t_q)
+    peak_ages = plan.get("mem_peak_by_host") or {}
+    _GATE_JOB.update(peak=peak_info,
+                     mem_gb=mem_ask_gb, mem_fp_by_host=mem_fp_by_host, task=task,   # CIQ's memory ask: {host or "*": GB}
+                     part=fleet_config.part_cap_facts(cfg, str(task or ""), str(os.environ.get("COMPUTE_LANE") or "").strip()))
+    _GATE_JOB.update(admission_class=queue_admission_class(_GATE_JOB, cfg, dict(os.environ, **extra_env)),
+                     unit_batch_lane=job_queue_lane(_GATE_JOB), unit_batch_protocol=extra_env.get('HEAVY_UNIT_BATCH_ADMISSION'),
+                     unit_batch_max_workers=extra_env.get('HEAVY_UNIT_BATCH_MAX_WORKERS'),
+                     unit_batch_queued_at=float(os.environ.get('HEAVY_REEXEC_QUEUED_AT') or t_q),
+                     cpu_early=plan.get("cpu_early"), cpu_early_by_host=plan.get("cpu_early_by_host"), mem_peak_by_host=peak_ages,
+                     mem_peak_s=peak_ages.get("*"), memory_floor_gb=plan.get('memory_floor_gb', 0.0))
     _GATE_JOB.pop('unit_batch_admission', None)
-    _GATE_JOB["cpu_early"] = plan.get("cpu_early")
-    _GATE_JOB["cpu_early_by_host"] = plan.get("cpu_early_by_host")
-    _GATE_JOB["mem_peak_by_host"] = plan.get("mem_peak_by_host") or {}
-    _GATE_JOB["mem_peak_s"] = _GATE_JOB["mem_peak_by_host"].get("*")
-    _GATE_JOB['memory_floor_gb'] = plan.get('memory_floor_gb', 0.0)
     _GATE_JOB.pop("startup_cpus", None)
     focused = resource_kind in ("typecheck", "lint") or re.search(r"[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?\b", cmdstr)
     if kind == "heavy" and cost.duration_s >= 600 and cost_source["duration_s"] != "kind-default" and not focused:
@@ -11795,8 +11387,7 @@ def _main():
                "job": job_id, "class": cls, "resource_kind": resource_kind,
                "task": task, "request": identity(task, cmdstr), "suite": rec["suite"], "preland": preland,
                "queue_lane": mac_overflow_lane(_GATE_JOB)}
-    _GATE_JOB["task"] = task
-    if _GATE_JOB.get("lane"):
+    if _GATE_JOB.lane:
         lr_info["lane"] = True
     if release:
         lr_info["release"] = True
@@ -11806,51 +11397,46 @@ def _main():
     if peak_info:
         lr_info.update(peak_reservation_cpus=peak_info["cpus"], peak_reservation_source=peak_info["source"],
                        tiny=peak_info["tiny"])
-    if quiet_hotfix:
-        lr_info["timing_sensitive"] = True
     lr_info["short"] = _GATE_JOB["short"] = bool((peak_info or {}).get("short"))
     lr_info["pro_cpus"] = pro_job_cpus(kind, want)      # what this job would count against pro.max_cpus
-    reserve = None if dry else (lambda h, c: try_reserve(h, cfg, lr, dict(lr_info, cpus=c),
-                                                        start_record=rec if quiet_hotfix else None))
-    # Pro admission (routing.json "local_lane"): quick jobs right away, other jobs as overflow.
-    # Docker jobs and strict mini pins cannot use the Pro.
+    reserve = None if dry else (lambda h, c: try_reserve(h, cfg, lr, dict(lr_info, cpus=c)))
+    # caller admission (routing.json "local_lane"): quick jobs right away, other jobs as overflow.
+    # Docker jobs and strict mini pins cannot use the caller.
+    def no_pro(reason, show=False):
+        rec["pro_blocked"] = reason
+        if show and dry and VERBOSE:
+            print("not Pro: %s" % reason)
+
     pro_try = None
-    if not fleet_gate and not quiet_hotfix and not ego_lite and not needs_docker and not browser_services and not prof and not (strict_host and forced_host):
+    if not fleet_gate and not needs_headed_session and not needs_docker and not browser_services and not prof and not (strict_host and forced_host):
         pro_try = (lambda: (False, "pro: not used for this job") if pro_refused(cfg, extra_env) else pro_admit(kind, cfg, tools)) if dry else (lambda: (False, "pro: not used for this job") if pro_refused(cfg, extra_env) else pro_admit(kind, cfg, tools, lr, lr_info))
     if cls == "browser" and not pro_forced:
         pro_try = None
-    if rr:                                               # the Pro copy is an rsync of the work tree
-        pro_try = None
-        rec["pro_blocked"] = "--remote-ref runs on a mini or an outside runner"
+    if rr:                                               # the caller copy is an rsync of the work tree
+        pro_try = no_pro("--remote-ref runs on a mini or an outside runner")
     if pro_refused(cfg, extra_env):
-        pro_try = None
-        rec["pro_blocked"] = "set COMPUTE_PRO_OK=1 to allow"
-    if LOCAL_HOST in _INFRA_ATTEMPT["failed_hosts"] or (
-            _INFRA_ATTEMPT.get("ssh_retry") and caller_name(cfg) in _INFRA_ATTEMPT["failed_hosts"]):
+        pro_try = no_pro("set COMPUTE_PRO_OK=1 to allow")
+    if LOCAL_HOST in _INFRA_ATTEMPT.failed_hosts or (
+            _INFRA_ATTEMPT.ssh_retry and caller_name(cfg) in _INFRA_ATTEMPT.failed_hosts):
         pro_try = None
     # COMPUTE_PRO_OK=0 is an explicit opt-out for every kind (quick, auto-allow, forced
-    # fallback, disk-gate overflow and the temporary Pro host alike). If only "1" were read, an auto-allowed
-    # vitest/eslint/tsc job with COMPUTE_PRO_OK=0 would still take the Pro.
-    if pro_try and pro_opt_out(extra_env):
-        pro_try = None
-        rec["pro_blocked"] = "COMPUTE_PRO_OK=0 (caller opted out)"
-        if dry and VERBOSE:
-            print("not Pro: %s" % rec["pro_blocked"])
+    # fallback, disk-gate overflow and the temporary caller host alike). If only "1" were read, an auto-allowed
+    # vitest/eslint/tsc job with COMPUTE_PRO_OK=0 would still take the caller.
+    if pro_try and str(extra_env.get("COMPUTE_PRO_OK", os.environ.get("COMPUTE_PRO_OK"))).strip() == "0":
+        pro_try = no_pro("COMPUTE_PRO_OK=0 (caller opted out)", show=True)
     if pro_try and kind == "browser":
         rec["pro_blocked"] = pro_browser_refusal(cmdstr, cfg)
-        if not is_git or install_all:
+        if not is_git or flags.install_all:
             rec["pro_blocked"] = "browser jobs require a Git Pro copy"
         if rec["pro_blocked"]:
-            pro_try = None
-            if dry and VERBOSE:
-                print("not Pro: %s" % rec["pro_blocked"])
+            pro_try = no_pro(rec["pro_blocked"], show=True)
     if pro_try and kind in ("medium", "heavy"):
         _pc = pro_cfg(cfg)
         _opt = os.environ.get("COMPUTE_PRO_OK") == "1" or extra_env.get("COMPUTE_PRO_OK") == "1"
         _ref = next((p for p in (_pc.get("refuse_patterns") or []) if re.search(p, cmdstr)), None)
         rec["pro_opt_in"] = _opt
         # Host-agnostic checks (pro.auto_allow.patterns: vitest/eslint/
-        # tsc) may take the Pro without COMPUTE_PRO_OK once they have waited auto_allow.min_wait_s for a mini;
+        # tsc) may take the caller without COMPUTE_PRO_OK once they have waited auto_allow.min_wait_s for a mini;
         # deny_patterns (browser/Playwright/docker), refuse_patterns and --services jobs never do.
         _aa = _pc.get("auto_allow") or {}
         _auto = bool(not _opt and _aa.get("enabled") and not services
@@ -11863,23 +11449,17 @@ def _main():
                 if time.time() - _aa_t0 < _aa_min:
                     return False, "auto-allow after %ds mini wait" % _aa_min
                 return _o()
-        _copy_job = bool(pro_copies_cfg(cfg).get("enabled") and is_git and not install_all and NODE_JOB_RX.search(cmdstr))
+        _copy_job = bool(pro_copies_cfg(cfg).get("enabled") and is_git and not flags.install_all and NODE_JOB_RX.search(cmdstr))
         _in_place_block = (not _copy_job and not _opt and not _auto
                            and not _pc.get("require_opt_in", True))
         if _ref or (_pc.get("require_opt_in", True) and not _opt and not _auto) or _in_place_block:
-            pro_try = None
-            rec["pro_blocked"] = (("refuse pattern %s" % _ref) if _ref else
-                                  "no COMPUTE_PRO_OK=1 (in-place Pro run)" if _in_place_block else "no COMPUTE_PRO_OK=1")
-            if dry and VERBOSE:
-                print("not Pro: %s" % rec["pro_blocked"])
+            pro_try = no_pro(("refuse pattern %s" % _ref) if _ref else "no COMPUTE_PRO_OK=1 (in-place Pro run)"
+                             if _in_place_block else "no COMPUTE_PRO_OK=1", show=True)
     if pro_try and kind == "heavy":
         cap = pro_cfg(cfg).get("safety_cap_s")
         if cap and cost.duration_s > float(cap):
-            pro_try = None
-            rec["pro_blocked"] = "estimated duration %.1fs exceeds Pro safety cap %ss" % (cost.duration_s, cap)
-            if dry and VERBOSE:
-                print("not Pro: %s" % rec["pro_blocked"])
-    pro_copy_candidate = (pro_try and pro_copies_cfg(cfg).get("enabled") and is_git and not install_all
+            pro_try = no_pro("estimated duration %.1fs exceeds Pro safety cap %ss" % (cost.duration_s, cap), show=True)
+    pro_copy_candidate = (pro_try and pro_copies_cfg(cfg).get("enabled") and is_git and not flags.install_all
                           and (kind == "browser" or NODE_JOB_RX.search(cmdstr)))
     if pro_copy_candidate:
         def check_pro_copy():
@@ -11913,16 +11493,12 @@ def _main():
                 return False, reason
             return admit()
     if pro_try and not pro_copy_candidate and (missing := caller_paths.missing_node_modules(cmdstr, cwd, root)):
-        pro_try = None
-        rec["pro_blocked"] = "missing on Pro: %s" % missing[:120]
-        if dry and VERBOSE:
-            print("not Pro: %s" % rec["pro_blocked"])
+        pro_try = no_pro("missing on Pro: %s" % missing[:120], show=True)
     if pro_try and git_bases and not pro_copy_candidate:
-        pro_try, rec["pro_blocked"] = None, "--git-base needs a managed copy"
-    if proof and pro_try:
-        pro_try = None
-        rec["pro_blocked"] = "--proof runs on a mini or an outside runner"
-    if not quiet_hotfix and not pro_forced and not pro_try and not outside_possible():
+        pro_try = no_pro("--git-base needs a managed copy")
+    if flags.proof and pro_try:
+        pro_try = no_pro("--proof runs on a mini or an outside runner")
+    if not pro_forced and not pro_try and not outside_possible():
         missing = configured_requirement_failure(cfg, os_filter, "browser" if cls == "browser" else None)
         if missing:
             raise SystemExit("[heavy] " + missing)
@@ -11942,26 +11518,19 @@ def _main():
                 queue_note("%s: %s; waiting" % (LOCAL_HOST, why), qstate)
                 queue_sleep(5)
         else:
-            if quiet_hotfix and not dry:
-                queue_as_whole_host()
             host, why, cpus = pick_measured(cls, cfg, forced_host, want, tools, reserve, kind, pro_try,
                                              strict_host=strict_host)
         return host, why, cpus
     try:
         host, why, cpus, wt_name = storage_ready(select_host, cfg, root, job_id, lr, lr_info, dry)
     except BaseException:
-        try:
+        with suppress(OSError):
             os.unlink(lr)                      # interrupted while queued: give the slot back
-        except OSError:
-            pass
         raise
     queue_stop()
     lane_mark(False)
     rec["placement_reason"] = why
-    if _INFRA_ATTEMPT.get("slow_host_retried"):
-        rec["retry_placement"] = "mac"
-        rec["retry_of"] = (_INFRA_ATTEMPT.get("last_failure") or {}).get("job")
-    if ssh_retry := _INFRA_ATTEMPT.get("ssh_retry"):
+    if ssh_retry := _INFRA_ATTEMPT.ssh_retry:
         rec.update(retry_placement="other_host", retry_of=ssh_retry["job"], ssh_retry=ssh_retry)
     queued = time.time() - t_q
     rec["queued_s"] = round(queued, 2)
@@ -11983,14 +11552,14 @@ def _main():
             rec["burst"] = burst or None
         print("busy%%: %s%s" % (", ".join("%s %s" % (k, "down" if v is None else "%.0f" % v) for k, v in (rec.get("busy") or {}).items()),
                                 ("  burst +%s" % rec["burst"]) if rec.get("burst") else ""))
-        where_result(host, cls, kind, cpus, why, (_GATE_JOB or {}).get("refusals"), cfg=cfg,
+        where_result(host, cls, kind, cpus, why, _GATE_JOB.get("refusals"), cfg=cfg,
                      strict_pin=forced_host if strict_host else None)
-        if hold_s is not None:
-            grant_create(host, cpus, lr_info, hold_s, cfg)
+        if flags.hold is not None:
+            grant_create(host, cpus, lr_info, flags.hold, cfg)
         return 0
     if host is None and pro_forced:
         warn("--host pro: %s" % why)
-        rec.update(host=None, exit=98, warning=why)
+        rec.update(host=None, exit=98, warning=why, attempt_class="infra")
         log_job(rec)
         return 98
     def run_on_pro_local(why):                   # admitted by pro_admit (running/<job>.json host "pro", no_kill: renice_watch exempts it)
@@ -12001,21 +11570,19 @@ def _main():
             return run_local(args, shell, "%s %s job (%s)" % (LOCAL_HOST, kind, why), rec, nice=int(pc.get("nice", 10)), host=LOCAL_HOST,
                              cap_s=pc.get("safety_cap_s") or None, extra_env=extra_env, loud=kind != "quick")
         finally:
-            try:
+            with suppress(OSError):
                 os.unlink(lr)
-            except OSError:
-                pass
 
     def run_without_host(why):
         if (status := finish_failed_placement(rec, why, lr)) is not None:
             return status
         if (local_fallback_on(cfg) and not forced_host
-                and not _GATE_JOB.get("merge_batch_managed") and not node_requirement and "gui_session" not in job_capabilities(_GATE_JOB, sys.platform)
-                and not pro_refused(cfg, extra_env) and resource_kind != "browser" and not _GATE_JOB.get("no_host_fail")):
+                and not _GATE_JOB.merge_batch_managed and not node_requirement and "gui_session" not in job_capabilities(_GATE_JOB, sys.platform)
+                and not pro_refused(cfg, extra_env) and resource_kind != "browser" and not _GATE_JOB.no_host_fail):
             rec["to_exec_s"] = round(time.time() - t_q, 2)
             return run_local(args, shell, why, rec, extra_env=extra_env)
         warn(why)
-        rec.update(host=None, exit=98, warning=why)   # full reason
+        rec.update(host=None, exit=98, warning=why, attempt_class="infra")   # full reason
         log_job(rec)
         return 98
 
@@ -12027,7 +11594,7 @@ def _main():
             info = dict(lr_info, host=LOCAL_HOST, no_kill=True, start=time.time())
         return max(1, int(want[0])), claim_wt(root, LOCAL_HOST, lr, dict(info, cpus=0), fixed=overlay_wt_name(job_id) if git_bases else None)
 
-    if host == LOCAL_HOST and rec.get("pro_copy"):         # router-owned Pro copy (mini path below)
+    if host == LOCAL_HOST and rec.get("pro_copy"):         # router-owned caller copy (mini path below)
         cpus, wt_name = claim_pro_copy(why)
     elif host == LOCAL_HOST:
         return run_on_pro_local(why)
@@ -12037,20 +11604,20 @@ def _main():
     def run_outside(why, cpus):
         return outside_run(dict(
             rec=rec, cfg=cfg, job_id=job_id, lr=lr, lr_info=lr_info, root=root, cwd=cwd, cmdstr=cmdstr, args=args, shell=shell,
-            is_git=is_git, rr=rr, extra_env=extra_env, pulls=pulls, pull_changed=pull_changed, rel_cwd=rel_cwd, cls=cls,
+            is_git=is_git, rr=rr, extra_env=extra_env, pulls=pulls, pull_changed=flags.pull_changed, rel_cwd=rel_cwd, cls=cls,
             t_q=t_q, queued=queued, single_attempt=single_attempt, git_commit=outside_commit, git_refs=git_bases,
-            strict_copyback=strict_copyback, default_node=cfg.get("install", {}).get("default_node", "22"),
+            strict_copyback=strict_copyback, default_node=fleet.section(cfg, "install").get("default_node", "22"),
             expected_s=cost.duration_s if cost_source.get("duration_s") != "kind-default" else None), why, cpus)
 
     if outside_host(host):
         return run_outside(why, cpus)
     be = ProCopyBackend(cfg) if host == LOCAL_HOST else _GATE_JOB["copy_reservation"][0]
-    be.git_state_requested = git_state_requested
+    be.git_state_requested = flags.git_state
     lr_info["cpus"] = cpus
     if wt_name is None:
         registered = dict(lr_info, disk_need_gb=candidate_disk_need(host, cfg, job_disk_need(cfg)))
         wt_name = claim_wt(root, host, lr, registered)
-    disk_f0 = job_disk_free(host, cfg) if host != LOCAL_HOST else _pro_free_gb()
+    disk_f0 = job_disk_free(host, cfg, vars(be).pop("reserve_reply", None)) if host != LOCAL_HOST else _pro_free_gb()
     t0 = time.time()
     try:
         pinned_git = None
@@ -12065,7 +11632,7 @@ def _main():
             be.refresh_job_copy_policy(root, rr, _REF_JOB.get("facts"))
             commit_request = be.commit_git
             default_git = (default_job_git_revisions(root, cfg)
-                           if is_git and not (rr or ref is not None or git_bases or git_sync or commit_request)
+                           if is_git and not (rr or flags.ref is not None or git_bases or git_sync or commit_request)
                            else None)
             copy_started = time.monotonic()
             if isinstance(be, SSHBackend):
@@ -12084,7 +11651,7 @@ def _main():
                 facts = _REF_JOB.get("facts") or {}
                 pinned_head = facts.get("commit") if facts.get("ref") is not None else comparison_head
                 pinned_copy = pinned_head is not None and (git_bases or _GATE_JOB.get("overlay"))
-                be.git_sync = git_sync and not (git_state_requested or be.commit_git or pinned_copy)
+                be.git_sync = git_sync and not (flags.git_state or be.commit_git or pinned_copy)
                 seed_arg = seed_src
                 if hasattr(be, "preseed"):
                     be.preseed(root, files, wt_name, seed_src)      # outside the copy-in slot (mini-local clone)
@@ -12124,10 +11691,13 @@ def _main():
                 lane_mark(False)
                 release_copy_reservation()
                 if isinstance(e, CopyInSourceMissing):
-                    rec.update(host=host, exit=98, reason="copy-in source missing", warning="copy-in source disappeared before execution")
+                    summary = ("copy-in source disappeared before execution (%s); "
+                               "keep the source folder until heavy finishes, or run with --ref" % root)
+                    rec.update(host=host, exit=98, reason=summary[:500], warning="copy-in source disappeared before execution",
+                               attempt_class="infra", proof_reason="heavy_exit_98")
                     log_job(rec)
                     queue_note("copy-in source missing job=%s host=%s; failed without retry" % (job_id, host), {})
-                    warn("copy-in source disappeared; the job cannot start (job %s)" % job_id)
+                    warn("%s (job %s)" % (summary, job_id))
                     return 98
                 # A failed copy-in is a transport problem on that mini, not a verdict on the job. Strict pins and
                 # headroom placement still fail here; every other job releases the host, marks it down for
@@ -12139,19 +11709,17 @@ def _main():
                 # execution is retryable like a slot wait: no strike count, no exit 98, strict pins included (the
                 # pin keeps waiting for its host). Only transport failures (host marked down) count toward
                 # sync.max_hosts, and a hard pin re-queues on those too (its --deadline, if any, ends the wait).
-                # The re-pick may land on ANY resource (other mini, Pro, an outside runner) and skips the host that just held us.
+                # The re-pick may land on ANY resource (other mini, caller, an outside runner) and skips the host that just held us.
                 slot_wait = isinstance(e, SlotWaitTimeout)
                 io_only = slot_wait or re.search(r"failed \((?:30|23|24)\)|timed out", str(e)) is not None
                 hard_pin = bool(forced_host) and (strict_host or needs_docker)
+                if not slot_wait and not hard_pin:
+                    copyin_avoid_host(host, cfg, e)
                 if slot_wait:
                     waits = rec.setdefault("slot_waits", [])
                     waits.append({"host": host, "t": round(time.time(), 1)})
                     queue_note("copy-in slot wait job=%s host=%s released after timeout (%d so far); back in the queue" %
                                (job_id, host, len(waits)), {})
-                if not slot_wait and not hard_pin:
-                    copyin_avoid_host(host, cfg, e)
-                if slot_wait:
-                    pass
                 elif io_only:
                     waits = rec.setdefault("sync_io_retries", [])
                     waits.append({"host": host, "error": str(e)[-200:], "t": round(time.time(), 1)})
@@ -12160,20 +11728,16 @@ def _main():
                 else:
                     failed = rec.setdefault("sync_failed", [])
                     failed.append({"host": host, "error": str(e)[-300:]})
-                    if not hard_pin and os.environ.get(outside_env("REQUEUE")) != "1" and len({f["host"] for f in failed}) >= int(cfg.get("sync", {}).get("max_hosts", 3)):
-                        rec.update(host=host, exit=98, reason=why, warning="sync failed before execution")
+                    if not hard_pin and os.environ.get(outside_env("REQUEUE")) != "1" and len({f["host"] for f in failed}) >= int(fleet.section(cfg, "sync").get("max_hosts", 3)):
+                        tried = len({f["host"] for f in failed})
+                        cause = " ".join(str(e).split())[-240:] or "copy-in error"
+                        summary = ("sync failed before execution on %d host(s) (%s); "
+                                   "check host SSH/disk or local repository state and retry" % (tried, cause))
+                        rec.update(host=host, exit=98, reason=summary[:500], warning="sync failed before execution",
+                                   attempt_class="infra", proof_reason="heavy_exit_98")
                         log_job(rec)
-                        warn("%s (host selected; sync failed before execution on %d hosts)" % (e, len({f["host"] for f in failed})))
+                        warn("%s (job %s)" % (summary, job_id))
                         return 98
-                # A timing-sensitive job gives its whole-host slot back at once and has at most
-                # TIMING_COPYIN_MAX_FAILS copy-in failures in all (any cause), then ends with the infra exit code.
-                if (_GATE_JOB.get("peak") or {}).get("timing_sensitive") and timing_copyin_failed(rec, host, e):
-                    count = len(rec["timing_copyin_failures"])
-                    rec.update(host=host, exit=98, reason=why, warning="copy-in failed %d times (timing-sensitive job)" % count)
-                    log_job(rec)
-                    queue_note("copy-in failed job=%s %d times (timing-sensitive); exit 98" % (job_id, count), {})
-                    warn("%s (copy-in failed %d times for this timing-sensitive job; it ends here)" % (e, count))
-                    return 98
                 if slot_wait:
                     warn("%s; host choice released, back in the shared queue (not a failure)" % e)
                 elif io_only:
@@ -12181,7 +11745,7 @@ def _main():
                 else:
                     mark_down(host, cfg)
                     warn("%s; %s marked down for %ss, back in the queue" % (e, host, cfg.get("down_cache_s", 30)))
-                write_json_atomic(lr, lr_info)                     # give the slot back; keep the queue registration
+                io_state.write_json(lr, lr_info)                     # give the slot back; keep the queue registration
                 queue_start(job_id)
                 held_host = host
                 def repick(avoid=() if hard_pin else (held_host,)):
@@ -12206,7 +11770,7 @@ def _main():
                     be = ProCopyBackend(cfg)
                 else:
                     be = _GATE_JOB["copy_reservation"][0]
-                be.git_state_requested = git_state_requested
+                be.git_state_requested = flags.git_state
                 lr_info["cpus"] = cpus
                 disk_f0 = job_disk_free(host, cfg) if host != LOCAL_HOST else _pro_free_gb()
         copy_setup_s = time.monotonic() - copy_started
@@ -12234,7 +11798,7 @@ def _main():
                 warn("--no-install ignored for this job: the copy has no usable node_modules")
                 no_install = False
         manifest = b"" if rr else build_manifest(root, files)      # no manifest, so the runner makes no .git
-        inst = cfg.get("install", {})
+        inst = fleet.section(cfg, "install")
         refresh_git_identity(cfg, extra_env, legacy_git_identity, fresh=False)
         env_out = passthrough_env(cfg, extra_env)
         if "HEAVY_GIT_STATE" not in extra_env:
@@ -12262,13 +11826,13 @@ def _main():
             rec["staging_fallback"] = "staging budget unavailable"
         if env_paths:
             say("rewrote Pro paths in env for the mini: %s" % ", ".join(sorted(env_paths)))
-        header = {"job_id": job_id, "host_name": host, "cpus": cpus, "env_paths": env_paths, "env_output_pulls": bool(env_pulls), "pull_changed": pull_changed, "proof_pulls": pulls, "wt_name": wt_name, "rel_cwd": rel_cwd, "worktree": root, "argv": args, "shell": shell,
+        header = {"job_id": job_id, "host_name": host, "cpus": cpus, "env_paths": env_paths, "env_output_pulls": bool(env_pulls), "pull_changed": flags.pull_changed, "proof_pulls": pulls, "wt_name": wt_name, "rel_cwd": rel_cwd, "worktree": root, "argv": args, "shell": shell,
                   "owner_host": caller_name(cfg),   # cleanup on another caller host leaves this copy alone
                   "node_requirement": node_requirement,
                   "dependency_project": job_repo_key(root) if host != LOCAL_HOST else None,
                   "copy_busy": cfg.get("copy_busy"),   # "copy busy" ends ended jobs' holders and has a bound
                   "job_containment": cfg.get("job_containment"),
-                  "overlay": _GATE_JOB.get("overlay") if str(wt_name or "").startswith("ovl-") else None,   # per-job overlay copy
+                  "overlay": _GATE_JOB.overlay_for(wt_name),   # per-job overlay copy
                   "seed_generated_dirs": SEED_GENERATED_DIRS,
                   "suite": rec["suite"],
                   "preland": preland,
@@ -12281,11 +11845,11 @@ def _main():
                   "sys_path": cfg["machines"].get(host, {}).get("sys_path"),   # per-host job PATH (e.g. without /opt/homebrew when it lives on an unreliable drive)
                   "class": cls, "env": env_out, "targets": install_targets(args, rel_cwd) + dep_extra,
                   "install_always": inst.get("always", []), "install_cmd": inst.get("cmd", ["npm", "ci"]),
-                  "install_all": install_all, "install_also": inst.get("also", {}), "post_install": inst.get("post", {}), "no_install": no_install,
+                  "install_all": flags.install_all, "install_also": inst.get("also", {}), "post_install": inst.get("post", {}), "no_install": no_install,
                   "services": [] if browser_services else services,
                   "services_cfg": {k: cfg["services"][k] for k in services},
                   # A Linux host labels and removes the job's docker resources (not the local agent's
-                  # runner containers: their own control.sh/cleanup.sh own them)
+                  # runner containers: the external runner manages them)
                   "docker_job": bool(needs_docker) and not local_agent_ci,
                   "docker_start": machine_docker_start(host, cfg)}
         if cfg["machines"].get(host, {}).get("storage_budget"):
@@ -12306,7 +11870,7 @@ def _main():
             header["commit_git"] = pinned_git
         elif commit_request:
             header["commit_git"] = commit_request
-        if git_state_requested and not header.get("commit_git"):
+        if flags.git_state and not header.get("commit_git"):
             if not (getattr(be, "last_git_seed", None) or {}).get("hit"):
                 return rr_refuse(rec, RemoteRefRefused("git_state_unavailable", "no verified Git seed"), host, option="--git-state")
             header["git_state"] = {"commit": rr["commit"] if rr else _REF_JOB["facts"]["commit"]}
@@ -12317,7 +11881,6 @@ def _main():
             header["memory_guard_warning_policy"] = {key: MEMORY_GUARD[key] for key in (
                 "warning_block_free_pct", "max_swapout_pages_per_min", "max_swap_pages_per_min", "max_swap_used_gb",
                 "min_swap_free_gb")}
-        if host != LOCAL_HOST:
             header["hung_job"] = hung_job_cfg(cfg)
         if reservation is not None:
             header.update(reservation_cpus=reservation,
@@ -12325,10 +11888,9 @@ def _main():
                           resource_kind=resource_kind, task=task)
         if _GATE_JOB.get("mem_gb") is not None:
             header["mem_ask_gb"] = _GATE_JOB.get("mem_gb")      # the running record carries the memory ask
-            fp = (_GATE_JOB.get("mem_fp_by_host") or {})
-            header["mem_fp_gb"] = fp.get(host) or fp.get("*")
+            header["mem_fp_gb"] = _GATE_JOB.for_host("mem_fp_by_host", host)
         header["cpu_family_p90"] = (peak_info or {}).get("family_p90")
-        header["mem_peak_s"] = host_memory_peak_age(_GATE_JOB, host)
+        header["mem_peak_s"] = _GATE_JOB.for_host("mem_peak_by_host", host)
         if peak_info and host != LOCAL_HOST:
             header["peak_reservation_cpus"] = peak_info["cpus"]
             if peak_info.get("enforced"):
@@ -12339,16 +11901,18 @@ def _main():
                     capped_argv, capped_env, cap_notes = peak_admission.apply_runner_caps(
                         args, shell, cmdstr, env_out, peak_info["cpus"], host_cores,
                         repo=peak_info.get("repo"), host=host, mem_gb=machine.get("mem_gb"),
-                        gate=land_dry_policy.runner_gate_mode({"task": task}, cfg,
-                            gate=bool(_GATE_JOB.get("preland") or _GATE_JOB.get("lane") or str(os.environ.get("COMPUTE_LANE") or "").strip().lower() in EXEMPT_NAMED_LANES)))
+                        gate=bool(_GATE_JOB.preland or _GATE_JOB.lane or str(os.environ.get("COMPUTE_LANE") or "").strip().lower() in EXEMPT_NAMED_LANES)
+                        or agent_placement.dry_kind(task, cfg) != "plain")
                     if cap_notes:
                         header["argv"], header["env"] = capped_argv, capped_env
                         header["cpus"] = min(int(cpus), peak_admission.worker_cap(peak_info["cpus"], host_cores))
                         rec["runner_caps"] = cap_notes
-                        verbose_note("runner caps for the %.1f-CPU peak reservation: %s" % (peak_info["cpus"], ", ".join(cap_notes)))
+                        if VERBOSE:
+                            say("runner caps for the %.1f-CPU peak reservation: %s" % (peak_info["cpus"], ", ".join(cap_notes)))
                     apply_vitest_cpu_peak(peak_info, capped_env, header, rec)
                 except Exception as error:
                     warn("runner caps skipped: %s" % error)
+        header.update(agent_suite.header(_INFRA_ATTEMPT.suite, header["argv"], shell))
         prof = prof if host != LOCAL_HOST else None
         plan = prof or ({"name": "browser --services", "services_host": service_host} if browser_services else None)
         long_watch = long_job_watch(cfg, rec, job_id, host, cancel=getattr(be, "cancel_and_confirm", None))
@@ -12362,7 +11926,7 @@ def _main():
             except Exception as error:
                 warn("could not prepare services on %s: %s" % (plan["services_host"], error))
                 long_watch.controller_phases["service_start_s"] = time.monotonic() - service_started
-                rec.update(host=host, exit=long_watch.stop(97), warning="e2e services failed")
+                rec.update(host=host, exit=long_watch.stop(97), warning="e2e services failed", attempt_class="infra", proof_reason="heavy_exit_97")
                 log_job(rec)
                 return 97
             long_watch.controller_phases["service_start_s"] = time.monotonic() - service_started
@@ -12445,6 +12009,10 @@ def _main():
             if rec["command_ended"] and collector is not None:
                 timeouts = getattr(getattr(be, "test_timeouts", None), "files", ())
                 rec["_test_results"] = collector.results(cmdstr, rc, timeouts)
+            if rc:
+                import failure_records
+                step = "preparation" if phase == "preparation" else "command"
+                rec["_failure_evidence"] = (step, getattr(collector, "first_failure", None), failure_records.tail(detail))
             rr_reason = (rr_refusal_reason(detail) if rr and rc == RR_REFUSE_EXIT and phase == "preparation"
                          and not getattr(be, "transport_failed", False) else None)
             if rr_reason:
@@ -12454,14 +12022,14 @@ def _main():
                 sys.stderr.write(message + "\n")
                 rec.update(command_ended=False, proof_reason=rr_reason, remote_ref_reason=rr_reason, warning=message)
             if getattr(be, "transport_failed", False) and not long_watch.enforced:
-                _INFRA_ATTEMPT["last_stage"] = staged
+                _INFRA_ATTEMPT.last_stage = staged
                 cause = getattr(be, "transport_failure_reason", None) or cause
                 retry_remote_attempt(rec, cfg, be, job_id, cause, phase != "preparation")
                 rec.update(host=host, exit=98, duration_s=round(time.time() - t0, 2))
                 log_job(rec)
                 return 98
             elif verdict == "infra" and not caller_end:
-                _INFRA_ATTEMPT["last_stage"] = staged
+                _INFRA_ATTEMPT.last_stage = staged
                 retry_remote_attempt(rec, cfg, be, job_id, cause, phase != "preparation")
                 if cause == "caller environment path unavailable on remote host":
                     rc = 98  # Gates must retry even when this caller has no retry budget.
@@ -12472,25 +12040,17 @@ def _main():
                     and ciq_client and hasattr(ciq_client, "disk_finished")):
                 ciq_client.disk_finished(host)
             if 0 <= rc < 128:
-                try:
+                with suppress(OSError, ValueError):
                     with open(lr) as stream:
                         registration = json.load(stream)
-                    write_json_atomic(lr, dict(registration, state="collecting"))
-                except (OSError, ValueError):
-                    pass
-            disk_f1 = job_disk_free(host, cfg) if host != LOCAL_HOST else _pro_free_gb()
+                    io_state.write_json(lr, dict(registration, state="collecting"))
+            disk_f1 = job_disk_free(host, cfg, getattr(be, "end_reply", None)) if host != LOCAL_HOST else _pro_free_gb()
             if getattr(be, "capped_s", None):
                 rec["capped_s"] = be.capped_s
             if disk_f0 is not None and disk_f1 is not None:
                 rec["disk_gb"] = round(max(0.0, disk_f0 - disk_f1), 2)
-        if hasattr(be, "_ssh"):
-            try:
-                result = be._ssh("cat %s" % shlex.quote(be.base + "/results/" + job_id + ".resources.json"), timeout=10)
-                observed = json.loads(result.stdout)
-                if result.returncode == 0 and positive(observed.get("cpu")) is not None:
-                    rec["resources"] = observed
-            except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-                pass
+        if hasattr(be, "end_resources") and (observed := be.end_resources(job_id)):
+            rec["resources"] = observed
         # Normal copy-back is the safe bounded fallback for arbitrary output.
         # It publishes directly, so do not rerun a command after a partial copy:
         # that would mix two attempts in the caller's paths.
@@ -12503,14 +12063,14 @@ def _main():
             reconcile_pulls = []                     # the command did not run; nothing is copied back
         rec["storage"] = collect_outputs(be, job_id, wt_name, root, reconcile_pulls,
                                          [] if rec.get("copy_refusal_reason") else env_pulls,
-                                         False if rec.get("copy_refusal_reason") else pull_changed, host != LOCAL_HOST, save_ack=host != LOCAL_HOST, reconcile=True)
+                                         False if rec.get("copy_refusal_reason") else flags.pull_changed, host != LOCAL_HOST, save_ack=host != LOCAL_HOST, reconcile=True)
         copy_result = getattr(be, "copy_result", None)
         if not isinstance(copy_result, dict):
             copy_result = dict(ok=True, reason=None, done=0, total=0)
         rec["copy_back"] = copy_result
         rec["finished_at"] = time.time()
         rec["output_rerun_key"] = hashlib.sha256(json.dumps(
-            [cmdstr, rel_cwd, sorted(pulls), [p[0] for p in env_pulls], pull_changed],
+            [cmdstr, rel_cwd, sorted(pulls), [p[0] for p in env_pulls], flags.pull_changed],
             separators=(",", ":"),
         ).encode()).hexdigest()
         rec["proof_reconcile"] = {"pull_paths": reconcile_pulls, "missing_optional": sorted(confirmed_missing), "result": copy_result}
@@ -12537,22 +12097,18 @@ def _main():
                    reason=(rec["reason"] if host == LOCAL_HOST else why), cpus=cpus, queued_s=round(queued, 2),
                    sync_s=round(sync_s, 2), duration_s=round(dur, 2), exit=status)
         log_job(rec)
-        try:
+        with suppress(BrokenPipeError):
             sys.stderr.write("[heavy] %s\n" % rec["copy_back_receipt"])
             sys.stderr.flush()
             say("%s exit %d in %.1fs (job %s)" % (host, status, dur, job_id))
-        except BrokenPipeError:
-            pass
         if host == LOCAL_HOST:
             kick_pro_gc()
         else:
             kick_cleanup(host)
-        return status
+        return agent_suite.finish(_INFRA_ATTEMPT.suite, os.path.realpath(__file__), dict(flags.env), host, AGENT_HOME_HOST, status, be)
     finally:
-        try:
+        with suppress(OSError):
             os.unlink(lr)
-        except OSError:
-            pass
 
 
 def cmd_config_check(args):
@@ -12624,10 +12180,8 @@ def main():
     if os.environ.get(nested_heavy.NESTED_PARENT_ENV):
         nested_heavy.watch_nested_parent()
     rerun.watch_supervisor(os.environ)
-    try:
+    with suppress(OSError):
         os.makedirs(DATA, mode=0o700, exist_ok=True)      # a new DATA folder is private (job logs, proofs)
-    except OSError:
-        pass
     caller_tmp_setup()
     try:
         ensure_cache()
@@ -12664,13 +12218,13 @@ def main():
         try:
             ref_job_copy_pulls()
         finally:
-            ref_release_checkout()
+            ref_release_checkout(background=True)
         gate_guard_audit_at_end(code)         # the second run of a sampled red outside gate
         return rerun.launch(sys.modules[__name__], ref_job_finish(code, signum), signum)
     finally:
-        ref_release_checkout()
+        ref_release_checkout(background=True)
         lane_mark(False)
-        cleanup_attempt_stages()
+        cleanup_attempt_stages(time.monotonic() + POST_RESULT_CLEANUP_S)
         queue_stop()
         try:
             os.unlink(os.path.join(DATA, "queue-state", "%d.json" % os.getpid()))
@@ -12679,8 +12233,8 @@ def main():
         finally:
             _CALLER_IDENTITY = {}
             _RERUN_SEED.clear()
-            _INFRA_ATTEMPT.pop("routed_reason", None)
-            _INFRA_ATTEMPT.pop("pin_notice_sent", None)
+            _INFRA_ATTEMPT.routed_reason = None
+            _INFRA_ATTEMPT.pin_notice_sent = False
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
 
@@ -12702,7 +12256,7 @@ def _main_routed():
             queue_stop()
             lane_mark(False)
             _GATE_JOB.clear()
-            if _INFRA_ATTEMPT.get("single_attempt"):
+            if _INFRA_ATTEMPT.single_attempt:
                 return 98
         except InfraTerminal:
             return 98
@@ -12753,14 +12307,14 @@ def grant_create(host, cpus, lr_info, hold_s, cfg, spawn=True):
              "caller": caller_name(cfg), "row": {k: v for k, v in (lr_info or {}).items() if k not in ("pid", "host", "placed_at", "state")}}
     os.makedirs(GRANTS, exist_ok=True)
     path = grant_path(token)
-    write_json_atomic(path, grant)
+    io_state.write_json(path, grant)
     if spawn:
         try:
             proc = subprocess.Popen([sys.executable, os.path.realpath(__file__), "__grant-hold", token],
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     close_fds=True, start_new_session=True)
             grant["holder_pid"] = proc.pid
-            write_json_atomic(path, grant)
+            io_state.write_json(path, grant)
         except OSError as error:
             say("grant: holder did not start (%s); nothing held" % error)
             os.unlink(path)
@@ -12789,18 +12343,16 @@ def cmd_grant_hold(token, clock=None, sleep=None, rounds=None):
             now = clock()
             if now >= float(grant.get("expires") or 0):
                 break
-            write_json_atomic(reg, grant_row(grant, os.getpid(), now))
+            io_state.write_json(reg, grant_row(grant, os.getpid(), now))
             sleep(min(GRANT_REFRESH_S, max(0.1, float(grant["expires"]) - now)))
     finally:
         for target in (reg,) + ((path,) if rounds is None else ()):
-            try:
+            with suppress(OSError, ValueError):
                 if target == path:
                     with open(path) as stream:
                         if clock() < float(json.load(stream).get("expires") or 0):
                             continue           # not expired and not redeemed: leave it (only a hold of ours ends here)
                 os.unlink(target)
-            except (OSError, ValueError):
-                pass
     return 0
 
 
@@ -12822,17 +12374,13 @@ def grant_redeem(token, clock=None):
         return None
     pid = grant.get("holder_pid")
     if isinstance(pid, int) and pid > 0:
-        try:                                   # only our holder: its command line names this token
+        with suppress(OSError, subprocess.SubprocessError):  # only our holder: its command line names this token
             command = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True,
                                      timeout=5).stdout
             if "__grant-hold" in command and str(grant.get("token")) in command:
                 os.kill(pid, signal.SIGTERM)
-        except (OSError, subprocess.SubprocessError):
-            pass
-    try:
+    with suppress(OSError):
         os.unlink(os.path.join(LOCAL_RUN, "grant-%s.json" % grant.get("token")))
-    except OSError:
-        pass
     left = float(grant.get("expires") or 0) - clock()
     if left <= 0:
         say("grant %s: expired %.0fs ago; normal placement" % (token, -left))
@@ -12850,11 +12398,9 @@ def where_watchdog():
     if child == 0:
         os.close(write_fd)
         for fd in (0, 1, 2):
-            try:
+            with suppress(OSError):
                 os.close(fd)
-            except OSError:
-                pass
-        try:
+        with suppress(OSError):
             deadline = time.monotonic() + 90
             while True:
                 ready, _, _ = select.select([read_fd], [], [], min(1, max(0, deadline - time.monotonic())))
@@ -12868,8 +12414,6 @@ def where_watchdog():
                 if time.monotonic() >= deadline:
                     os.kill(parent, signal.SIGKILL)
                     break
-        except OSError:
-            pass
         os._exit(0)
     os.close(read_fd)
     return write_fd
@@ -12898,7 +12442,7 @@ def dispatch():
     if args[:1] == ["demo"]:
         import onboard
         os.execv("/bin/sh", ["sh", onboard.DEMO, *args[1:]])
-    if args[:1] == ["gate"]:
+    if own and args[0] == "gate":
         import local_gate
         return local_gate.main(args[1:])
     if sys.argv[1:2] == ["runner-spec"]:

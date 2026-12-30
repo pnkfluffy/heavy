@@ -1,5 +1,4 @@
-"""a queued heavy client kept ~170 MB of parsed run history for its whole wait
-(79 queued clients held 8.25 GB on linux1). The history is now parsed in a forked child that returns only numbers."""
+"""Parse history in a child so waiting clients keep only the estimates."""
 import json
 import os
 import sys

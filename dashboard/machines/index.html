@@ -37,6 +37,8 @@ body:not(.min) .card.network{display:flex;grid-row:span 1;align-self:start;
 .host-name[href]:hover,.host-name[href]:focus-visible{text-decoration:underline}
 .meta{color:var(--dim);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bar{height:5px;background:#22252c;border-radius:5px;overflow:hidden;display:flex}.bar i{display:block;height:100%;transition:width .6s}
+.memBar,.ssd-usage{position:relative}
+.memBar i,.ssd-usage i{position:absolute;inset:0;transform-origin:left;transition:transform .6s}
 .ssd-space{white-space:normal}.ssd-usage[hidden]{display:none}
 canvas{width:100%;height:52px;display:block}
 .grow{flex:1;min-height:24px;position:relative}.grow canvas{position:absolute;inset:0;height:100%}
@@ -48,7 +50,7 @@ canvas{width:100%;height:52px;display:block}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:6px}.two .big{font-size:17px}
 .k{display:flex;align-items:center;gap:5px}
 .cores{display:grid;gap:2px;height:16px;align-items:end;background:linear-gradient(#22252c,#22252c) bottom/100% 1px no-repeat}
-.cores b{border-radius:2px 2px 0 0;transition:height .6s;min-height:2px}
+.cores b{height:100%;border-radius:2px 2px 0 0;transform-origin:bottom;transition:transform .6s}
 .legend{display:flex;gap:1px 9px;flex-wrap:wrap;font-size:10.5px;color:var(--dim);font-variant-numeric:tabular-nums}
 .legend span{display:flex;align-items:center;gap:5px}.legend b{color:var(--txt);font-weight:500}
 .pill{font-size:10px;font-weight:600;padding:1px 7px;border-radius:20px;letter-spacing:.02em}
@@ -80,25 +82,40 @@ canvas{width:100%;height:52px;display:block}
 .paused-icon{display:grid;place-items:center;cursor:help}
 .paused-icon svg{width:15px;height:15px;transform:scale(1.05);fill:currentColor}
 @media(max-width:430px){.paused-job{grid-template-columns:minmax(4.7rem,2fr) minmax(3.5rem,1fr) minmax(2rem,1fr) 1rem auto;gap:5px}}
-.overflow{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(180px,40%);align-items:center;gap:6px 14px;margin-top:3px;padding:10px 14px;border:1px dashed #2ec4b666;border-radius:10px;background:#14161b}
+.overflow{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:6px 14px;margin-top:3px;padding:10px 14px;border:1px dashed #2ec4b666;border-radius:10px;background:#14161b}
+.overflow:has(.bx){grid-template-columns:auto fit-content(160px) minmax(0,1fr)}
 .ov-icon{width:36px;height:36px;fill:var(--ecore);opacity:.75}
 .ov-head{display:flex;align-items:center;gap:10px;min-width:0}
 .ov-head h2{margin:0;font-size:16px;font-weight:650;letter-spacing:-.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ov-state{flex:none;font-size:11px;font-weight:600;padding:2px 11px;border-radius:20px;background:#2ec4b61f;color:var(--ecore)}
 .overflow[data-state=active] .ov-state{background:#2ec4b644;color:#8ff3e8}
 .overflow[data-state=paused] .ov-state{background:#ffd23f1f;color:var(--warn)}
-.overflow[hidden],.ov-bars[hidden]{display:none}
-.overflow[data-state=unconfigured]{grid-template-columns:auto minmax(0,1fr);border-color:#ffffff1f;background:none}
+.overflow[hidden]{display:none}
+.overflow[data-state=unconfigured]{border-color:#ffffff1f;background:none}
 .overflow[data-state=unconfigured] .ov-icon{fill:var(--dim);opacity:.35}
 .overflow[data-state=unconfigured] h2{color:var(--dim);font-weight:600}
 .overflow[data-state=unconfigured] .ov-state{background:#ffffff0d;color:var(--dim)}
 .ov-sub{display:flex;align-items:center;gap:8px;min-width:0;margin-top:2px;color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .ov-note{overflow:hidden;text-overflow:ellipsis}
-.ov-jobs{display:flex;gap:4px;min-width:0;overflow:hidden}
-.ov-jobs span{flex:none;max-width:14rem;overflow:hidden;text-overflow:ellipsis;font-size:10.5px;padding:1px 8px;border-radius:20px;background:#2ec4b61f;color:#8ff3e8}
-.ov-bars{display:grid;grid-template-columns:repeat(24,1fr);gap:3px;height:20px}
-.ov-bars b{border-radius:2px;background:var(--ecore);opacity:.16;transition:opacity .6s}
-@media(max-width:600px){.overflow{grid-template-columns:auto minmax(0,1fr)}.ov-bars{grid-column:1/-1}.ov-sub{flex-wrap:wrap}}
+.overflow:has(.bx) .ov-note{white-space:normal}
+.ov-boxes{display:grid;grid-template-columns:repeat(auto-fill,minmax(92.5px,1fr));gap:6px;min-width:0;list-style:none;margin:0;padding:0}
+.ov-boxes:empty{display:none}
+.bx{min-width:0;display:flex;flex-direction:column;gap:4px;padding:6px 5px 7px;border:1px solid var(--line);border-radius:8px;background:var(--card);animation:ov-pop .28s cubic-bezier(.2,.7,.3,1) both;animation-delay:calc(var(--i,0)*90ms)}
+.bx.starting{border:1px dashed #2ec4b666}
+.bx.leaving{animation:ov-leave .2s ease-in forwards}
+.bx-name{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bx.starting .bx-name{color:#8ff3e8}
+.bx-m{display:grid;grid-template-columns:auto 1fr;align-items:baseline;gap:2px 3px;font-size:10px;line-height:1.2;font-variant-numeric:tabular-nums}
+.bx-m b{font-size:9px;letter-spacing:.06em;color:var(--dim);font-weight:600}
+.bx-v{text-align:right;white-space:nowrap}
+.bx-m .bar{grid-column:1/-1;height:4px}
+.bx-m .bar:not(:last-child){margin-bottom:2px}
+.bx.starting .bar{animation:ov-breathe .9s ease-in-out infinite alternate}
+@keyframes ov-pop{from{opacity:0;transform:scale(.9)}to{opacity:1;transform:none}}
+@keyframes ov-leave{to{opacity:0;transform:scale(.9)}}
+@keyframes ov-breathe{from{opacity:.35}to{opacity:1}}
+@media(prefers-reduced-motion:reduce){.bx,.bx.leaving,.bx.starting .bar{animation:none}}
+@media(max-width:600px){.overflow:has(.bx){grid-template-columns:auto minmax(0,1fr)}.ov-boxes{grid-column:1/-1}.ov-note{white-space:normal}}
 </style></head><body><header class="pagehead"><h1><strong>Heavy</strong> Machines</h1><span class="sub" id="summary"></span>
 <div class="seg" role="tablist"><button data-mode="min">Minimal</button><button data-mode="max">Detailed</button></div></header>
 <main id="main"><section class="paused-jobs" id="pausedJobs" aria-labelledby="pausedTitle" hidden>
@@ -107,8 +124,8 @@ canvas{width:100%;height:52px;display:block}
 <section class="overflow" id="overflow" aria-labelledby="overflowName" hidden>
   <svg class="ov-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 19.5a4.5 4.5 0 0 1-.6-8.96 6.5 6.5 0 0 1 12.36-1.6A5.25 5.25 0 0 1 17.75 19.5z"/></svg>
   <div><div class="ov-head"><h2 id="overflowName"></h2><span class="ov-state"></span></div>
-  <div class="ov-sub"><span class="ov-note"></span><span class="ov-jobs"></span></div></div>
-  <div class="ov-bars" role="img"></div>
+  <div class="ov-sub"><span class="ov-note"></span></div></div>
+  <ul class="ov-boxes"></ul>
 </section></main>
 <script>
 const GB=1073741824;
@@ -175,7 +192,7 @@ function showStorage(label, bar, sample){
  const pct=100*used/total,capacity=total>=950e9?Number((total/1e12).toFixed(1))+" TB":Math.round(total/1e9)+" GB";
  label.textContent=Math.round(used/1e9)+" GB used · "+Math.round((total-used)/1e9)+" GB free of "+capacity;
  const fill=bar.firstElementChild;
- fill.style.width=pct+"%";
+ fill.style.transform="scaleX("+pct/100+")";
  fill.style.background=pct>90?"var(--crit)":pct>80?"var(--warn)":"var(--ssd)";
 }
 function render(H){const main=document.getElementById("main");let next=main.firstElementChild;
@@ -199,7 +216,7 @@ function render(H){const main=document.getElementById("main");let next=main.firs
   q("sys").textContent=(n.sys??0).toFixed(1)+"%";q("usr").textContent=(n.usr??0).toFixed(1)+"%";q("idle").textContent=cpu==null?"—":(100-cpu).toFixed(1)+"%";
   const ct=n.core_types||"",cs=q("cores");if(cs.children.length!==n.cores.length){cs.style.gridTemplateColumns="repeat("+n.cores.length+",1fr)";
    cs.innerHTML=n.cores.map((_,i)=>`<b style="background:${ct[i]==="E"?"var(--ecore)":"var(--pcore)"}"></b>`).join("")}
-  n.cores.forEach((v,i)=>cs.children[i].style.height=Math.max(3,v)+"%");
+  n.cores.forEach((v,i)=>cs.children[i].style.transform="scaleY("+Math.max(2/16,v/100)+")");
   const avg=t=>{const v=n.cores.filter((_,i)=>ct[i]===t);return v.length?Math.round(v.reduce((a,b)=>a+b,0)/v.length):null};
   const eA=avg("E"),pA=avg("P");q("coreLeg").innerHTML=(eA!=null?`<span><i class="sw" style="background:var(--ecore)"></i>Efficiency <b>${eA}%</b></span>`:"")+
    (pA!=null?`<span><i class="sw" style="background:var(--pcore)"></i>Performance <b>${pA}%</b></span>`:"");
@@ -212,7 +229,13 @@ function render(H){const main=document.getElementById("main");let next=main.firs
   drawGauge(q("gauge"),pl,rp);
   const parts=n.mem_parts||[["Used",n.ram_used],["Free",n.ram_total-n.ram_used]],mb=q("memBar");
   if(mb.children.length!==parts.length)mb.innerHTML=parts.map(p=>`<i style="background:${MEMC[p[0]]||"#b678ff"}"></i>`).join("");
-  parts.forEach((p,i)=>mb.children[i].style.width=(100*p[1]/n.ram_total)+"%");
+  const total=Math.max(n.ram_total,parts.reduce((sum,p)=>sum+p[1],0));
+  let left=0;
+  parts.forEach((p,i)=>{
+   const share=p[1]/total;
+   mb.children[i].style.transform="translateX("+left*100+"%) scaleX("+share+")";
+   left+=share;
+  });
   q("memLeg").innerHTML=parts.filter(p=>p[0]!=="Free").map(p=>`<span><i class="sw" style="background:${MEMC[p[0]]||"#b678ff"}"></i>${p[0]} <b>${bytes(p[1])}</b></span>`).join("");
   drawLine(q("cR"),h.ram,css("--ram"));
   fillProcs(el,hst.id+"-mem",T.mem||[],r=>bytes(r[2]),r=>r[2],css("--ram"));
@@ -247,42 +270,92 @@ function renderPauses(jobs){
     <span class="job-name" title="${esc(j.label)}">${esc(j.label)}</span>
     <span class="job-host">${esc(j.host||"—")}</span>
     <span class="bar" aria-hidden="true"><i style="width:${Math.max(1,100*j.ran_s/longest)}%"></i></span>
-    <span class="paused-icon" data-paused-job="${esc(j.id)}" tabindex="0" role="img" title="paused (owner hotfix window)" aria-label="paused (owner hotfix window)">
+    <span class="paused-icon" data-paused-job="${esc(j.id)}" tabindex="0" role="img" title="Paused" aria-label="Paused">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h4v16H5zM15 4h4v16h-4z"/></svg>
     </span><span class="job-time">${elapsed(j.ran_s)}</span>
   </li>`).join("");
   if(focused)[...list.querySelectorAll(".paused-icon")].find(el=>el.dataset.pausedJob===focused)?.focus({preventScroll:true});
   list.scrollTop=scroll;
 }
+function clock(s){
+  const m=Math.floor(s/60)%60,two=v=>String(v).padStart(2,"0");
+  return s<60?s+"s":s<3600?m+"m "+two(s%60)+"s":Math.floor(s/3600)+"h "+two(m)+"m";
+}
+function boxView(b){
+  const starting=b.state==="starting",cpu=b.cpu_pct,used=b.mem_used_gb,limit=b.mem_limit_gb,sized=used!=null&&limit>0;
+  const mem=b.mem_pct??(sized?100*used/limit:null);
+  const clamp=v=>Math.max(0,Math.min(100,v??0)),gb=(v,digits)=>Number(v.toFixed(digits)),share=mem==null?"":Math.round(mem)+"%";
+  const memSize=sized?used.toFixed(1)+"/"+gb(limit,1)+"G":"";
+  const percent=v=>v==null?"—":v>9999?"9999+%":Math.round(v)+"%";
+  return {starting,name:b.machine||(starting?"starting…":"—"),
+    cpu:percent(cpu),cpuWidth:clamp(cpu)+"%",
+    mem:memSize&&memSize.length<=9?memSize:percent(mem),memWidth:clamp(mem)+"%",
+    memTone:mem>90?"var(--crit)":mem>80?"var(--warn)":"var(--ram)",
+    title:[b.label,b.machine,
+      [cpu==null?"":"CPU "+Math.round(cpu)+"%",b.cpus?b.cpus+(b.cpus===1?" core":" cores"):""].filter(Boolean).join(" of "),
+      sized?"Memory "+gb(used,2)+" of "+gb(limit,2)+" GB"+(share&&" ("+share+")"):share&&"Memory "+share,
+      clock(b.ran_s)].filter(Boolean).join("\n")};
+}
+function boxCard(){
+  const add=(tag,cls,into)=>{const e=document.createElement(tag);e.className=cls;into?.append(e);return e};
+  const el=add("li","bx"),name=add("span","bx-name",el),rows=add("div","bx-m",el);
+  const row=text=>{add("b","",rows).textContent=text;return [add("span","bx-v",rows),add("i","",add("span","bar",rows))]};
+  const [cpu,cpuBar]=row("CPU"),[mem,memBar]=row("MEM");
+  cpuBar.style.background="var(--ecore)";
+  return {el,name,cpuBar,cpu,memBar,mem};
+}
+function showBox(card,b){
+  const v=boxView(b);
+  card.el.classList.toggle("starting",v.starting);
+  card.el.title=v.title;
+  for(const k of ["name","cpu","mem"])card[k].textContent=v[k];
+  card.cpuBar.style.width=v.cpuWidth;card.memBar.style.width=v.memWidth;card.memBar.style.background=v.memTone;
+}
+const boxCards=new Map();
 let overflowSignature;
 function renderOverflow(o){
   const signature=JSON.stringify(o||null);
   if(signature===overflowSignature)return;
   overflowSignature=signature;
-  const box=document.getElementById("overflow");
-  box.hidden=!o;
+  const band=document.getElementById("overflow");
+  band.hidden=!o;
   if(!o)return;
-  box.dataset.state=o.state;
-  box.querySelector("h2").textContent=o.name;
-  const unset=o.state==="unconfigured";
-  box.querySelector(".ov-state").textContent=unset?"not set up":o.state;
-  const running=o.jobs+" running";
-  box.querySelector(".ov-note").textContent=unset?"optional · connect an outside runner to spill over when local boxes are full"
-    :o.state==="paused"?["closed",o.why,o.jobs?running:""].filter(Boolean).join(" · ")
-    :o.jobs?running+" · overflow active":"optional · 0 jobs · starts only when every local box is full";
-  box.querySelector(".ov-jobs").innerHTML=(o.labels||[]).map(l=>`<span title="${esc(l)}">${esc(l)}</span>`).join("");
-  const bars=box.querySelector(".ov-bars"),slots=o.slots||[],top=Math.max(1,...slots);
-  bars.hidden=!slots.length;
-  if(bars.children.length!==slots.length){bars.innerHTML="<b></b>".repeat(slots.length);bars.style.gridTemplateColumns="repeat("+slots.length+",1fr)"}
-  slots.forEach((v,i)=>{const b=bars.children[i];b.style.opacity=(.16+.84*v/top).toFixed(2);b.title=v+" running"});
-  bars.setAttribute("aria-label","Most "+o.name+" jobs per "+Math.round(o.slot_s/60)+" minutes, last "+elapsed(o.slot_s*slots.length)+": "+slots.join(", "));
+  band.dataset.state=o.state;
+  band.querySelector("h2").textContent=o.name;
+  const unset=o.state==="unconfigured",boxes=o.boxes||[],starting=boxes.filter(b=>b.state==="starting").length;
+  const count=(n,word)=>n?n+" "+word:"";
+  band.querySelector(".ov-state").textContent=unset?"not set up":o.state;
+  band.querySelector(".ov-note").textContent=unset?"optional · connect an outside runner to spill over when local boxes are full"
+    :o.state==="paused"?["closed",o.why,count(o.jobs,"running")].filter(Boolean).join(" · ")
+    :boxes.length?[count(boxes.length-starting,"running"),count(starting,"starting")].filter(Boolean).join(" · ")
+    :"optional · 0 jobs · starts only when every local box is full";
+  const list=band.querySelector(".ov-boxes"),ids=new Set(boxes.map(b=>b.id));
+  let arrived=0;
+  for(const b of boxes){
+    let card=boxCards.get(b.id);
+    if(!card){
+      card=boxCard();card.el.style.setProperty("--i",arrived++);
+      boxCards.set(b.id,card);list.append(card.el);
+    }
+    showBox(card,b);
+  }
+  for(const [id,card] of boxCards){
+    if(ids.has(id))continue;
+    boxCards.delete(id);card.el.classList.add("leaving");setTimeout(()=>card.el.remove(),200);
+  }
 }
 const pageTitle=document.title;
-let last=[];
+let last=[],drawnAt=0;
+// The Factory page keeps this frame after a tab change: it asks only while it can be seen, and says when its numbers are old.
+// On its own, the page also polls when hidden: its title shows the online count.
 async function tick(){
+  if(globalThis.frameElement){
+    if(document.hidden||!globalThis.frameElement.getClientRects().length)return;
+    if(Date.now()-drawnAt>5000)document.getElementById("summary").textContent="updating…";
+  }
   try{
     const r=await fetch("/api",{cache:"no-store"}),api=await r.json();
-    last=api.hosts;render(last);
+    last=api.hosts;render(last);drawnAt=Date.now();
     renderPauses(api.paused_jobs||[]);
     renderOverflow(api.overflow);
     const on=last.filter(h=>h.online).length;
@@ -294,5 +367,6 @@ async function tick(){
 function setMode(m){localStorage.setItem("dashMode",m);document.body.classList.toggle("min",m==="min");
  document.querySelectorAll(".seg button").forEach(b=>b.classList.toggle("on",b.dataset.mode===m));requestAnimationFrame(()=>render(last))}
 document.querySelectorAll(".seg button").forEach(b=>b.addEventListener("click",()=>setMode(b.dataset.mode)));setMode(localStorage.getItem("dashMode")==="max"?"max":"min");
-tick();setInterval(tick,1000);addEventListener("resize",()=>render(last));
+setInterval(tick,1000);addEventListener("resize",()=>render(last));
+if(globalThis.frameElement&&globalThis.IntersectionObserver){document.addEventListener("visibilitychange",tick);new IntersectionObserver(tick).observe(document.body)}else tick();
 </script></body></html>

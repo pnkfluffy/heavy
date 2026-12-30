@@ -1,4 +1,4 @@
-"""Step 2: the verdict model (engine/verdict.py)."""
+"""the verdict model (engine/verdict.py)."""
 import unittest
 
 from engine import verdict
@@ -51,6 +51,67 @@ class Verdict(unittest.TestCase):
         self.assertEqual(verdict.infra_class('tests (2): cancelled or timed out'), 'job-cancelled')
         self.assertEqual(verdict.infra_class('batch-shard-1: slow-vm: shard failed after 900 s'), 'slow-vm')
         self.assertEqual(verdict.infra_class('something new'), 'unclassified')
+
+    def test_heavy_infra_reasons_classify_and_fail_closed(self):
+        expected = {
+            'transport failure': 'ssh-lost',
+            'caller signal SIGTERM after 2 SSH reconnects': 'ssh-lost',
+            'caller signal SIGTERM after 2 SSH reconnects, host unreachable at the signal': 'ssh-lost',
+            'copy in failed': 'copy-in',
+            'copy-in source disappeared before execution': 'copy-in',
+            'copy-in source disappeared during rsync': 'copy-in',
+            'copy-in source missing': 'copy-in',
+            'sync failed before execution': 'copy-in',
+            'copy-in failed 2 times (timing-sensitive job)': 'copy-in',
+            'copy_reservation_changed': 'copy-in',
+            'copy back failed': 'copy-back',
+            'disk full': 'enospc',
+            'batch-shard-2: transport failure': 'ssh-lost',
+            'batch-shard-2: caller signal SIGTERM after 2 SSH reconnects': 'ssh-lost',
+            'batch-shard-2: copy in failed': 'copy-in',
+            'batch-shard-2: copy-in source missing': 'copy-in',
+            'batch-shard-2: copy_reservation_changed': 'copy-in',
+            'batch-checks: copy_reservation_changed': 'copy-in',
+            'batch-shard-2: copy back failed': 'copy-back',
+            'batch-shard-2: disk full': 'enospc',
+            'ssh exit 255': 'exit-255',
+            'launcher exit 255': 'exit-255',
+            'exit 98': 'exit-98',
+        }
+        for reason, want in expected.items():
+            with self.subTest(reason=reason):
+                self.assertEqual(verdict.infra_class(reason, 'lease1'), want)
+
+        fail_closed = (
+            'copy-back refused: out/report is a symbolic link',
+            'git_history_excluded_path',
+            'command or unclassified preparation failure',
+            'something new',
+            'useUnmounted.test.ts: infrastructure',
+            'copy_back.test.mjs: infrastructure',
+            'etimedout-handling.test.ts: infrastructure',
+            'disk-full.test.ts: infrastructure',
+            'transport-failure.test.ts: infrastructure',
+            'tests/copy_reservation_changed.test.py: infrastructure',
+            'tests/copy in source.spec.ts: infrastructure',
+            'tests/copy back failed.spec.ts: infrastructure',
+            'tests/2 SSH reconnects.spec.ts: infrastructure',
+            "heavy: --git-state: reason=git_history_excluded_path: HEAD deadbeef tracks 'copy_reservation_changed/dummy.pem', which is on sync.never_sync_globs ('*.pem'). Remove it from Git or change the list.",
+            "heavy: --git-state: reason=git_history_excluded_path: HEAD deadbeef tracks 'copy in source/dummy.pem', which is on sync.never_sync_globs ('*.pem'). Remove it from Git or change the list.",
+            'prefix transport failure suffix',
+            'prefix disk full suffix',
+        )
+        for reason in fail_closed:
+            with self.subTest(fail_closed=reason):
+                self.assertEqual(verdict.infra_class(reason, 'lease1'), 'unclassified')
+
+        names = [name for name, _ in verdict.infra_patterns('lease1')]
+        self.assertEqual(names, [
+            'receipt-missing', 'lease1-cap', 'lease1-launcher', 'machine-silent', 'runner-missing',
+            'job-cancelled', 'test-process-signal', 'copy-in', 'copy-back', 'ssh-lost', 'exit-98',
+            'exit-137-oom', 'exit-255', 'enospc', 'missing-dependency', 'node-mismatch', 'slow-vm',
+            'timeout-no-output', 'receipt-missing', 'client-disconnect', 'art-sync',
+        ])
 
     def test_lease_classes_are_named_after_the_provider(self):
         for lease in ('cloudvm', 'lease1'):

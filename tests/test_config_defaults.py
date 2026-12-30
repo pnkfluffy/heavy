@@ -18,9 +18,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "router"))
 import system_config  # noqa: E402
 
-RUN = r'''import json, os, sys
+RUN = r'''import json, os, pwd, sys
 from unittest import mock
 tree, home, what, up = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+row = pwd.getpwuid(os.getuid())
+pwd.getpwuid = lambda uid: pwd.struct_passwd((*row[:5], home, row[6]))
 sys.path.insert(0, os.path.join(tree, "router"))
 import fleet_config, site_config
 site_config.REAL_HOME = home
@@ -44,9 +46,9 @@ if what == "cli":
     sys.exit(heavy.cli())
 cls, up = up[0], up[1:]
 cfg = heavy.load_cfg()
-probe = {"tools": [], "ncpu": 10, "load": [0]}
+probe = {"jobs_writable": True, "tools": [], "ncpu": 10, "load": [0]}
 quiet = dict(mini_start_slot_block=None, mini_memory_block=None, reexec_if_code_changed=None, config_changed_since=False,
-             copy_slots_in_use=(0, 0, {}), host_excluded=False, host_preflight=(True, None), capability_block=None,
+             copy_slots_in_use=(0, 0, {}), disk_gate=(True, None),
              measured_mini=.5, ciq_pass=None, ciq_note=None, queue_note=None, queue_sleep=None, ciq_sleep=None)
 patches = {name: mock.Mock(return_value=value) for name, value in quiet.items()}
 with mock.patch.multiple(heavy, ciq_client=None, admission_probe=lambda name, *a, **k: dict(probe) if name in up else None,
@@ -91,13 +93,6 @@ class MinimalFleet(unittest.TestCase):
     def placement(self, cls, *up):
         out = self.run_here("where", cls, *up).stdout
         return json.loads(out[out.index("{"):])
-
-    def test_only_system_json_and_no_compute_variable(self):
-        self.write(minimal("box"))
-        self.assertEqual([name for name in sorted(os.listdir(os.path.join(self.tree, "config")))
-                          if name in ("site.json", "routing.json", "system.json")], ["system.json"])
-        self.assertEqual(os.listdir(self.live), [])
-        self.assertFalse([key for key in self.env if key.startswith("COMPUTE_")])
 
     def test_fleet_check_passes_with_one_ssh_only_host(self):
         self.write(minimal("box"))

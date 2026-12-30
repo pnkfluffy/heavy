@@ -1,5 +1,4 @@
-"""`heavy --ref` work tree slots. When 20 workers of one project held all 16 slots
-(each slot is held for the whole queue wait) and a job exited with "all 16 temporary work tree slots ... in use".
+"""Work tree slots for `heavy --ref`.
 
 1. No free slot is a wait, never a refusal.
 2. A slot held by a process that ended is free again (the flock dies with its process): no slot leaks.
@@ -15,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -76,6 +76,7 @@ class Slots(unittest.TestCase):
                           "args = sys.argv[1:]\n"
                           f"if args == ['--where']: print({str(root)!r})\n"
                           "elif args[:2] == ['--remove', '--force']: shutil.rmtree(args[2])\n"
+                          "elif args[0] == '--remove': sys.exit(6)\n"
                           f"elif {refuse!r}: sys.exit(1)\n"
                           "else:\n"
                           "    path = pathlib.Path(args[-1])\n"
@@ -85,6 +86,85 @@ class Slots(unittest.TestCase):
                           "    print(path)\n")
         script.chmod(0o700)
         return script
+
+    def cheap_path(self, slot):
+        prefix = heavy.cheap_ref_prefix(os.path.join(self.base, "slot-%d" % slot))
+        return Path(self.tmp, "cow").resolve() / prefix / "repo"
+
+    @contextmanager
+    def cheap_slots(self):
+        with mock.patch.multiple(heavy, CHEAP_WORKTREE=str(self.fake_cheap_worktree()),
+                                 REGISTRATION_TRASH=os.path.join(self.tmp, "trash"),
+                                 caller_name=lambda cfg: heavy.AGENT_HOME_HOST), \
+                mock.patch.object(heavy.home_work, "caller_in_agent_slice", return_value=False), \
+                mock.patch.object(heavy.sys, "platform", "linux"):
+            try:
+                yield
+            finally:
+                heavy.ref_release_checkout()
+
+    def test_orphaned_non_git_directory_is_replaced_in_the_same_slot(self):
+        with self.cheap_slots():
+            path = self.cheap_path(0)
+            mf = path / "node_modules" / ".mf"
+            mf.mkdir(parents=True)
+            (mf / "state").write_text("left over")
+            self.assertEqual(heavy.ref_try_slot(self.repo, self.commit, self.base, "repo", 1, 0, {}), str(path))
+            self.assertEqual((path / "a.txt").read_text(), "one\n")
+            self.assertFalse(mf.exists())
+            saved = list(Path(self.tmp, "trash").glob("*/node_modules/.mf/state"))
+            self.assertEqual([entry.read_text() for entry in saved], ["left over"])
+
+    def test_orphaned_directory_with_live_cwd_keeps_its_files_and_skips_the_slot(self):
+        with self.cheap_slots():
+            path = self.cheap_path(0)
+            path.mkdir(parents=True)
+            held = path / "held"
+            held.touch()
+            with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                  cwd=path, stdin=subprocess.PIPE) as proc:
+                try:
+                    self.assertEqual(heavy.ref_try_slot(self.repo, self.commit, self.base, "repo", 2, 0, {}),
+                                     str(self.cheap_path(1)))
+                    self.assertTrue(held.is_file())
+                    self.assertIsNone(proc.poll())
+                finally:
+                    proc.communicate(timeout=10)
+
+    def test_symlink_in_slot_path_preserves_the_target_and_skips_the_slot(self):
+        with self.cheap_slots():
+            target = Path(self.tmp, "other")
+            target.mkdir()
+            (target / "keep").write_text("other work")
+            path = self.cheap_path(0)
+            path.parent.mkdir()
+            path.symlink_to(target, target_is_directory=True)
+            self.assertEqual(heavy.ref_try_slot(self.repo, self.commit, self.base, "repo", 2, 0, {}),
+                             str(self.cheap_path(1)))
+            self.assertTrue(path.is_symlink())
+            self.assertEqual((target / "keep").read_text(), "other work")
+
+    def test_symlinked_slot_parent_is_skipped_even_when_child_is_missing(self):
+        with self.cheap_slots():
+            target = Path(self.tmp, "other")
+            target.mkdir()
+            parent = self.cheap_path(0).parent
+            parent.symlink_to(target, target_is_directory=True)
+            self.assertEqual(heavy.ref_try_slot(self.repo, self.commit, self.base, "repo", 2, 0, {}),
+                             str(self.cheap_path(1)))
+            self.assertTrue(parent.is_symlink())
+            self.assertEqual(list(target.iterdir()), [])
+
+    def test_refused_git_checkout_is_preserved_and_skips_the_slot(self):
+        with self.cheap_slots():
+            path = self.cheap_path(0)
+            path.mkdir(parents=True)
+            git(str(path), "init", "-q")
+            (path / "keep").write_text("local work")
+            self.assertEqual(heavy.ref_try_slot(self.repo, self.commit, self.base, "repo", 2, 0, {}),
+                             str(self.cheap_path(1)))
+            self.assertTrue((path / ".git").is_dir())
+            self.assertEqual((path / "keep").read_text(), "local work")
 
     def test_cheap_worktree_uses_the_repos_index(self):
         index = Path(self.repo, ".git", "index").resolve()
@@ -218,6 +298,130 @@ with patch.object(heavy.sys, "platform", "linux"), patch.object(heavy, "caller_n
                 json.dump({"worktree_slots": rule}, stream)
             self.assertEqual(heavy.ref_tree_limits(), (heavy.WORKTREE_MAX_SLOTS, 40.0))
 
+
+    def test_ref_release_checkout_background_returns_within_budget_when_blocked(self):
+        cwt_root = os.path.join(self.tmp, "cwt")
+        os.makedirs(cwt_root, exist_ok=True)
+        unblock = Path(self.tmp) / "unblock"
+        started = Path(self.tmp) / "remove-started"
+        fake = Path(self.tmp) / "blocking-cwt"
+        fake.write_text(
+            "#!/usr/bin/python3\n"
+            "import os, pathlib, shutil, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['--where']:\n"
+            f"    print({str(cwt_root)!r})\n"
+            "    sys.exit(0)\n"
+            "if args[:1] == ['--remove']:\n"
+            f"    pathlib.Path({str(started)!r}).write_text(str(os.getpid()))\n"
+            "    deadline = time.monotonic() + 30\n"
+            f"    while not pathlib.Path({str(unblock)!r}).exists() and time.monotonic() < deadline:\n"
+            "        time.sleep(0.05)\n"
+            "    shutil.rmtree(args[-1], ignore_errors=True)\n"
+            "    sys.exit(0)\n"
+            "dst = args[-1]\n"
+            "os.makedirs(dst, exist_ok=True)\n"
+            "pathlib.Path(dst, '.git').write_text('gitdir: /tmp/x\\n')\n"
+            "print(dst)\n"
+        )
+        fake.chmod(0o755)
+        slot_dir = os.path.join(self.base, "slot-0")
+        os.makedirs(slot_dir, exist_ok=True)
+        tree = os.path.join(cwt_root, heavy.cheap_ref_prefix(slot_dir), "repo")
+        os.makedirs(tree, exist_ok=True)
+        Path(tree, ".git").write_text("gitdir: /tmp/x\n")
+        Path(slot_dir, heavy.CHEAP_REF_RECORD).write_text(json.dumps({"path": tree}))
+        lock = open(os.path.join(self.base, "slot-0.lock"), "a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        heavy._REF_JOB["checkout"] = {"top": self.repo, "commit": self.commit, "path": tree,
+                                      "lock": lock, "cheap_slot": slot_dir}
+        t0 = time.monotonic()
+        with mock.patch.object(heavy, "POST_RESULT_CLEANUP_S", 0.3), \
+             mock.patch.object(heavy, "CHEAP_WORKTREE", str(fake)):
+            heavy.ref_release_checkout(background=True)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 3.0)
+        deadline = time.monotonic() + 5.0
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(started.exists())
+        with open(os.path.join(self.base, "slot-0.lock"), "a") as probe:
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                unblock.write_text("go")
+            deadline = time.monotonic() + 10.0
+            while True:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        self.fail("background cleanup still holds the slot lock")
+                    time.sleep(0.05)
+        self.assertFalse(os.path.exists(tree))
+
+    def test_cleanup_attempt_stages_defers_within_budget_when_budget_lock_is_held(self):
+        import staging_budget
+        parent = os.path.join(self.tmp, "staging")
+        running = os.path.join(self.tmp, "running")
+        os.makedirs(running, exist_ok=True)
+        budget = staging_budget.Budget(parent, running)
+        self.assertTrue(budget.acquire("20261224230000-abcd"))
+        heavy._STAGING_LEASES.append({"budget": budget, "job": "20261224230000-abcd", "thread": None})
+        blocker = open(os.path.join(parent, ".budget.lock"), "a")
+        fcntl.flock(blocker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            t0 = time.monotonic()
+            heavy.cleanup_attempt_stages(time.monotonic() + 0.2)
+            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertEqual(heavy._STAGING_LEASES, [])
+            self.assertFalse(budget._active(os.path.join(parent, "20261224230000-abcd")))
+        finally:
+            blocker.close()
+
+    def test_ref_release_checkout_background_strips_rerun_and_nested_env(self):
+        from remote import nested_heavy
+        cwt_root = os.path.join(self.tmp, "cwt-rerun")
+        os.makedirs(cwt_root, exist_ok=True)
+        fake = Path(self.tmp) / "fast-cwt"
+        fake.write_text(
+            "#!/usr/bin/python3\n"
+            "import shutil, sys\n"
+            "if sys.argv[1:2] == ['--remove']:\n"
+            "    shutil.rmtree(sys.argv[-1], ignore_errors=True)\n"
+            "sys.exit(0)\n"
+        )
+        fake.chmod(0o755)
+        for case, extra in (
+            ("rerun", {"HEAVY_RERUN": json.dumps({"pending": os.path.join(self.tmp, "pending-rerun.json"), "mode": "shadow"})}),
+            ("nested", {nested_heavy.NESTED_PARENT_ENV: "1"}),
+        ):
+            with self.subTest(case=case):
+                pending = Path(self.tmp) / f"pending-{case}.json"
+                log = Path(self.tmp) / f"reruns-{case}.jsonl"
+                pending.write_text(json.dumps({"log": str(log), "lines": [{"ending": "killed", "rerun": None}]}))
+                slot_dir = os.path.join(self.base, f"slot-{case}")
+                os.makedirs(slot_dir, exist_ok=True)
+                tree = os.path.join(cwt_root, heavy.cheap_ref_prefix(slot_dir), "repo")
+                os.makedirs(tree, exist_ok=True)
+                Path(tree, ".git").write_text("gitdir: /tmp/x\n")
+                Path(slot_dir, heavy.CHEAP_REF_RECORD).write_text(json.dumps({"path": tree}))
+                lock = open(os.path.join(self.base, f"slot-{case}.lock"), "a")
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                heavy._REF_JOB["checkout"] = {"top": self.repo, "commit": self.commit, "path": tree,
+                                              "lock": lock, "cheap_slot": slot_dir}
+                env_patch = dict(extra)
+                if case == "rerun":
+                    env_patch["HEAVY_RERUN"] = json.dumps({"pending": str(pending), "mode": "shadow"})
+                with mock.patch.dict(os.environ, env_patch, clear=False), \
+                     mock.patch.object(heavy, "POST_RESULT_CLEANUP_S", 5.0), \
+                     mock.patch.object(heavy, "CHEAP_WORKTREE", str(fake)):
+                    heavy.ref_release_checkout(background=True)
+                self.assertFalse(os.path.exists(tree))
+                self.assertTrue(pending.exists())
+                self.assertFalse(log.exists())
 
 
 if __name__ == "__main__":

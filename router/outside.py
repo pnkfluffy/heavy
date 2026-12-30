@@ -5,44 +5,50 @@ with the hosts it runs on (outside_runners.plugs); heavy uses a socket only for 
 Every failure (no registration, no socket, a slow, wrong or unknown-version reply, a paid offer) is a "no": the job
 stays with the local hosts. Standard library only, so the queue imports this file too.
 """
+from __future__ import annotations
+
 import base64
 import binascii
-import fcntl
 import importlib.util
+from importlib.machinery import SourceFileLoader
 import json
 import os
+import pwd
 import re
 import socket
 import stat
 import sys
 import time
-from typing import Callable, List, NamedTuple, Optional
-
-from remote.heavy_home import heavy_home
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import suppress
+from types import ModuleType
+from typing import NamedTuple, cast, final
 
 V = 1
-INFRA_EXIT = 98                  # heavy's exit code for an infrastructure failure
-TIMEOUT_EXIT = 124               # heavy's exit code of a command stopped at its deadline (reason queue_deadline)
+INFRA_EXIT = 98
+TIMEOUT_EXIT = 124
 HEALTH = ("ok", "degraded", "down")
 COSTS = ("free", "paid")
 PHASES = ("prepare", "transfer_in", "unpack", "execution", "copy_back")
-LINE_MAX = 1 << 20               # one reply or event line; a longer line is an invalid reply
-OUT_MAX = 64 << 10               # decoded bytes of one `out` event
-VALID_MAX_S = 300.0              # an offer is cached at most this long, whatever the plug says
-ACCEPT_MAX_S = 300.0             # a start waits this long at most for `accepted` while the plug beats
-DEADLINE_GRACE_S = 60.0          # after `accepted`, a run gets deadline_s plus min(deadline_s, this) for its end
+LINE_MAX = 1 << 20
+OUT_MAX = 64 << 10
+VALID_MAX_S = 300.0
+ACCEPT_MAX_S = 300.0
+DEADLINE_GRACE_S = 60.0
 REST_S = 300.0
-STRIKES = 3                      # slow or invalid replies within STRIKE_WINDOW_S put a plug to rest
+STRIKES = 3
 STRIKE_WINDOW_S = 300.0
-HOME = heavy_home()
+# The plug installer and queue load this file alone, without the router package.
+_home = os.environ.get("HEAVY_HOME", "").strip()
+HOME = os.path.abspath(_home) if _home else pwd.getpwuid(os.getuid()).pw_dir
 REST_FILE = os.path.join(HOME, ".local", "share", "compute-router", "outside-rest.json")
 NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
 MODULES = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "plugs")
-_WARNED = set()
-_ALIAS = {}
+_WARNED: set[str] = set()
+_ALIAS: dict[str, str] = {}
 
 
-def plug_folder():
+def plug_folder() -> str | None:
     """The folder of plug sockets: $XDG_RUNTIME_DIR/heavy/plugs on Linux, ~/Library/Caches/heavy/plugs on macOS (a
     socket path there must stay under 104 bytes). None when Linux has no runtime folder for this uid."""
     if sys.platform == "darwin":
@@ -64,6 +70,7 @@ class Hello(NamedTuple):
     why: str
 
 
+@final
 class Offer(NamedTuple):
     take: bool
     why: str
@@ -71,12 +78,14 @@ class Offer(NamedTuple):
     eta_s: float
     cls: str
     valid_s: float
-    ticket: str = ""             # a take's single-use ticket: the start of this job sends it back
+    ticket: str = ""
 
-    def __repr__(self):
+    def _safe_repr(self) -> str:
         """Without the ticket: an offer in a log line or a traceback must not carry it."""
         return "Offer(take=%r, why=%r, cost=%r, eta_s=%r, cls=%r, valid_s=%r, ticket=%s)" % (
             *self[:6], "<set>" if self.ticket else "''")
+
+    __repr__ = _safe_repr
 
 
 class Quote(NamedTuple):
@@ -96,40 +105,46 @@ class End(NamedTuple):
     why: str
     copied: int
     env_id: str
-    refused: Optional[str]
+    refused: str | None
     out_overflow: bool
-    facts: dict
+    facts: dict[str, object]
 
 
+@final
 class PlugError(Exception):
     """absent, slow, invalid or unknown (the plug does not know the op): the caller treats it as no."""
 
-    def __init__(self, kind, why):
+    def __init__(self, kind: str, why: str) -> None:
         super().__init__(why)
-        self.kind = kind
-        self.why = why
+        self.kind, self.why = kind, why
 
 
-def paid_allowed(site=None):
+def _site_settings() -> dict[str, object]:
+    import site_config
+    return site_config.load(site_config.source(caller=False))
+
+
+def _outside_settings(site: Mapping[str, object] | None) -> dict[str, object]:
+    return cast("dict[str, object]", (site or {}).get("outside_runners") or {})
+
+
+def paid_allowed(site: Mapping[str, object] | None = None) -> bool:
     """The site setting outside_runners.allow_paid; anything but true is false. site: the loaded site settings, by
     default those of the release or home site file: a caller's COMPUTE_SITE_CONFIG cannot allow paid runs."""
-    if site is None:
-        import site_config
-        site = site_config.load(site_config.source(caller=False))
-    return ((site or {}).get("outside_runners") or {}).get("allow_paid") is True
+    return _outside_settings(_site_settings() if site is None else site).get("allow_paid") is True
 
 
-def system_config():
+def system_config() -> ModuleType:
     """router/system_config.py of this release, loaded by path (plugs/install.py loads this file by path)."""
     spec = importlib.util.spec_from_file_location(
         "outside_system_config", os.path.join(os.path.dirname(os.path.realpath(__file__)), "system_config.py"))
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    cast(SourceFileLoader, spec.loader).exec_module(module)
     return module
 
 
-# ---- discovery -----------------------------------------------------------------------------------------------
-def this_host(site_file=None):
+def this_host(site_file: str | None = None) -> str:
     """This host's name in the site's host lists: COMPUTE_CALLER, else the callers.hosts entry of the routing.json
     beside the site file (with the host names of its system file) that lists the short host name, else the short
     host name. site_file: by default the release or home site file, never a caller's COMPUTE_SITE_CONFIG."""
@@ -144,9 +159,11 @@ def this_host(site_file=None):
         _ALIAS[site_file] = short
         try:
             routing = os.path.join(os.path.dirname(site_file), "routing.json")
-            hosts = (system_config().read_routing(routing).get("callers") or {}).get("hosts") or {}
+            read_routing = cast("Callable[[str], dict[str, dict[str, dict[str, object]]]]", getattr(system_config(), "read_routing"))
+            hosts = (read_routing(routing).get("callers") or {}).get("hosts") or {}
             for alias, entry in hosts.items():
-                if short in [str(one).split(".")[0].lower() for one in (entry or {}).get("hostnames") or []]:
+                hostnames = cast("dict[str, Iterable[object]]", entry or {}).get("hostnames", ())
+                if short in [str(one).split(".")[0].lower() for one in hostnames or ()]:
                     _ALIAS[site_file] = alias
                     break
         except (OSError, ValueError, AttributeError, TypeError):
@@ -154,21 +171,20 @@ def this_host(site_file=None):
     return _ALIAS[site_file]
 
 
-def registered(site=None, host=None, modules=None):
+def registered(site: Mapping[str, object] | None = None, host: str | None = None, modules: str | None = None) -> list[str]:
     """The names of the plugs that the site file registers for this host, sorted: outside_runners.plugs is
     {name: [host, ...]}. A name is used only when it matches NAME and plugs/<name>/ of this release is a real folder;
     a registered name with no folder is named once on stderr and counts as not installed. site: by default the
     settings of the release or home site file: a caller's COMPUTE_SITE_CONFIG cannot register a plug."""
-    if site is None:
-        import site_config
-        site = site_config.load(site_config.source(caller=False))
-    table = ((site or {}).get("outside_runners") or {}).get("plugs")
+    table = _outside_settings(_site_settings() if site is None else site).get("plugs")
     host = this_host() if host is None else host
-    found = []
-    for name, hosts in sorted(table.items()) if isinstance(table, dict) else ():
+    found: list[str] = []
+    modules = MODULES if modules is None else modules
+    entries = cast("dict[object, object]", table).items() if isinstance(table, dict) else ()
+    for name, hosts in sorted(entries, key=lambda pair: cast(str, pair[0])):
         if not (isinstance(name, str) and NAME.fullmatch(name) and isinstance(hosts, list) and host in hosts):
             continue
-        folder = os.path.join(MODULES if modules is None else modules, name)
+        folder = os.path.join(modules, name)
         if os.path.isdir(folder) and not os.path.islink(folder):
             found.append(name)
         elif name not in _WARNED:
@@ -178,34 +194,30 @@ def registered(site=None, host=None, modules=None):
     return found
 
 
-def _ours(info, kind):
+def _ours(info: os.stat_result, kind: Callable[[int], bool]) -> bool:
     return info.st_uid == os.getuid() and kind(info.st_mode)
 
 
-def plugs(folder=None, names=None) -> List[Plug]:
+def plugs(folder: str | None = None, names: Iterable[str] | None = None) -> list[Plug]:
     """The plugs of this host: each registered name (names; default registered()) with a `<name>.sock` socket in the
     folder. The folder must be a real folder of our uid with mode 0700, each socket a real socket of our uid;
     anything else is skipped, and so is the socket of a name that is not registered. [] = local hosts only."""
-    names = registered() if names is None else names
-    folder = folder or plug_folder()
-    try:
+    names, folder = (registered() if names is None else names), (folder or plug_folder())
+    info = None
+    with suppress(OSError):
         info = os.lstat(folder) if folder and names else None
-    except OSError:
+    if folder is None or info is None or not _ours(info, stat.S_ISDIR) or stat.S_IMODE(info.st_mode) & 0o077:
         return []
-    if info is None or not _ours(info, stat.S_ISDIR) or stat.S_IMODE(info.st_mode) & 0o077:
-        return []
-    found = []
+    found: list[Plug] = []
     for name in names:
         path = os.path.join(folder, name + ".sock")
-        try:
+        with suppress(OSError):
             if _ours(os.lstat(path), stat.S_ISSOCK):
                 found.append(Plug(name, path))
-        except OSError:
-            continue
     return found
 
 
-def _check_socket(plug):
+def _check_socket(plug: Plug) -> None:
     try:
         info = os.lstat(plug.path)
     except OSError:
@@ -214,15 +226,14 @@ def _check_socket(plug):
         raise PlugError("absent", "plug socket is not ours")
 
 
-# ---- the wire ------------------------------------------------------------------------------------------------
 class _Lines:
     """Newline-delimited JSON from one connection, each read bounded by a monotonic deadline."""
 
-    def __init__(self, sock):
-        self.sock = sock
-        self.buffer = b""
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock: socket.socket = sock
+        self.buffer: bytes = b""
 
-    def read(self, deadline):
+    def read(self, deadline: float) -> dict[str, object] | None:
         """The next line as a dict with v == V, or None at end of stream. PlugError slow or invalid."""
         while b"\n" not in self.buffer:
             if len(self.buffer) > LINE_MAX:
@@ -237,77 +248,93 @@ class _Lines:
                 raise PlugError("slow", "plug slow")
             except OSError:
                 return None
+            if not chunk and self.buffer:
+                raise PlugError("invalid", "plug reply invalid: no newline")
             if not chunk:
-                if self.buffer:
-                    raise PlugError("invalid", "plug reply invalid: no newline")
                 return None
             self.buffer += chunk
         line, self.buffer = self.buffer.split(b"\n", 1)
         if len(line) > LINE_MAX:
             raise PlugError("invalid", "plug reply invalid: line too long")
-        try:
-            value = json.loads(line)
-        except (ValueError, RecursionError):
-            raise PlugError("invalid", "plug reply invalid: not JSON")
-        if not isinstance(value, dict):
-            raise PlugError("invalid", "plug reply invalid: not an object")
-        if type(value.get("v")) is not int or value["v"] != V:
-            raise PlugError("invalid", "plug reply invalid: v is %r" % (value.get("v"),))
-        if "error" in value:
-            error = str(value.get("error"))[:160]
-            raise PlugError("unknown" if error.startswith("unknown op") else "invalid",
-                            "plug refused the request: %s" % error)
-        return value
+        return _reply(line)
 
 
-def _open(plug, request, deadline):
+def _reply(line: bytes) -> dict[str, object]:
+    try:
+        raw = cast(object, json.loads(line))
+    except (ValueError, RecursionError):
+        raise PlugError("invalid", "plug reply invalid: not JSON")
+    if not isinstance(raw, dict):
+        raise PlugError("invalid", "plug reply invalid: not an object")
+    value = cast("dict[str, object]", raw)
+    version = value.get("v")
+    if type(version) is not int or version != V:
+        raise PlugError("invalid", "plug reply invalid: v is %r" % (version,))
+    if "error" in value:
+        error = str(value["error"])[:160]
+        raise PlugError("unknown" if error.startswith("unknown op") else "invalid",
+                        "plug refused the request: %s" % error)
+    return value
+
+
+def _open(plug: Plug, request: Mapping[str, object], deadline: float) -> socket.socket:
     _check_socket(plug)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.settimeout(max(deadline - time.monotonic(), 0.001))
         sock.connect(plug.path)
         sock.sendall(json.dumps(dict(request, v=V), separators=(",", ":")).encode() + b"\n")
-    except socket.timeout:
-        sock.close()
-        raise PlugError("slow", "plug slow")
     except OSError as error:
         sock.close()
+        if isinstance(error, socket.timeout):
+            raise PlugError("slow", "plug slow")
         raise PlugError("absent", "plug absent: %s" % type(error).__name__)
     return sock
 
 
-def _call(plug, request, timeout_s):
+def _call(plug: Plug, request: Mapping[str, object], timeout_s: float) -> dict[str, object]:
     """One request, one reply, within one total deadline."""
     deadline = time.monotonic() + timeout_s
     sock = _open(plug, request, deadline)
-    try:
+    with sock:
         reply = _Lines(sock).read(deadline)
-    finally:
-        sock.close()
     if reply is None:
         raise PlugError("invalid", "plug reply invalid: closed without a reply")
     return reply
 
 
 NUMBER = (int, float)
+LIVE = ("cpu_pct", "mem_pct", "mem_used_gb", "mem_limit_gb", "cpus")
 
 
-def _fields(value, spec, what):
+def _number(value: object) -> bool:
+    return isinstance(value, NUMBER) and not isinstance(value, bool) and value == value and 0 <= value < float("inf")
+
+
+def live_numbers(live: Mapping[str, object]) -> dict[str, object]:
+    """The numbers of a beat's `live` that the contract keeps: the LIVE keys whose values are finite numbers >= 0."""
+    return {key: live[key] for key in LIVE if _number(live.get(key))}
+
+
+def _fields(value: Mapping[str, object], spec: Mapping[str, object], what: str) -> dict[str, object]:
     """The fields of spec from value, each checked: a type, a tuple of allowed values, or (type, None) for optional."""
-    out = {}
+    out: dict[str, object] = {}
     for name, rule in spec.items():
         got = value.get(name)
-        optional = isinstance(rule, tuple) and len(rule) == 2 and rule[1] is None
-        if optional and got is None:
-            out[name] = None
-            continue
-        kind = rule[0] if optional else rule
-        if isinstance(kind, tuple) and all(isinstance(one, str) for one in kind):
-            ok = got in kind
+        kind = rule
+        if isinstance(rule, tuple):
+            parts = cast("tuple[object, ...]", rule)
+            if len(parts) == 2 and parts[1] is None:
+                if got is None:
+                    out[name] = None
+                    continue
+                kind = parts[0]
+        if isinstance(kind, tuple) and all(isinstance(one, str) for one in cast("tuple[object, ...]", kind)):
+            ok = got in cast("tuple[object, ...]", kind)
         elif kind is NUMBER:
-            ok = isinstance(got, NUMBER) and not isinstance(got, bool) and got == got and 0 <= got < float("inf")
+            ok = _number(got)
         else:
-            ok = isinstance(got, kind) and not (kind is int and isinstance(got, bool))
+            ok = isinstance(got, cast("type[object] | tuple[type[object], ...]", kind)) and not (kind is int and isinstance(got, bool))
         if not ok:
             raise PlugError("invalid", "plug reply invalid: %s.%s" % (what, name))
         out[name] = got
@@ -315,7 +342,7 @@ def _fields(value, spec, what):
 
 
 HELLO = {"name": str, "label": str, "version": str, "health": HEALTH, "why": (str, None)}
-JOB_FIELDS = ("job", "lane", "kind", "project", "age_s", "holding", "local_room")     # the request of offer and quote
+JOB_FIELDS = ("job", "lane", "kind", "project", "age_s", "holding", "local_room")
 QUOTE = {"take": bool, "why": (str, None), "cost": COSTS, "eta_s": NUMBER, "class": (str, None), "valid_s": NUMBER}
 OFFER = dict(QUOTE, ticket=(str, None))
 CANCEL = {"confirmed": bool, "why": (str, None)}
@@ -327,47 +354,45 @@ FACTS = {"machine": (str, None), "cpu_model": (str, None), "copy_in_s": (NUMBER,
          "cancel": (("confirmed", "unconfirmed"), None), "timeout": (bool, None), "remote_ref": (dict, None)}
 
 
-def hello(plug: Plug, timeout_s=1.0) -> Hello:
+def hello(plug: Plug, timeout_s: float = 1.0) -> Hello:
     one = _fields(_call(plug, {"op": "hello"}, timeout_s), HELLO, "hello")
-    return Hello(one["name"], one["label"], one["version"], one["health"], one["why"] or "")
+    one["why"] = one["why"] or ""
+    return Hello._make(one.values())
 
 
-def status(plug: Plug, timeout_s=1.0) -> dict:
+def status(plug: Plug, timeout_s: float = 1.0) -> dict[str, object]:
     """Display only: health, why, busy, waiting, starts_today, by [[purpose, busy, waiting]]."""
     return _fields(_call(plug, {"op": "status"}, timeout_s), STATUS, "status")
 
 
-def drain(plug: Plug, for_s, timeout_s=1.0) -> Optional[int]:
+def drain(plug: Plug, for_s: float, timeout_s: float = 1.0) -> int | None:
     """Ask the plug to take no new job for for_s seconds (0 ends the drain); its runs go on. -> its busy count, or
     None when the plug does not know `drain`: the caller can then only wait for status.busy. For a deploy that
     restarts the plug, never for a job. Raises PlugError as hello does."""
     try:
-        return _fields(_call(plug, {"op": "drain", "for_s": for_s}, timeout_s), {"busy": int}, "drain")["busy"]
+        return cast(int, _fields(_call(plug, {"op": "drain", "for_s": for_s}, timeout_s), {"busy": int}, "drain")["busy"])
     except PlugError as error:
         if error.kind == "unknown":
             return None
         raise
 
 
-def _no(why):
+def _strike_quietly(plug: Plug, rest_file: str | None) -> None:
+    with suppress(OSError):
+        strike(plug, rest_file)
+
+
+def _no(why: str) -> Offer:
     return Offer(False, why, "free", 0.0, "", 0.0)
 
 
-def _strike_quietly(plug, rest_file):
-    try:
-        strike(plug, rest_file)
-    except OSError:
-        pass
-
-
-def _ask(plug, op, job, needs, timeout_s, allow_paid, rest_file):
-    """offer or quote: (the checked reply, None) or (None, the why of a no). A slow or invalid reply is a strike. An
+def _ask(plug: Plug, op: str, job: Mapping[str, object], needs: Mapping[str, object],
+         timeout_s: float, allow_paid: bool, rest_file: str | None) -> Offer:
+    """Offer or quote as an Offer with an empty ticket for a quote. A slow or invalid reply is a strike. An
     `unknown op` reply raises PlugError unknown for quote and is invalid for offer, which every plug knows."""
-    try:
+    with suppress(OSError):
         if resting(plug, rest_file):
-            return None, "plug resting"
-    except OSError:
-        pass
+            return _no("plug resting")
     try:
         one = _fields(_call(plug, dict(job, op=op, needs=needs), timeout_s), OFFER if op == "offer" else QUOTE, op)
     except PlugError as error:
@@ -375,96 +400,101 @@ def _ask(plug, op, job, needs, timeout_s, allow_paid, rest_file):
             raise
         if error.kind != "absent":
             _strike_quietly(plug, rest_file)
-        return None, error.why
+        return _no(error.why)
     if op == "offer" and one["take"] and not one["ticket"]:
         _strike_quietly(plug, rest_file)
-        return None, "plug reply invalid: offer.ticket"
+        return _no("plug reply invalid: offer.ticket")
     if one["take"] and one["cost"] != "free" and not allow_paid:
-        return None, "paid offer refused: outside_runners.allow_paid is false"
-    return one, None
+        return _no("paid offer refused: outside_runners.allow_paid is false")
+    one.update(why=one["why"] or "", eta_s=float(cast(float, one["eta_s"])),
+               valid_s=min(float(cast(float, one["valid_s"])), VALID_MAX_S),
+               ticket=(one.get("ticket") or "") if one["take"] else "")
+    one["class"] = one["class"] or ""
+    return Offer._make(one[key] for key in OFFER)
 
 
-def offer(plug: Plug, job: dict, needs: dict, timeout_s=0.5, allow_paid=False, rest_file=None) -> Offer:
+def offer(plug: Plug, job: Mapping[str, object], needs: Mapping[str, object], timeout_s: float = 0.5,
+          allow_paid: bool = False, rest_file: str | None = None) -> Offer:
     """May this plug take the job now? A take holds a place in the plug's running cap and carries the ticket that
     the job's start sends back. Never raises: absent, slow, invalid, resting and paid are take=False. A slow or
     invalid reply counts against the plug (STRIKES in STRIKE_WINDOW_S put it to rest)."""
-    one, why = _ask(plug, "offer", job, needs, timeout_s, allow_paid, rest_file)
-    if one is None:
-        return _no(why)
-    return Offer(one["take"], one["why"] or "", one["cost"], float(one["eta_s"]), one["class"] or "",
-                 min(float(one["valid_s"]), VALID_MAX_S), one["ticket"] or "" if one["take"] else "")
+    return _ask(plug, "offer", job, needs, timeout_s, allow_paid, rest_file)
 
 
-def quote(plug: Plug, job: dict, needs: dict, timeout_s=0.5, allow_paid=False, rest_file=None) -> Optional[Quote]:
+def quote(plug: Plug, job: Mapping[str, object], needs: Mapping[str, object], timeout_s: float = 0.5,
+          allow_paid: bool = False, rest_file: str | None = None) -> Quote | None:
     """Would this plug take the job now? The same request and answer as offer, but the plug holds nothing and makes
     no ticket: for a caller that will not start the job. Sends the job description only, never a path. -> None when
     the plug does not know quote (no answer: no strike, and no offer in its place); otherwise as offer, never
     raises."""
-    job = {name: job[name] for name in JOB_FIELDS if name in job}
     try:
-        one, why = _ask(plug, "quote", job, needs, timeout_s, allow_paid, rest_file)
+        return Quote._make(_ask(plug, "quote", {key: job[key] for key in JOB_FIELDS if key in job},
+                                needs, timeout_s, allow_paid, rest_file)[:6])
     except PlugError:
         return None
-    if one is None:
-        return Quote(False, why, "free", 0.0, "", 0.0)
-    return Quote(one["take"], one["why"] or "", one["cost"], float(one["eta_s"]), one["class"] or "",
-                 min(float(one["valid_s"]), VALID_MAX_S))
 
 
-def cancel(plug: Plug, job: str, lease: str, timeout_s=10.0) -> bool:
+def cancel(plug: Plug, job: str, lease: str, timeout_s: float = 10.0) -> bool:
     """True only when the plug confirms that the run is stopped and its machine released."""
     try:
-        return _fields(_call(plug, {"op": "cancel", "job": job, "lease": lease}, timeout_s), CANCEL, "cancel")["confirmed"]
+        return cast(bool, _fields(_call(plug, {"op": "cancel", "job": job, "lease": lease}, timeout_s), CANCEL, "cancel")["confirmed"])
     except PlugError:
         return False
 
 
-def _end(stage, why, facts=None, exit_code=INFRA_EXIT):
-    return End(exit_code, stage, True, why, 0, "", None, False, facts or {})
+def _end(stage: str, why: str, facts: dict[str, object] | None = None) -> End:
+    return End(INFRA_EXIT, stage, True, why, 0, "", None, False, facts or {})
 
 
-def _machine(name, what):
+def _machine(name: str | None, what: str) -> None:
     """A machine name goes into stderr lines, the queue log and a re-exec environment: no NUL and no line break."""
     if name is not None and any(char in name for char in "\0\n\r"):
         raise PlugError("invalid", "plug reply invalid: %s" % what)
 
 
-def _event(event):
-    """A validated run event; an `out` event gets its decoded bytes as `data`."""
+EVENTS: dict[str, Mapping[str, object]] = {
+    "accepted": {"lease": str, "machine": str, "cost": COSTS}, "phase": {"name": PHASES, "t": NUMBER},
+    "out": {"fd": int, "b64": str}, "beat": {"t": NUMBER}, "end": END,
+}
+
+
+def _event(event: dict[str, object]) -> dict[str, object]:
+    """A validated run event; an `out` event gets its decoded bytes as `data`. A beat's `live` is
+    filtered, never rejected: a bad sample never ends a run."""
     kind = event.get("ev")
+    if not isinstance(kind, str) or kind not in EVENTS:
+        raise PlugError("invalid", "plug reply invalid: event %r" % (kind,))
+    checked = _fields(event, EVENTS[kind], kind)
     if kind == "accepted":
-        _machine(_fields(event, {"lease": str, "machine": str, "cost": COSTS}, "accepted")["machine"], "accepted.machine")
-    elif kind == "phase":
-        _fields(event, {"name": PHASES, "t": NUMBER}, "phase")
+        _machine(cast(str, checked["machine"]), "accepted.machine")
     elif kind == "out":
-        _fields(event, {"fd": int, "b64": str}, "out")
         try:
-            data = base64.b64decode(event["b64"], validate=True)
+            data = base64.b64decode(cast(str, checked["b64"]), validate=True)
         except (binascii.Error, ValueError):
             raise PlugError("invalid", "plug reply invalid: out.b64")
-        if event["fd"] not in (1, 2) or len(data) > OUT_MAX:
+        if checked["fd"] not in (1, 2) or len(data) > OUT_MAX:
             raise PlugError("invalid", "plug reply invalid: out")
-        event = dict(event, data=data)
+        return dict(event, data=data)
     elif kind == "beat":
-        _fields(event, {"t": NUMBER}, "beat")
+        live = event.pop("live", None)
+        if isinstance(live, dict):
+            event["live"] = live_numbers(cast("dict[str, object]", live))
     elif kind == "end":
-        _fields(event, END, "end")
-        if not 0 <= event["exit"] <= 255 or event["copied"] < 0:
+        if not 0 <= cast(int, checked["exit"]) <= 255 or cast(int, checked["copied"]) < 0:
             raise PlugError("invalid", "plug reply invalid: end.exit or end.copied")
-        facts = _fields(event["facts"] or {}, FACTS, "end.facts")
-        _machine(facts["machine"], "end.facts.machine")
-        _fields(facts["phases"] or {}, dict.fromkeys(facts["phases"] or (), NUMBER), "end.facts.phases")
-    else:
-        raise PlugError("invalid", "plug reply invalid: event %r" % (kind,))
+        facts = _fields(cast("dict[str, object]", checked["facts"] or {}), FACTS, "end.facts")
+        _machine(cast("str | None", facts["machine"]), "end.facts.machine")
+        phases = cast("dict[str, object]", facts["phases"] or {})
+        _fields(phases, dict.fromkeys(phases, NUMBER), "end.facts.phases")
     return event
 
 
-def start(plug: Plug, run: dict, on_event: Callable[[dict], None], first_event_s=10.0, beat_s=90.0,
-          allow_paid=False, cancel_s=10.0, rest_file=None, accept_max_s=ACCEPT_MAX_S,
-          grace_s=None) -> End:
+def start(plug: Plug, run: Mapping[str, object], on_event: Callable[[dict[str, object]], None],
+          first_event_s: float = 10.0, beat_s: float = 90.0, allow_paid: bool = False, cancel_s: float = 10.0,
+          rest_file: str | None = None, accept_max_s: float = ACCEPT_MAX_S, grace_s: float | None = None) -> End:
     """Run one job on the plug. run: the start fields of the contract (job, ticket, needs, root, files, argv,
-    deadline_s, ...). on_event gets every validated event after `accepted`, before `end`. Never raises for a plug
-    failure: it returns an End.
+    deadline_s, ...). on_event gets every validated event after `accepted`, before `end`, except a beat without
+    `live`. Never raises for a plug failure: it returns an End.
 
     - run.deadline_s must be a positive number: without it nothing is sent (stage prepare, infra). The same for a
       grace_s that is not a finite number >= 0.
@@ -477,145 +507,155 @@ def start(plug: Plug, run: dict, on_event: Callable[[dict], None], first_event_s
     - After `accepted`, no `end` within deadline_s + grace_s, whatever beats arrive: cancel; exit TIMEOUT_EXIT, not
       infra, facts.timeout true, as a local command stopped at its deadline. Beats prove liveness, not progress.
       grace_s defaults to deadline_s, at most DEADLINE_GRACE_S: a short job gets a short grace."""
-    limit = run.get("deadline_s")
-    try:
-        limit = None if isinstance(limit, bool) or not isinstance(limit, NUMBER) else float(limit)
-    except OverflowError:
-        limit = None
-    if limit is None or not 0 < limit < float("inf"):
+    limit = _deadline(run.get("deadline_s"))
+    if limit is None:
         return _end("prepare", "start needs a positive deadline_s")
     if grace_s is None:
         grace_s = min(limit, DEADLINE_GRACE_S)
-    elif isinstance(grace_s, bool) or not isinstance(grace_s, NUMBER) or not 0 <= grace_s < float("inf"):
+    elif not _number(grace_s):
         return _end("prepare", "start needs a finite grace_s that is not negative")
     request = dict(run, op="start", require={"cost": "any" if allow_paid else "free"})
     began = time.monotonic()
-    run_until = None
     deadline = began + first_event_s
     try:
         sock = _open(plug, request, deadline)
     except PlugError as error:
         _rest_quietly(plug, rest_file)
         return _end("prepare", error.why)
+    with sock:
+        return _stream(_Lines(sock), plug, run, on_event, deadline, began + accept_max_s, beat_s,
+                       limit, grace_s, allow_paid, cancel_s, rest_file)
+
+
+def _deadline(value: object) -> float | None:
+    if not isinstance(value, NUMBER) or isinstance(value, bool):
+        return None
+    try:
+        limit = float(value)
+    except OverflowError:
+        return None
+    return limit if 0 < limit < float("inf") else None
+
+
+def _read_event(lines: _Lines, deadline: float, lease: str | None) -> dict[str, object]:
+    reply = lines.read(deadline)
+    if reply is None:
+        raise PlugError("closed", "plug closed the run")
+    event = _event(reply)
+    kind = event["ev"]
+    if lease is None and kind not in ("accepted", "end", "beat") and not (
+            kind == "phase" and event["name"] == "prepare"):
+        raise PlugError("invalid", "plug reply invalid: %s before accepted" % kind)
+    return event
+
+
+def _stream(lines: _Lines, plug: Plug, run: Mapping[str, object], on_event: Callable[[dict[str, object]], None],
+            deadline: float, run_until: float, beat_s: float, limit: float, grace_s: float,
+            allow_paid: bool, cancel_s: float, rest_file: str | None) -> End:
     lease, stage = None, "prepare"
-
-    def later(name):
-        return name if PHASES.index(name) > PHASES.index(stage) else stage
-    try:
-        lines = _Lines(sock)
-        while True:
-            try:
-                event = lines.read(deadline)
-                if event is None:
-                    raise PlugError("closed", "plug closed the run")
-                event = _event(event)
-                kind = event["ev"]
-                if lease is None and kind not in ("accepted", "end", "beat") and not (
-                        kind == "phase" and event["name"] == "prepare"):
-                    raise PlugError("invalid", "plug reply invalid: %s before accepted" % kind)
-            except PlugError as error:
-                if lease is None:
-                    _rest_quietly(plug, rest_file)
-                    return _end("prepare", error.why)
-                confirmed = cancel(plug, run.get("job", ""), lease, cancel_s)
-                facts = {"cancel": "confirmed" if confirmed else "unconfirmed", "lease": lease}
-                if error.kind == "slow" and time.monotonic() >= run_until:
-                    return End(TIMEOUT_EXIT, stage, False, "no end within deadline_s %g s + %g s; cancel %s" % (
-                        limit, grace_s, "confirmed" if confirmed else "not confirmed"), 0, "", None, False,
-                        dict(facts, timeout=True))
-                return _end(stage, "%s; cancel %s" % (error.why, "confirmed" if confirmed else "not confirmed"), facts)
-            deadline = time.monotonic() + beat_s
+    while True:
+        try:
+            event = _read_event(lines, deadline, lease)
+        except PlugError as error:
             if lease is None:
-                deadline = min(deadline, began + accept_max_s)
-            else:
-                deadline = min(deadline, run_until)
-            if kind == "accepted":
-                if lease is not None:
-                    continue
-                lease = event["lease"]
-                run_until = time.monotonic() + limit + grace_s
-                deadline = min(time.monotonic() + beat_s, run_until)
-                if event["cost"] != "free" and not allow_paid:
-                    confirmed = cancel(plug, run.get("job", ""), lease, cancel_s)
-                    return _end("prepare", "paid run refused: outside_runners.allow_paid is false",
-                                {"cancel": "confirmed" if confirmed else "unconfirmed", "lease": lease})
-            elif kind == "phase":
-                stage = later(event["name"])
-            elif kind == "out":
-                stage = later("execution")
-            elif kind == "end":
-                if lease is None and event["stage"] != "prepare":
-                    _rest_quietly(plug, rest_file)
-                    return _end("prepare", "plug reply invalid: end before accepted")
-                return End(event["exit"], later(event["stage"]), event["infra"], event["why"] or "",
-                           event["copied"], event["env_id"] or "", event["refused"], event["out_overflow"],
-                           dict(event["facts"] or {}, lease=lease))
-            if lease is not None and kind != "beat":
-                on_event(event)
-    finally:
-        sock.close()
+                _rest_quietly(plug, rest_file)
+                return _end("prepare", error.why)
+            return _interrupted(plug, run, lease, cancel_s, error, run_until, stage, limit, grace_s)
+        deadline = min(time.monotonic() + beat_s, run_until)
+        kind = event["ev"]
+        if kind == "accepted":
+            if lease is not None:
+                continue
+            lease = cast(str, event["lease"])
+            run_until = time.monotonic() + limit + grace_s
+            deadline = min(time.monotonic() + beat_s, run_until)
+            if event["cost"] != "free" and not allow_paid:
+                return _end("prepare", "paid run refused: outside_runners.allow_paid is false",
+                            _cancel_run(plug, run, lease, cancel_s))
+        elif kind == "end":
+            return _finish(event, plug, lease, stage, rest_file)
+        elif kind in ("phase", "out"):
+            next_stage = "execution" if kind == "out" else cast(str, event["name"])
+            stage = max(stage, next_stage, key=PHASES.index)
+        if lease is not None and (kind != "beat" or "live" in event):
+            on_event(event)
 
 
-def _rest_quietly(plug, rest_file):
-    try:
+def _interrupted(plug: Plug, run: Mapping[str, object], lease: str, cancel_s: float, error: PlugError,
+                 run_until: float, stage: str, limit: float, grace_s: float) -> End:
+    facts = _cancel_run(plug, run, lease, cancel_s)
+    how = "confirmed" if facts["cancel"] == "confirmed" else "not confirmed"
+    if error.kind == "slow" and time.monotonic() >= run_until:
+        return End(TIMEOUT_EXIT, stage, False, "no end within deadline_s %g s + %g s; cancel %s" % (
+            limit, grace_s, how), 0, "", None, False, dict(facts, timeout=True))
+    return _end(stage, "%s; cancel %s" % (error.why, how), facts)
+
+
+def _cancel_run(plug: Plug, run: Mapping[str, object], lease: str, timeout: float) -> dict[str, object]:
+    return {"cancel": "confirmed" if cancel(plug, cast(str, run.get("job", "")), lease, timeout)
+            else "unconfirmed", "lease": lease}
+
+
+def _finish(event: dict[str, object], plug: Plug, lease: str | None, stage: str, rest_file: str | None) -> End:
+    if lease is None and event["stage"] != "prepare":
+        _rest_quietly(plug, rest_file)
+        return _end("prepare", "plug reply invalid: end before accepted")
+    fields = {**event, "stage": max(stage, cast(str, event["stage"]), key=PHASES.index),
+              "why": event["why"] or "", "env_id": event["env_id"] or "",
+              "facts": dict(cast("dict[str, object]", event["facts"] or {}), lease=lease)}
+    return End._make(fields[key] for key in End._fields)
+
+
+def _rest_quietly(plug: Plug, rest_file: str | None) -> None:
+    with suppress(OSError):
         rest(plug, rest_file=rest_file)
-    except OSError:
-        pass
 
 
-# ---- rest state: one file shared by every heavy process -----------------------------------------------------
-def _with_rest(path, change=None):
+def _with_rest(path: str | None, change: Callable[[dict[str, object]], None] | None = None) -> dict[str, object]:
     """Read (and with change, rewrite) the rest file under an exclusive lock. -> the state after the change."""
+    from io_state import read_object, write_atomic
+    from locks import held
+
     path = path or REST_FILE
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    with open(path + ".lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            with open(path) as handle:
-                state = json.load(handle)
-            state = state if isinstance(state, dict) else {}
-        except (OSError, ValueError):
-            state = {}
+    with held(path + ".lock"):
+        state = read_object(path)
         if change is not None:
             change(state)
-            temporary = "%s.%d" % (path, os.getpid())
-            with open(temporary, "w") as handle:
-                json.dump(state, handle, sort_keys=True)
-            os.replace(temporary, path)
+            write_atomic(path, json.dumps(state, sort_keys=True).encode())
         return state
 
 
-def _entry(state, plug):
+def _entry(state: Mapping[str, object], plug: Plug) -> dict[str, object]:
     one = state.get(plug.name)
-    return one if isinstance(one, dict) else {}
+    return cast("dict[str, object]", one) if isinstance(one, dict) else {}
 
 
-def resting(plug: Plug, rest_file=None, now=None) -> bool:
+def resting(plug: Plug, rest_file: str | None = None, now: float | None = None) -> bool:
     now = time.time() if now is None else now
     until = _entry(_with_rest(rest_file), plug).get("until")
     return isinstance(until, NUMBER) and now < until
 
 
-def rest(plug: Plug, seconds=REST_S, rest_file=None, now=None):
+def rest(plug: Plug, seconds: float = REST_S, rest_file: str | None = None, now: float | None = None) -> None:
     now = time.time() if now is None else now
 
-    def change(state):
+    def change(state: dict[str, object]) -> None:
         state[plug.name] = dict(_entry(state, plug), until=now + seconds, strikes=[])
     _with_rest(rest_file, change)
 
 
-def strike(plug: Plug, rest_file=None, now=None) -> bool:
+def strike(plug: Plug, rest_file: str | None = None, now: float | None = None) -> bool:
     """Count one slow or invalid reply. -> True when this strike put the plug to rest."""
     now = time.time() if now is None else now
-    rested = []
+    rested = False
 
-    def change(state):
+    def change(state: dict[str, object]) -> None:
+        nonlocal rested
         one = _entry(state, plug)
-        strikes = [t for t in one.get("strikes") or () if isinstance(t, NUMBER) and now - t < STRIKE_WINDOW_S]
-        strikes.append(now)
-        if len(strikes) >= STRIKES:
-            one, strikes = dict(one, until=now + REST_S), []
-            rested.append(True)
-        state[plug.name] = dict(one, strikes=strikes)
+        previous = cast(Iterable[object], one.get("strikes") or ())
+        strikes = [t for t in previous if isinstance(t, NUMBER) and now - t < STRIKE_WINDOW_S] + [now]
+        rested = len(strikes) >= STRIKES
+        state[plug.name] = dict(one, until=now + REST_S, strikes=[]) if rested else dict(one, strikes=strikes)
     _with_rest(rest_file, change)
-    return bool(rested)
+    return rested

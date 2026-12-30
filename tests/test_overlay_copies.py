@@ -1,4 +1,4 @@
-"""Rules R018, R019 and R022 govern per-job copies (APFS clones on macOS).
+"""Per-job copies (APFS clones on macOS).
 
 Test per-repository settings, copy names, reaping and router integration.
 """
@@ -273,7 +273,7 @@ class Wiring(unittest.TestCase):
         source = read(r.__file__)
         for text in ('overlay_release_for_record(record, "outputs saved")',
                      'overlay_release_for_record(cancelled, "reservation cancelled")',
-                     'out["overlays"] = reap_overlays(',
+                     'guarded("overlays", "reap_overlays", lambda: reap_overlays(',
                      'if os.path.exists(cache) and LINUX and lower_in_use(cache):',
                      "if overlay_copy_name(name):\n            busy.add(name)"):
             self.assertIn(text, source)
@@ -281,11 +281,11 @@ class Wiring(unittest.TestCase):
     def test_cow_seed_request_only_for_linux_1_work_overlays(self):
         import heavy
         name = "ovl-20260101211533-c8ea"
-        with mock.patch.object(heavy, "_GATE_JOB", {"named_lane": "work"}):
+        with mock.patch.object(heavy, "_GATE_JOB", heavy.job_record.Job({"named_lane": "work"})):
             self.assertTrue(heavy.SSHBackend.uses_cheap_seed(SimpleNamespace(name=heavy.AGENT_HOME_HOST), name))
             self.assertFalse(heavy.SSHBackend.uses_cheap_seed(SimpleNamespace(name=T("{mini3}")), name))
             self.assertFalse(heavy.SSHBackend.uses_cheap_seed(SimpleNamespace(name=heavy.AGENT_HOME_HOST), None))
-        with mock.patch.object(heavy, "_GATE_JOB", {"named_lane": "gate"}):
+        with mock.patch.object(heavy, "_GATE_JOB", heavy.job_record.Job({"named_lane": "gate"})):
             self.assertFalse(heavy.SSHBackend.uses_cheap_seed(SimpleNamespace(name=heavy.AGENT_HOME_HOST), name))
 
 

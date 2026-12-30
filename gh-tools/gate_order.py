@@ -1,29 +1,25 @@
-"""Keep branch heads and exact reverts out of the PR queues."""
-import concurrent.futures
+"""Find exact reverts: the gate runs them in the branch head pools, ahead of PR work."""
+from __future__ import annotations
+
 import re
+from typing import Literal, Protocol
 
 
 REVERTS = re.compile(r'^This reverts commit ([0-9a-f]{40})\.?$', re.M)
 
 
-def reverted(git, branch, head, merge_tree):
-    """The commit on branch that the PR undoes exactly, or None.
+class _Git(Protocol):
+    def __call__(self, *args: str, check: Literal[False]) -> str | None: ...
 
-    A `This reverts commit X` line in a PR commit names a candidate; it is no proof. The proof: X is on the branch,
-    and reverting X on the branch tip (a merge of X^1 with X as the base) gives the PR's own test merge tree.
-    """
-    messages = git('log', '--format=%B', f'refs/heads/{branch}..{head}', check=False) or ''
-    for sha in dict.fromkeys(REVERTS.findall(messages)):
-        if git('merge-base', '--is-ancestor', sha, f'refs/heads/{branch}', check=False) is None:
+
+def reverted(git: _Git, branch: str, head: str, merge_tree: str) -> str | None:
+    """Prove the named revert by ancestry and by its exact merge tree."""
+    ref = f'refs/heads/{branch}'
+    messages = git('log', '--format=%B', f'{ref}..{head}', check=False) or ''
+    for sha in dict.fromkeys(match.group(1) for match in REVERTS.finditer(messages)):
+        if git('merge-base', '--is-ancestor', sha, ref, check=False) is None:
             continue
-        undone = git('merge-tree', '--write-tree', '--merge-base', sha, f'refs/heads/{branch}', sha + '^1',
-                     check=False)
+        undone = git('merge-tree', '--write-tree', '--merge-base', sha, ref, sha + '^1', check=False)
         if undone and undone.split()[0] == merge_tree:
             return sha
     return None
-
-
-def pools(pr_suites, pr_targets):
-    """Return separate pools for PR work and protected-branch work: a head never waits behind a PR."""
-    return (concurrent.futures.ThreadPoolExecutor(pr_suites), concurrent.futures.ThreadPoolExecutor(pr_targets),
-            concurrent.futures.ThreadPoolExecutor(pr_targets), concurrent.futures.ThreadPoolExecutor(pr_suites))

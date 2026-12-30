@@ -1,7 +1,6 @@
-"""the git-seed and remote-ref pack shipping of a small pack used a FIXED 180 s idle
-limit and printed no progress, so a slow link ended every small pack as exit 30 (Web 2f41/0fe3: 40 min of lost
-copy-ins). Now every call site reads sync.copyin_idle_s fresh, and the pack rsync prints progress."""
+"""Pack transfers must report progress and respect sync.copyin_idle_s on slow links."""
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -28,8 +27,69 @@ class Limits(unittest.TestCase):
         with open(os.path.join(ROOT, "router", "heavy.py")) as stream:
             text = stream.read()
         self.assertNotIn("idle_s=180", text)
-        self.assertEqual(text.count("self.copy_in_rsync(cmd)"), 6)
-        self.assertEqual(text.count('cmd = [RSYNC, "-W", "--info=progress2", "--timeout="'), 3)
+        self.assertEqual(text.count("self.copy_in_rsync(cmd)"), 2)
+        self.assertEqual(text.count('cmd = [RSYNC, "-W", "--info=progress2", "--timeout="'), 1)
+
+    def test_ship_pack_and_git_history_use_copy_in_rsync_with_progress_and_slot_bounds(self):
+        cfg = {"sync": {"copyin_idle_s": 180}, "seeds": {"slot_free_mb": 10, "pack_slot_wait_s": 5}}
+        backend = heavy.SSHBackend("m1", {"ssh_host": "m1", "base_dir": "/srv/cr"}, cfg)
+        seen = []
+
+        def fake_rsync(cmd):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(backend, "copy_in_rsync", side_effect=fake_rsync), \
+                mock.patch.object(heavy, "record_copy_in") as recorded, \
+                mock.patch.object(heavy, "sync_slot") as slot, \
+                mock.patch.object(backend, "add_copy_in_phases") as phases:
+            backend.ship_git_history("/tmp/a.pack", "wt1", 2_000_000)
+            self.assertEqual(len(seen), 1)
+            self.assertIn("--info=progress2", seen[0])
+            self.assertIn("test ! -L", " ".join(seen[0]))
+            slot.assert_not_called()
+            phases.assert_not_called()
+            recorded.assert_called_once()
+
+            slot.return_value.__enter__.return_value = None
+            slot.return_value.__exit__.return_value = False
+            backend._ship_pack("/tmp/b.pack", "/srv/cr/mirrors/incoming", "/srv/cr/mirrors/incoming/j.pack",
+                               20.0, heavy.seeds_cfg(cfg), say_label="remote-ref")
+            self.assertEqual(len(seen), 2)
+            self.assertIn("--info=progress2", seen[1])
+            self.assertNotIn("test ! -L", " ".join(seen[1]))
+            slot.assert_called_once()
+            phases.assert_called_once()
+            recorded.assert_called_once()
+
+        failed = subprocess.CompletedProcess(["rsync"], 30, "", "timed out")
+        with mock.patch.object(backend, "copy_in_rsync", return_value=failed), \
+                mock.patch.object(heavy, "record_copy_in") as recorded:
+            with self.assertRaisesRegex(RuntimeError, r"pinned Git history transfer failed \(30\): timed out"):
+                backend.ship_git_history("/tmp/c.pack", "wt1", 1000)
+            recorded.assert_not_called()
+
+    def test_small_copy_tree_and_files_match_size_and_file_kind_rules(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "a.txt"), "wb") as stream:
+                stream.write(b"x" * 10)
+            os.makedirs(os.path.join(root, ".git"))
+            with open(os.path.join(root, ".git", "huge"), "wb") as stream:
+                stream.write(b"y" * 100)
+            os.symlink("a.txt", os.path.join(root, "link"))
+            self.assertTrue(heavy.small_copy_tree(root, limit=10))
+            self.assertFalse(heavy.small_copy_tree(root, limit=9))
+            self.assertTrue(heavy.small_copy_files(root, ["a.txt", "link", "dir/"], limit=10))
+            self.assertFalse(heavy.small_copy_files(root, ["a.txt"], limit=9))
+            self.assertFalse(heavy.small_copy_files(root, ["missing.txt"], limit=100))
+            fifo = os.path.join(root, "pipe")
+            os.mkfifo(fifo)
+            self.assertFalse(heavy.small_copy_tree(root, limit=100))
+            self.assertFalse(heavy.small_copy_files(root, ["pipe"], limit=100))
+            os.unlink(fifo)
+            with mock.patch.object(heavy, "SMALL_COPY_MAX_ENTRIES", 1):
+                self.assertFalse(heavy.small_copy_tree(root, limit=100))
+        self.assertFalse(heavy.small_copy_tree("/nonexistent/small-copy-path"))
 
     def test_copy_in_rsync_passes_the_current_idle_limit(self):
         backend = mock.Mock(cfg={"sync": {"copyin_idle_s": 180}})

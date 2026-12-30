@@ -6,3 +6,6 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 The Heavy logo uses Barlow Bold, copyright 2017 The Barlow Project Authors.
 Barlow Bold is licensed under the SIL Open Font License, Version 1.1.
 https://github.com/jpt/barlow
+
+dashboard/factory/chart-kit.js ports the chart finish of Loopo (https://github.com/jubayer910/Loopo),
+Copyright (c) 2026 Ingot UI (ingotui.com), under the MIT licence; the licence text is in that file.

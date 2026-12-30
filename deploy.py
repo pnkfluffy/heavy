@@ -28,32 +28,14 @@ usage:
   A failure on any host puts every node back on the commit it ran before; the error names a node it could not.
 
 Observers only read, so they deploy on their own pointer, BASE/observers-current -> observer-releases/<commit>.
-A unit is an observer when its ExecStart runs from observers-current; host-support/install-user-units.sh links it
+A unit is an observer when its ExecStart runs from observers-current. Link it
 to BASE/observers-current/systemd/<unit>.
 
 exit codes: 0 ok, 1 error, 3 not enrolled (--status), 4 drift (--status), 5 shim refresh failed
 """
-import argparse
-import ast
-import collections
-import shlex
-import contextlib
-import datetime
-import fcntl
-import importlib.util
-import hashlib
-import json
-import re
-import os
-import shutil
-import socket
-import uuid
+import argparse, collections, contextlib, datetime, fcntl, hashlib, importlib.util, json, os, re
+import shlex, shutil, socket, subprocess, sys, tempfile, time, urllib.request, uuid
 from pathlib import Path, PurePosixPath
-import subprocess
-import sys
-import tempfile
-import time
-import urllib.request
 
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO / 'router'))
@@ -69,7 +51,6 @@ SITE = load_module('deploy_site_config', 'router/site_config.py')
 HOME = Path(SITE.REAL_HOME)
 SYSTEM = load_module('deploy_system_config', 'router/system_config.py')
 GATE_STATUS = load_module('deploy_gate_status', 'router/gate_status.py')
-FACTORY_PORT = load_module('deploy_factory_port', 'dashboard/factory/factory_port.py')
 PLUGS = load_module('deploy_plugs', 'plugs/install.py')
 FLEET = load_module('deploy_fleet', 'deploy_fleet.py')
 DeployError, ShimRefreshError, BASE_REL, ssh_argv = FLEET.DeployError, FLEET.ShimRefreshError, FLEET.BASE_REL, FLEET.ssh_argv
@@ -95,7 +76,7 @@ DASHBOARD_UNIT = 'ci-factory-dashboard.service'
 OBSERVERS = 'observers-current'
 OBSERVER_RELEASES = 'observer-releases'
 OBSERVER_MARK = 'compute-router-repo/' + OBSERVERS + '/'
-# A unit that reads its keys from a runtime file at start loses them on a plain restart (systemd/reload-watch.mjs).
+# A unit that reads its keys from a runtime file at start loses them on a plain restart.
 KEYED = re.compile(r'^EnvironmentFile=-%t/', re.M)
 # The live CIQ release of this host (its client is the one heavy imports); the pair check reads its ciq.py.
 CIQ_CURRENT = Path(os.environ.get('CIQ_DIR') or HOME / '.local/share/ciq') / 'current' / 'ciq.py'
@@ -116,8 +97,8 @@ def enrolled(base=None):
         if isinstance(names, list) and name in names:
             raise DeployError('section ' + name + ' is no longer deployed; first run ' + str((base or BASE) / 'current/deploy.py')
                               + ' --unenroll-section ' + name)
-    if (not isinstance(names, list) or any(name not in SECTIONS for name in names)
-            or len(set(names)) != len(names) or any(name not in names for name in DEFAULT_ENROLLED)):
+    if not isinstance(names, list) or any((len(set(names)) != len(names),
+                                           not set(DEFAULT_ENROLLED).issubset(names), not set(names).issubset(SECTIONS))):
         raise DeployError('invalid ' + str(path) + ': ' + json.dumps(names))
     return [name for name in SECTIONS if name in names]
 
@@ -144,7 +125,7 @@ def resolve(ref):
     return git('rev-parse', '--verify', ref + '^{commit}')
 
 def is_commit(value):
-    return len(value) == 40 and all(c in '0123456789abcdef' for c in value)
+    return bool(re.fullmatch('[0-9a-f]{40}', value))
 
 def files(tree, runtime_links=None, sections=None):
     runtime_links = runtime_links or {}
@@ -250,7 +231,7 @@ def read_pointer(name, base=None):
     if not link.is_symlink():
         return None
     value = os.readlink(link)
-    if not value.startswith('releases/') or '/' in value[len('releases/'):]:
+    if any((not value.startswith('releases/'), '/' in value[len('releases/'):])):
         raise DeployError('invalid ' + name + ' release pointer')
     commit = value[len('releases/'):]
     if not is_commit(commit):
@@ -276,7 +257,7 @@ def set_pointer(name, commit, folder='releases'):
     os.replace(temp, path)
 
 @contextlib.contextmanager
-def writer_lock(name='deploy.lock'):
+def writer_lock(name='deploy.lock', *, dry_run=False):
     BASE.mkdir(mode=0o700, exist_ok=True)
     with open(BASE / name, 'a') as lock:
         try:
@@ -288,6 +269,8 @@ def writer_lock(name='deploy.lock'):
         except ValueError as error:
             raise DeployError('unreadable switch journal: ' + describe(error))
         if journal is not None:
+            if dry_run:
+                raise DeployError('unfinished switch requires recovery before a dry run')
             left = undo_switch(journal)
             print('deploy: the switch to %s did not finish; this host is back on %s%s' % (
                 journal['commit'], journal['previous'], ', but NOT its units (' + left + ')' if left else ''), file=sys.stderr)
@@ -744,7 +727,7 @@ def tree_entries(tree):
 def check_config_json(tree, changed):
     for rel in changed:
         path = tree / rel
-        if rel.endswith('.json') and path.is_file() and not path.is_symlink():
+        if all((rel.endswith('.json'), path.is_file(), not path.is_symlink())):
             try:
                 with open(path, encoding='utf-8') as handle:
                     json.load(handle)
@@ -765,7 +748,7 @@ def github_main_head():
         result = git('ls-remote', '--exit-code', CANONICAL_ORIGIN, 'refs/heads/main').split()
     except (OSError, subprocess.SubprocessError):
         result = []
-    if len(result) != 2 or not is_commit(result[0]) or result[1] != 'refs/heads/main':
+    if len(result) != 2 or any((not is_commit(result[0]), result[1] != 'refs/heads/main')):
         raise DeployError('cannot verify the current GitHub main HEAD')
     return result[0]
 
@@ -784,9 +767,8 @@ def gate_state(commit, context=GATE_CONTEXT):
         raise DeployError('cannot read the ' + context + ' status of ' + commit + ': ' + describe(error))
 
 
-# The pair check (Stage 0 PR 4); CIQ deploy.sh has the same rule (ciq.py pair_problem). Releases from before the
-# numbers are known by one line each: CIQ 6d99ce18 added `take_turn` (protocol 3); router 473ff9cb refuses a managed
-# host without a placement turn (it needs 3), and Stage 0 PR 3 limits that refusal to protocol 3 (it takes 2 and 3).
+# Infer the supported protocols when a release predates explicit version numbers.
+    # Protocol 3 adds CPU placement turns. Older queues can only offer protocol 2.
 def ciq_proto_of(text):
     if found := re.search(r'^PROTO = \((\d+), (\d+)\)', text, re.M):
         return int(found.group(1)), int(found.group(2))
@@ -814,7 +796,7 @@ def pair_problem(ciq_text, heavy_text):
             + str(speaks) + '. Order: deploy CIQ before the router, roll back the router before CIQ. Now: ' + fix)
 
 def verify_pair(tree):
-    """Refuse a router release that cannot use the live CIQ release. CIQ_PAIR_OVERRIDE=<owner message id> overrides."""
+    """Refuse a router release that cannot use the live CIQ release. CIQ_PAIR_OVERRIDE=<numeric approval ID> overrides."""
     heavy = tree / 'router' / 'heavy.py'
     if not CIQ_CURRENT.is_file() or not heavy.is_file():
         print('pair check: no CIQ release at ' + str(CIQ_CURRENT) + ' or no router/heavy.py; not checked')
@@ -824,8 +806,8 @@ def verify_pair(tree):
         return
     owner = os.environ.get('CIQ_PAIR_OVERRIDE', '')
     if not owner.isdigit():
-        raise DeployError(problem + '; CIQ_PAIR_OVERRIDE=<owner message id> overrides the pair check')
-    print('pair check overridden: owner ' + owner + ': ' + problem)
+        raise DeployError(problem + '; CIQ_PAIR_OVERRIDE=<numeric approval ID> overrides the pair check')
+    print('pair check overridden: approval ' + owner + ': ' + problem)
 
 def verify_green(commit, context):
     state = gate_state(commit, context)
@@ -845,10 +827,13 @@ def restart_units(names):
         else:
             subprocess.run(systemctl + ['is-active', '--quiet', name], check=True, timeout=30)
 
-def factory_health():
+def factory_port(timeout=30):
     env = subprocess.check_output(['systemctl', '--user', 'show', '-p', 'Environment', '--value', DASHBOARD_UNIT],
-                                  text=True, timeout=30)
-    url = f'http://127.0.0.1:{int(dict(item.split("=", 1) for item in shlex.split(env))["PORT"])}/healthz'
+                                  text=True, timeout=timeout)
+    return int(dict(item.split("=", 1) for item in shlex.split(env))["PORT"])
+
+def factory_health():
+    url = f'http://127.0.0.1:{factory_port()}/healthz'
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         try:
@@ -859,6 +844,20 @@ def factory_health():
             pass
         time.sleep(0.2)
     raise DeployError(DASHBOARD_UNIT + ' did not answer ' + url)
+
+def warn_factory_build_err(commit):
+    if any((BASE.resolve() != (HOME / BASE_REL).resolve(), DASHBOARD_UNIT not in linked_observers())):
+        return
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{factory_port(3)}/factory/api', timeout=3) as reply:
+            err = json.loads(reply.read()).get('build_err')
+    except Exception:
+        err = None
+    try:
+        print(f'warning: Factory page has a build error ({err}); run {REPO / "deploy.py"} --only-observers --commit {commit}',
+              file=sys.stderr, flush=True) if err else None
+    except Exception:
+        sys.stderr = open(os.devnull, 'w')
 
 def observer_commit():
     link = BASE / OBSERVERS
@@ -872,7 +871,7 @@ def observer_commit():
 
 def tree_hash(tree):
     return digest({str(path.relative_to(tree)): sha(path) for path in sorted(tree.rglob('*'))
-                   if path.is_file() and not path.is_symlink() and path.name != 'OBSERVER.json'})
+                   if all((path.is_file(), not path.is_symlink(), path.name != 'OBSERVER.json'))})
 
 def build_observer_release(commit):
     """BASE/observer-releases/<commit>: the whole tree of the commit. Observers run with -B, so no bytecode."""
@@ -918,8 +917,8 @@ def restart_observers(release):
     keyed = [name for name in linked if KEYED.search((release / 'systemd' / name).read_text())]
     restart_units([name for name in linked if name not in keyed])
     for name in keyed:
-        print(f'{name} keeps its running release until a restart with its keys: '
-              f'node {BASE / OBSERVERS / "systemd/reload-watch.mjs"} --unit {name}')
+        print(f'{name} keeps its running release until a restart with its keys. '
+              'Use the restart procedure for your deployment.')
 
 def verify_green_main(commit, context):
     verify_green(commit, context)
@@ -984,9 +983,9 @@ def refresh_agent_shims(release):
 
 def deploy(args, commit):
     previous = current_commit()
-    if previous and args.baseline and resolve(args.baseline) != previous:
+    if all((previous, args.baseline)) and resolve(args.baseline) != previous:
         raise DeployError('baseline does not match current deployed commit')
-    if not previous and (not args.dry_run or not args.baseline):
+    if all((not previous, any((not args.dry_run, not args.baseline)))):
         raise DeployError('live paths are not enrolled; run --enroll first; dry run requires --baseline COMMIT')
     if not args.dry_run:
         verify_green_main(commit, BATCH_CONTEXT)
@@ -1033,6 +1032,7 @@ def deploy(args, commit):
         print('re-enrolled ' + str(len(regular)) + ' regular files; backup ' + str(backup))
     if previous != commit:
         print('rollback: ' + str(REPO / 'deploy.py') + ' --rollback  (to ' + previous + ')')
+    warn_factory_build_err(commit)
     return 0
 
 def rollback(target):
@@ -1063,9 +1063,11 @@ def rollback(target):
                         failed='rollback verification failed; switched back to ' + current):
         verify_anchors(release, runtime_links=runtime_links)
         observed = digest(verify_live(release, runtime_links=runtime_links))
+    refresh_agent_shims(release)
     print('rolled back to ' + commit)
     print('live hash ' + observed)
     print('previous ' + current)
+    warn_factory_build_err(commit)
     return 0
 
 def adopt(names):
@@ -1326,7 +1328,7 @@ def controller_refusal(path=None, hostname=None, environ=None):
             'host gets the release by --hosts or --sync-hosts' % (here, name, ', '.join(names) or 'no host names'))
 
 def enroll_hosts_section(hosts, section, commit, dry_run, runner=subprocess.run):
-    if section not in SECTIONS or not re.fullmatch('[0-9a-f]{40}', commit):
+    if any((section not in SECTIONS, not is_commit(commit))):
         raise DeployError('invalid remote section enrollment')
     for host in hosts:
         command = 'cd && COMPUTE_DEPLOY_BASE="$HOME"/%s %s "$HOME"/%s/current/deploy.py --receive-section %s --commit %s%s' % (
@@ -1372,7 +1374,7 @@ def receive(commit, live_hash):
     files of the enrolled sections and switch current. A first install links absent live files; a live file that
     is a regular file is used only when its bytes equal the release (then it is backed up)."""
     tree = REPO
-    if not is_commit(commit) or len(live_hash) != 64 or any(c not in '0123456789abcdef' for c in live_hash):
+    if not all((is_commit(commit), bool(re.fullmatch('[0-9a-f]{64}', live_hash)))):
         raise DeployError('invalid commit or live hash')
     if release_hash(tree) != live_hash:
         raise DeployError('shipped tree differs from the sender (live hash)')
@@ -1429,6 +1431,8 @@ def main():
     mode.add_argument('--receive-section', metavar='NAME', help=argparse.SUPPRESS)
     parser.add_argument('--live-hash', default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.dry_run and (args.plugs or args.receive):
+        parser.error('--plugs and --receive do not support --dry-run')
     if args.receive:
         try:
             return receive(args.receive, args.live_hash or '')
@@ -1438,9 +1442,11 @@ def main():
             trash_shipped_copy(REPO)
             raise
     if args.receive_section:
-        if args.hosts or not re.fullmatch('[0-9a-f]{40}', args.commit) or current_commit() != args.commit:
+        if any((args.hosts, not is_commit(args.commit), current_commit() != args.commit)):
             raise DeployError('receiver section requires the exact current commit')
-        with writer_lock():
+        with writer_lock(dry_run=args.dry_run):
+            if current_commit() != args.commit:
+                raise DeployError('release changed during recovery; receiver section requires the exact current commit')
             return enroll_section(args.receive_section, args.dry_run, stage_missing=True)
     if args.status:
         code = status()
@@ -1449,39 +1455,38 @@ def main():
                 print('host %s: %s' % (name, 'unreachable' if state is None else 'current %s, previous %s' % state))
         return code
     if args.only_observers:
-        if args.hosts or args.dry_run:
+        if any((args.hosts, args.dry_run)):
             parser.error('--only-observers does not take --hosts or --dry-run')
         return deploy_observers(resolve(args.commit))
-    on_this_host = args.rollback is not None or args.unenroll or args.unenroll_section or args.undo_enroll or args.undo_enroll_section or args.adopt
+    on_this_host = any((args.rollback is not None, args.unenroll, args.unenroll_section, args.undo_enroll,
+                        args.undo_enroll_section, args.adopt))
     if not on_this_host:
         refusal = controller_refusal()
         if refusal:
             raise DeployError(refusal)
-    if args.hosts and args.enroll_section:
-        with writer_lock():
+    if all((args.hosts, args.enroll_section)):
+        with writer_lock(dry_run=args.dry_run):
             return enroll_hosts_section(load_hosts(args.hosts.split(',')), args.enroll_section, current_commit() or '', args.dry_run)
     if args.sync_hosts:
-        commit = current_commit()
-        if not commit:
-            raise DeployError('this host has no current release')
         hosts = load_hosts(args.sync_hosts.split(','))
-        if args.dry_run:
-            return 0 if sync_hosts(hosts, commit, True) == {} else 1
-        with writer_lock():
-            sync_hosts(hosts, commit, False)
-        return 0
-    if args.hosts and (on_this_host or args.enroll or args.enroll_section):
+        with contextlib.nullcontext() if args.dry_run else writer_lock():
+            commit = current_commit()
+            if not commit:
+                raise DeployError('this host has no current release')
+            synced = sync_hosts(hosts, commit, args.dry_run)
+            return 1 if args.dry_run and synced != {} else 0
+    if all((args.hosts, any((on_this_host, args.enroll, args.enroll_section)))):
         parser.error('--hosts works with a deploy or --status only (roll a host back on that host)')
-    if args.dry_run and on_this_host:
+    if all((args.dry_run, on_this_host)):
         parser.error('--dry-run works with a deploy, --enroll or --enroll-section only')
-    if args.enroll_section and args.dry_run:
+    if all((args.enroll_section, args.dry_run)):
         return enroll_section(args.enroll_section, True)
     if args.publish_current:
-        if args.hosts or args.dry_run:
+        if any((args.hosts, args.dry_run)):
             parser.error('--publish-current does not take --hosts or --dry-run')
         with writer_lock():
             return publish_current()
-    with writer_lock():
+    with writer_lock(dry_run=args.dry_run):
         if args.plugs:
             return activate_plugs(BASE / 'releases' / current_commit())
         if args.unenroll or args.unenroll_section:
@@ -1524,10 +1529,12 @@ def main():
                 raise ShimRefreshError('%s; %s' % (shim, error) if shim else str(error))
             except BaseException as error:
                 # Only a switch this command made is undone, and only to the commit it started from.
-                if args.dry_run or start in (None, commit) or current_commit() != commit:
+                if any((args.dry_run, start in (None, commit), current_commit() != commit)):
                     raise
                 try:
                     rollback(start)
+                except ShimRefreshError as failed:
+                    raise DeployError('%s; controller rolled back to %s (%s)' % (error, start[:12], failed))
                 except (DeployError, OSError, subprocess.SubprocessError) as failed:
                     raise DeployError('%s; NOT RESTORED: controller (this host) on %s (%s)' % (error, commit[:12], failed))
                 raise DeployError(str(error) + '; this host rolled back too')
@@ -1554,7 +1561,7 @@ def publish_current():
 
 def backup_folder(value):
     backup = Path(value).resolve()
-    if backup.parent != BASE.resolve() or not backup.name.startswith('enroll-backup-'):
+    if any((backup.parent != BASE.resolve(), not backup.name.startswith('enroll-backup-'))):
         raise DeployError('backup must be a folder ' + str(BASE / 'enroll-backup-*'))
     return backup
 

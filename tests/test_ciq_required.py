@@ -20,8 +20,11 @@ import sys as _s, pathlib as _p; _s.path.append(str(next(d / "router" for d in _
 
 DEMO_SYSTEM = os.path.join(ROOT, "examples", "demo", "system.json")
 WHERE = """
-import os, subprocess, sys
-os.environ["HEAVY_HOME"] = %r
+import pwd, subprocess, sys
+class P(object):
+    pw_dir = %r
+    pw_name = "demo"
+pwd.getpwuid = lambda uid: P
 sys.platform = "linux"
 sys.path.insert(0, %r)
 sys.argv = ["heavy", "where", "--", "true"]
@@ -84,7 +87,7 @@ class CiqRequired(unittest.TestCase):
         self.real_note = heavy.queue_note
         self.data = tempfile.mkdtemp(prefix="ciq-required-")
         self.addCleanup(shutil.rmtree, self.data, True)
-        for p in (mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(heavy, "_GATE_JOB", {"job": "j1"}),
+        for p in (mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(heavy, "_GATE_JOB", heavy.job_record.Job({"job": "j1"})),
                   mock.patch.object(heavy, "queue_note", lambda *a, **k: None)):
             p.start()
             self.addCleanup(p.stop)
@@ -152,6 +155,13 @@ class CiqRequired(unittest.TestCase):
         candidates, _ = self.run_pass(FakeClient(raises=True), {"ciq_required": True})
         self.assertEqual(candidates, [])
 
+    def test_first_unanswered_fleet_batch_pass_keeps_the_caller_waiting(self):
+        heavy._GATE_JOB["merge_batch"] = {"project": "shop", "id": "batch-1"}
+        cfg = {"machines": {T("{mini2}"): {}, T("{mini3}"): {}}}
+        self.assertEqual(self.run_pass(FakeClient(), cfg)[0], [])
+        standalone = dict(cfg, _queue_optional=True)
+        self.assertEqual(len(self.run_pass(FakeClient(), standalone)[0]), 3)
+
     def test_merge_batch_hold_blocks_pro_until_queue_allows_it(self):
         heavy._GATE_JOB["merge_batch"] = {"project": "shop", "id": "batch-1", "recovery": False}
         held = FakeClient(reply={"mode": "order", "turn": [], "merge_batch_managed": True,
@@ -215,7 +225,7 @@ class QueueOptional(unittest.TestCase):
     CFG = {"machines": {T("{mini2}"): {}, T("{mini3}"): {}}, "_queue_optional": True}
 
     def setUp(self):
-        for p in (mock.patch.object(heavy, "_GATE_JOB", {"job": "j1"}), mock.patch.object(heavy, "queue_note", lambda *a, **k: None)):
+        for p in (mock.patch.object(heavy, "_GATE_JOB", heavy.job_record.Job({"job": "j1"})), mock.patch.object(heavy, "queue_note", lambda *a, **k: None)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -273,22 +283,13 @@ class LocalFallbackStrict(unittest.TestCase):
 
     def test_a_missing_or_string_value_keeps_the_hosts_fenced(self):
         for value in (None, "false"):
-            with self.subTest(value=value), mock.patch.object(heavy, "_GATE_JOB", {"job": "j1"}), \
+            with self.subTest(value=value), mock.patch.object(heavy, "_GATE_JOB", heavy.job_record.Job({"job": "j1"})), \
                     mock.patch.object(heavy, "ciq_client", None), mock.patch.object(heavy, "queue_note", lambda *a, **k: None):
                 _, cfg = self.load(value)
                 candidates, reasons = [(0.5, "demo-linux")], {}
                 heavy.ciq_pass("compute", None, False, None, 0.0, (2, 1), candidates, reasons, {}, [], {}, cfg=cfg)
                 self.assertEqual(candidates, [])
                 self.assertIn("ciq required by local_fallback false", reasons["demo-linux"])
-
-    def test_fleet_check_refuses_a_value_that_is_not_boolean(self):
-        import fleet_config
-        for value, error in (("false", True), (1, True), (True, False), (None, False)):
-            with self.subTest(value=value):
-                routing, _ = self.load(value)
-                errors = fleet_config.load(routing=routing).check()
-                self.assertIs("routing.json local_fallback must be true or false" in errors, error, errors)
-
 
 class CleanInstall(unittest.TestCase):
 

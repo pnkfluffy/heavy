@@ -1,7 +1,8 @@
-"""Flake step 2 (H3): the rerun supervisor as real processes. The caller (rerun.spawn) starts the real supervisor
+"""the rerun supervisor as real processes. The caller (rerun.spawn) starts the real supervisor
 (rerun.supervisor_main); the rerun's heavy client is a stand-in process that takes a host, runs and ends as each
 test says, and calls the real rerun.watch_supervisor like heavy.main does. The supervisor's cancel_remote is
 recorded, not run. PATH shims for ssh, scp, sftp and rsync fail the test on any transport call."""
+import glob
 import json
 import os
 import signal
@@ -21,17 +22,27 @@ sys.path.insert(0, os.environ["ROUTER"])
 import rerun
 rerun.watch_supervisor(os.environ)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-with open(os.environ["CLIENT_PID"], "w") as stream:
+with open(os.environ["CLIENT_PID"] + ".new", "w") as stream:
     stream.write(str(os.getpid()))
+os.replace(os.environ["CLIENT_PID"] + ".new", os.environ["CLIENT_PID"])
 path = os.environ["HEAVY_ATTEMPT_FILE"]
+rerun.io_state.write_json(path, {"schema": 1, "job": "R1", "host": None})
 time.sleep(float(os.environ["HOST_AFTER"]))
+while os.environ.get("GATE") and not os.path.exists(os.environ["GATE"]):
+    time.sleep(0.01)
 if os.environ.get("NEED_TREE") and not os.path.isdir(os.environ["NEED_TREE"]):
     sys.exit(1)                    # heavy cannot sync a folder that is gone
 json.dump({"job": "R1", "host": "mac-b"}, open(path, "w"))
 time.sleep(float(os.environ["RUN"]))
-if os.environ.get("TREE"):
+if "TREE" in os.environ:
+    row = {"job": "R1", "host": "mac-b", "exit": 0, "command_exit": 0, "command_ended": True, "attempt_class": "success"}
+    if os.environ["TREE"]:
+        row["tree"] = {"id": os.environ["TREE"]}
     with open(os.environ["JOBS"], "a") as stream:
-        stream.write(json.dumps({"job": "R1", "tree": {"id": os.environ["TREE"]}}) + "\n")
+        stream.write(json.dumps(row) + "\n")
+if os.environ["RESULT"]:
+    with open(os.environ["RESULTS"], "w") as stream:
+        stream.write(json.dumps({"job": "R1", "file": "tests/b.test.mjs", "outcome": os.environ["RESULT"]}) + "\n")
 json.dump({"job": "R1", "host": "mac-b", "terminal": True, "exit": int(os.environ["EXIT"]), "command_s": 0.1}, open(path, "w"))
 '''
 SUPERVISOR = r'''
@@ -39,6 +50,8 @@ import sys
 sys.path.insert(0, %r)
 import rerun
 rerun.cancel_remote = lambda host, job: open(%r, "a").write("%%s %%s\n" %% (host, job))
+run_child = rerun.run_child
+rerun.run_child = lambda *a, **k: run_child(*a, **dict(k, poll_s=0.05))
 sys.exit(rerun.supervisor_main())
 '''
 
@@ -67,7 +80,7 @@ class Supervisor(unittest.TestCase):
         self.cancels = os.path.join(self.folder, "cancels")
         self.client_pid = os.path.join(self.folder, "client.pid")
         self.env = dict(os.environ, PATH=shims + os.pathsep + os.environ.get("PATH", ""), ROUTER=ROUTER,
-                        CLIENT_PID=self.client_pid, HOST_AFTER="0.2", RUN="0.2", EXIT="0",
+                        CLIENT_PID=self.client_pid, HOST_AFTER="0", RUN="0", EXIT="0", RESULT="pass",
                         JOBS=os.path.join(self.folder, "jobs.log"))
         self.env.pop("HEAVY_RERUN", None)
         self.children = []
@@ -105,15 +118,20 @@ class Supervisor(unittest.TestCase):
             self.children.append(child)
             return child
         started = time.monotonic()
-        child = rerun.start(os.path.join(self.folder, "data"), spec, dict(self.env, **env), popen=popen)
+        child = rerun.start(os.path.join(self.folder, "data"), spec, dict(self.env, RESULTS=spec["results"], **env), popen=popen)
         return child, time.monotonic() - started
 
-    def lines(self, count=1, wait_s=30.0):
-        """The reruns.jsonl lines once count of them are there (a rerun writes all of its lines at once)."""
+    def lines(self, count=1, wait_s=30.0, ended=None):
+        """The reruns.jsonl lines once the supervisors in ended (all by default) have exited, so none can write
+        again, and count lines are there (a rerun writes all of its lines at once)."""
         path, end = os.path.join(self.folder, "data", "reruns.jsonl"), time.monotonic() + wait_s
+        for child in self.children if ended is None else ended:
+            try:
+                child.wait(timeout=max(0.0, end - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                break
         while time.monotonic() < end and len(self.read(path)) < count:
-            time.sleep(0.1)
-        time.sleep(0.3)                                   # a second write would land here
+            time.sleep(0.02)
         return self.read(path)
 
     @staticmethod
@@ -143,22 +161,29 @@ class Supervisor(unittest.TestCase):
             time.sleep(0.1)
         return not alive(pid)
 
-    def wait_host(self):
-        time.sleep(0.8)
+    def wait_host(self, wait_s=20.0):
+        """Until the rerun's client has written its host to the attempt file."""
+        pattern, end = os.path.join(self.folder, "data", "tmp", "heavy-rerun-*", "attempt.json"), time.monotonic() + wait_s
+        while time.monotonic() < end and not any(rerun.io_state.read_object(path).get("host") for path in glob.glob(pattern)):
+            time.sleep(0.02)
 
     def test_the_caller_returns_at_once_and_the_rerun_logs_its_end_later(self):
-        child, took = self.spawn(self.spec(), HOST_AFTER="1", RUN="1")
+        gate = os.path.join(self.folder, "gate")
+        child, took = self.spawn(self.spec(), GATE=gate)
         self.assertLess(took, 3.0, "the caller waits only for the supervisor's start line")
         self.assertNotEqual(os.getpgid(child.pid), os.getpgrp(), "the supervisor has its own session")
         self.assertFalse(os.path.exists(os.path.join(self.folder, "data", "reruns.jsonl")))
+        open(gate, "w").close()
         line, = self.lines()
         self.assertEqual((line["ending"], line["verdict"], line["rerun"]["host"], line["skipped"]), ("pass", "green", "mac-b", None))
+        self.assertNotIn("child", line)
         self.assertFalse(os.listdir(os.path.join(self.folder, "data", "tmp")), "the supervisor removes its folder")
 
     def test_a_rerun_with_no_host_by_its_deadline_logs_no_host(self):
         self.spawn(self.spec(deadline_s=1.5), HOST_AFTER="60")
         line, = self.lines()
         self.assertEqual((line["ending"], line["skipped"], line["rerun"]), ("no-host", "no-host", None))
+        self.assertEqual((line.get("child"), line["verdict"]), ("R1", "red"))
         self.assertTrue(self.gone(self.client()))
 
     def test_a_rerun_past_its_deadline_is_stopped_and_logs_timeout(self):
@@ -177,8 +202,47 @@ class Supervisor(unittest.TestCase):
         self.assertEqual((line["ending"], line["skipped"], line["verdict"], line["rerun"]["host"]),
                          ("tree-changed", "tree-changed", "red", "mac-b"))
 
+    def test_an_attached_zero_exit_without_results_keeps_the_failure(self):
+        child, _ = self.spawn(self.spec(mode="on"), RESULT="", TREE="t")
+        self.assertEqual(json.loads(child.stdout.readline())["verdict"], "red")
+        line, = self.lines()
+        self.assertEqual((line["ending"], line["verdict"], line["rerun"]["outcome"]), ("fail", "red", None))
+
+    def test_attached_pass_requires_the_rerun_job_even_without_a_tree(self):
+        spec = self.spec(mode="on")
+        with open(spec["jobs"], "w") as stream:
+            stream.write(json.dumps({"job": "other", "tree": {"id": "t"}}) + "\n")
+        for count, tree in enumerate(("t", None), 1):
+            with self.subTest(tree=tree):
+                spec["facts"]["tree"] = tree
+                child, _ = self.spawn(spec)
+                result = json.loads(child.stdout.readline())
+                self.assertEqual(result["record"]["outcome"], "error")
+                self.assertEqual(self.lines(count)[-1]["verdict"], "red")
+
+    def test_attached_pass_requires_the_final_job_to_confirm_success(self):
+        spec = self.spec(mode="on")
+        row = {"job": "R1", "host": "mac-b", "tree": {"id": "t"}, "command_ended": True,
+               "attempt_class": "success", "command_exit": 0, "exit": 0}
+        invalid = ({"host": "other"}, {"command_exit": 1}, {"command_ended": False}, {"attempt_class": "infra"},
+                   {"exit": 1}, {"retrying": True}, {"exit": False}, {"command_exit": False}, {"tree": []})
+        for count, change in enumerate(invalid, 1):
+            with self.subTest(change=change):
+                with open(spec["jobs"], "w") as stream:
+                    stream.write(json.dumps(row) + "\n" + json.dumps(dict(row, **change)) + "\n")
+                child, _ = self.spawn(spec)
+                self.assertEqual(json.loads(child.stdout.readline())["record"]["outcome"], "error")
+                self.assertEqual(self.lines(count)[-1]["verdict"], "red")
+
+    def test_attached_archive_pass_with_a_complete_job_and_no_tree_ids(self):
+        spec = self.spec(mode="on")
+        spec["facts"]["tree"] = None
+        child, _ = self.spawn(spec, TREE="")
+        self.assertEqual(json.loads(child.stdout.readline())["verdict"], "green")
+        self.assertEqual(self.lines()[0]["verdict"], "green")
+
     def test_a_failed_rerun_logs_fail(self):
-        self.spawn(self.spec(), EXIT="1")
+        self.spawn(self.spec(), EXIT="1", RESULT="fail")
         line, = self.lines()
         self.assertEqual((line["ending"], line["verdict"], line["rerun"]["outcome"]), ("fail", "red", "fail"))
 
@@ -197,7 +261,7 @@ class Supervisor(unittest.TestCase):
         self.wait_host()
         os.kill(pid, signal.SIGKILL)
         line, = self.lines()
-        self.assertEqual((line["ending"], line["skipped"]), ("killed", "killed"))
+        self.assertEqual((line["ending"], line["skipped"]), ("killed", "killed"), line)
         with open(self.cancels) as stream:
             self.assertEqual(stream.read(), "mac-b R1\n", "the runner is asked to cancel the job at once")
 
@@ -208,18 +272,19 @@ class Supervisor(unittest.TestCase):
         child.kill()
         self.assertTrue(self.gone(pid), "the client sees EOF on stdin and stops itself")
         line, = self.lines()
-        self.assertEqual((line["ending"], line["skipped"]), ("killed", "killed"))
+        self.assertEqual((line["ending"], line["skipped"]), ("killed", "killed"), line)
 
     def test_at_most_four_reruns_run_at_once_and_one_more_is_a_busy_line(self):
         running = [self.spawn(self.spec(), RUN="60")[0] for _ in range(rerun.SLOTS)]
         self.assertEqual((rerun.SLOTS, all(running)), (4, True))
         self.assertIsNone(self.spawn(self.spec(), RUN="60")[0])
-        line, = self.lines()
+        line, = self.lines(ended=[])
         self.assertEqual((line["ending"], line["skipped"], line["rerun"]), ("busy", "busy", None))
         running[0].send_signal(signal.SIGTERM)
-        self.assertEqual([line["ending"] for line in self.lines(2)], ["busy", "killed"])
-        self.assertIsNotNone(self.spawn(self.spec())[0], "the slot of an ended rerun is free again")
-        self.assertEqual(self.lines(3)[-1]["ending"], "pass")
+        self.assertEqual([line["ending"] for line in self.lines(2, ended=running[:1])], ["busy", "killed"])
+        again = self.spawn(self.spec())[0]
+        self.assertIsNotNone(again, "the slot of an ended rerun is free again")
+        self.assertEqual(self.lines(3, ended=[again])[-1]["ending"], "pass")
 
     def kill_all(self, child, client):
         """A reboot or an OOM kill of the cgroup: every process ends by SIGKILL at once, so none writes a line."""
@@ -235,8 +300,7 @@ class Supervisor(unittest.TestCase):
         client = self.client()
         self.wait_host()
         self.kill_all(child, client)
-        time.sleep(0.5)
-        self.assertEqual((self.lines(wait_s=1), sum(bool(slot) for slot in self.slots())), ([], 1))
+        self.assertEqual((self.lines(0), sum(bool(slot) for slot in self.slots())), ([], 1))
         os.remove(self.client_pid)
         self.spawn(self.spec())
         lost, done = self.lines(2)
@@ -246,13 +310,15 @@ class Supervisor(unittest.TestCase):
         self.assertEqual((os.listdir(os.path.join(self.folder, "data", "tmp")), self.slots()), ([], [""] * rerun.SLOTS))
 
     def test_a_supervisor_stopped_until_its_client_ended_and_then_killed_is_a_lost_line(self):
-        child, _ = self.spawn(self.spec(), RUN="1")
+        gate = os.path.join(self.folder, "gate")
+        child, _ = self.spawn(self.spec(), GATE=gate)
         client = self.client()
         os.kill(child.pid, signal.SIGSTOP)
+        open(gate, "w").close()
         self.assertTrue(self.gone(client), "the client ends on its own")
         child.kill()
         child.wait()
-        self.assertEqual(self.lines(wait_s=1), [])
+        self.assertEqual(self.lines(0), [])
         self.spawn(self.spec())
         self.assertEqual([line["ending"] for line in self.lines(2)], ["lost", "pass"])
 
@@ -263,23 +329,36 @@ class Supervisor(unittest.TestCase):
         os.kill(client, signal.SIGTERM)
         child.send_signal(signal.SIGTERM)
         line, = self.lines()
-        self.assertEqual((line["ending"], line["skipped"]), ("killed", "killed"))
+        self.assertEqual((line["ending"], line["skipped"]), ("killed", "killed"), line)
+
+    def test_a_client_that_a_signal_ends_before_the_supervisor_sees_its_own_logs_killed(self):
+        child, _ = self.spawn(self.spec(), RUN="60")
+        client = self.client()
+        self.wait_host()
+        os.kill(client, signal.SIGTERM)
+        line, = self.lines()
+        self.assertEqual((line["ending"], line["skipped"]), ("killed", "killed"), line)
+        self.assertEqual(child.wait(timeout=30), 0)
 
     def test_a_caller_folder_gone_before_the_client_starts_is_tree_gone(self):
         spec = dict(self.spec(), cwd=os.path.join(self.folder, "removed-checkout"))
         self.assertIsNotNone(self.spawn(spec)[0])
         line, = self.lines()
         self.assertEqual((line["ending"], line["skipped"], line["rerun"]), ("tree-gone", "tree-gone", None))
+        self.assertNotIn("child", line)
         self.assertFalse(os.path.exists(self.client_pid), "no client started")
 
     def test_a_caller_folder_removed_while_the_client_runs_is_tree_gone(self):
         tree = os.path.join(self.folder, "checkout")
         os.makedirs(tree)
-        self.spawn(dict(self.spec(), cwd=tree), HOST_AFTER="1", NEED_TREE=tree)
+        gate = os.path.join(self.folder, "gate")
+        self.spawn(dict(self.spec(), cwd=tree), GATE=gate, NEED_TREE=tree)
         self.client()
         subprocess.run(["rm", "-rf", tree], check=True)
+        open(gate, "w").close()
         line, = self.lines()
-        self.assertEqual((line["ending"], line["skipped"]), ("tree-gone", "tree-gone"))
+        self.assertEqual((line["ending"], line["skipped"], line["rerun"], line.get("child")),
+                         ("tree-gone", "tree-gone", None, "R1"))
 
     def test_an_unexpected_fault_in_the_supervisor_is_an_error_line(self):
         self.spawn(dict(self.spec(), argv=[os.path.join(self.folder, "no-such-client")]))
@@ -289,7 +368,7 @@ class Supervisor(unittest.TestCase):
         self.assertEqual((os.listdir(os.path.join(self.folder, "data", "tmp")), self.slots()), ([], [""] * rerun.SLOTS))
 
     def test_an_attached_supervisor_returns_the_verdict_and_stops_on_eof(self):
-        child, _ = self.spawn(self.spec(mode="on"))
+        child, _ = self.spawn(self.spec(mode="on"), TREE="t")
         result = json.loads(child.stdout.readline())
         self.assertEqual((result["verdict"], result["record"]["hosts"]), ("green", ["mac-a", "mac-b"]))
         os.remove(os.path.join(self.folder, "data", "reruns.jsonl"))
@@ -300,7 +379,7 @@ class Supervisor(unittest.TestCase):
         result = json.loads(child.stdout.readline())
         self.assertEqual((result["verdict"], result["record"]["outcome"]), (None, "killed"))
         self.assertTrue(self.gone(pid))
-        line, = self.lines()
+        line, = self.lines(ended=[child])
         self.assertEqual(line["ending"], "killed")
 
     def test_a_supervisor_that_does_not_start_is_a_detach_line_and_frees_its_slot(self):

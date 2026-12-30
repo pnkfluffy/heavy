@@ -16,8 +16,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "router"))
 import admission_surface  # noqa: E402
 
-# The standard library's module names. Python 3.9, /usr/bin/python3 on a Mac, has no sys.stdlib_module_names: there
-# the router's own list answers (the built-in modules and the standard library folder's entries).
 STANDARD = admission_surface.standard_modules()
 
 NOT_CORE = re.compile(r"""(^|/)(tests?|testdata)/|(^|/)test_[^/]*$|\.test\.mjs$|\.md$|^\.github/|^(LICENSE|NOTICE|VERSION)$""")
@@ -46,14 +44,11 @@ KNOWN_IMPORTS = {
 }
 KNOWN_PRODUCTS = {
     "router/heavy.py": (5, "copy hygiene requires the .wrangler cache folder; make runtime_stray_dirs a project setting"),
-    "router/cleanup.py": (1, "the .wrangler cache folder is skipped by name"),
     "router/git_seed_common.py": (2, "the CLI credential files that never sync are named by path"),
     "router/remote/cr_remote.py": (6, "the .wrangler folder"),
     "pipeline/engine/config.py": (4, "the cloudflare-worker release driver; move it to a release adapter"),
     "pipeline/engine/schema/factory.v2.schema.json": (4, "the cloudflare-worker release driver schema"),
-    "ciq/units/ciq.service": (1, "a unit description names the provider"),
-    "dashboard/factory/web_remote.py": (2, "a private project's batch reader"),
-    "dashboard/factory/reds.py": (3, "the provider's Actions runner labels"),
+    "dashboard/factory/reds.py": (1, "the provider's Actions runner labels"),
 }
 
 
@@ -69,17 +64,8 @@ def tracked_files():
         return sorted(out)
 
 
-def links_to_checked(rel, checked):
-    """A link whose target is a file that this test checks, so the target's own entry checks its text."""
-    path = os.path.join(ROOT, rel)
-    target = os.path.relpath(os.path.realpath(path), os.path.realpath(ROOT)).replace(os.sep, "/")
-    return os.path.islink(path) and target in checked
-
-
 def published_files():
-    core = [rel for rel in tracked_files() if not NOT_CORE.search(rel)]
-    checked = {rel for rel in core if not os.path.islink(os.path.join(ROOT, rel))}
-    return [rel for rel in core if not links_to_checked(rel, checked)]
+    return [rel for rel in tracked_files() if not NOT_CORE.search(rel)]
 
 
 def text_of(rel):

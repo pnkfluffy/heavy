@@ -1,10 +1,4 @@
-"""on mini2 four process groups of ENDED App jobs (`node --test ... git.check.mjs`
-plus two detached `fixtures/git/server.mjs`, ppid 1, 6-8 h old) kept the shared --ref copies example-app-a1b2c3d4e5 and
-example-app-b2c3d4e5f6 "busy": jobs waited 10-15 min at "copy busy", and the cleanup reaper never ended them (a copy with any
-process in it was added to `busy` before reap_orphans ran). Old code: acquire_copy_lock waited without end, nothing
-ended the holders, and two shadow-mode waiters each counted the other's open lock file as use of the copy.
-Now: under the copy's flock the holders of ended jobs are ended, the wait has a bound (exit 75 HEAVY_COPY_BUSY), the
-reservation sends a still-busy copy to a sibling, and the cleanup reaper ends them with a non-blocking flock."""
+"""Bound the wait for a busy copy and reclaim abandoned copies under the copy lock."""
 import fcntl
 import json
 import os
@@ -43,6 +37,7 @@ class Fixture(unittest.TestCase):
         open(self.lock_path, "a").close()                # a copy that runners used before
         for patch in (mock.patch.object(r, "BASE", self.base),
                       mock.patch.object(r, "COPY_BUSY_LOG", os.path.join(self.base, "copy-busy.jsonl")),
+                      mock.patch.object(r, "CONTAIN_LOG", os.path.join(self.base, "job-containment.jsonl")),
                       mock.patch.object(r, "running_jobs", lambda prune=True: []),
                       mock.patch.object(r, "log", lambda *a: None),
                       mock.patch.object(r, "LSOF_CACHE_S", 0.0)):      # each check scans (the real-orphan sequences)
@@ -54,6 +49,12 @@ class Fixture(unittest.TestCase):
 
     def logged(self):
         with open(r.COPY_BUSY_LOG) as stream:
+            return [json.loads(line) for line in stream]
+
+    def contain_logged(self):
+        if not os.path.exists(r.CONTAIN_LOG):
+            return []
+        with open(r.CONTAIN_LOG) as stream:
             return [json.loads(line) for line in stream]
 
 
@@ -105,6 +106,126 @@ class Sorting(Fixture):
             json.dump({"job": "B", "wt_name": os.path.basename(self.wt), "state": "running", "runner_pid": 1}, stream)
         out = r.stale_copy_holders(self.wt, self.rule(), {16: [self.wt]}, {16: (1, 16, 9000, "node server.mjs")}, job="A")
         self.assertEqual(list(out["stale"]), [16])
+
+    def test_only_pre_copy_open_fd_holder_is_spared_and_all_leftovers_still_end(self):
+        taken = (time.time() - 42.0, time.monotonic() - 42.0)
+        me = os.getpid()
+        vm = ("/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/"
+              "com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine")
+        rows = {
+            me: (1, me, 50, "python3 test"),
+            59291: (1, 59291, 250000, vm),                             # days old, open fd only -> SPARED
+            601: (1, 601, 20, "python3 moved-fd.py"),                  # case 1: moved cwd, open fd, started after take -> END
+            602: (1, 602, 35, "sleep 600"),                            # case 2: prep leftover, started after take -> END
+            603: (1, 603, 15, "/sbin/ping -i 60 127.0.0.1"),           # case 3a: system path -> END
+            604: (1, 604, 15, "/cache/ms-playwright/webkit/com.apple.WebKit.GPU.xpc/Contents/MacOS/WebKit.GPU"),  # case 3b -> END
+            400: (1, 400, 7200, "/Applications/OldDaemon"),            # old daemon (not holding copy)
+            605: (400, 605, 15, "sleep 600"),                          # case 4: child of old daemon -> END
+            606: (1, 606, 250000, "node old-with-cwd.mjs"),            # old, but cwd in copy -> END
+            607: (1, 607, 250000, "node old-with-txt.mjs"),            # old, but binary/txt in copy -> END
+            608: (1, 608, 250000, "node old-with-mem.mjs"),            # old, but mmap/mem in copy -> END
+            609: (1, 609, 250000, "node " + self.wt + "/srv.mjs"),     # old, but copy in argv/cmd -> END
+            610: (1, 610, 12, "/usr/bin/du -sk /Users/me/compute-router.noindex"),  # short read-only du stays live rule -> END
+        }
+        holders = {
+            59291: [("18", self.wt)],
+            601: [("4", self.wt + "/held.log")],
+            602: [("cwd", self.wt)],
+            603: [("cwd", self.wt)],
+            604: [("cwd", self.wt)],
+            605: [("cwd", self.wt)],
+            606: [("cwd", self.wt)],
+            607: [("txt", self.wt + "/bin/tool")],
+            608: [("mem", self.wt + "/mapped.bin")],
+            609: [("4", self.wt + "/a")],
+            610: [("4", self.wt + "/tests")],
+        }
+        out = r.stale_copy_holders(self.wt, self.rule(min_age_s=0), holders, rows, copy_taken=taken)
+        self.assertEqual(sorted(out["stale"]), [601, 602, 603, 604, 605, 606, 607, 608, 609, 610])
+        self.assertEqual(list(out["spared"]), [59291])
+        self.assertIn("started before copy was taken", out["kept"][59291])
+
+    def test_spared_holder_logs_once_routes_to_sibling_and_blocks_delete(self):
+        r.record_copy_taken(self.wt)
+        me = os.getpid()
+        vm = ("/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/"
+              "com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine")
+        rows = {me: (1, me, 50, "python3 test"), 59291: (1, 59291, 250000, vm),
+                601: (1, 601, 10, "node fixtures/git/server.mjs")}
+        holders = {59291: [("18", self.wt)], 601: [("cwd", self.wt)]}
+        killed = []
+
+        def fake_end(roots, _rows, term_wait_s=3.0):
+            killed.extend(roots)
+            for pid in roots:
+                rows.pop(pid, None)
+                holders.pop(pid, None)
+            return []
+
+        with mock.patch.object(r, "process_rows", lambda: dict(rows)), \
+                mock.patch.object(r, "copy_holders", lambda _wt: dict(holders)), \
+                mock.patch.object(r, "end_process_trees", side_effect=fake_end):
+            reason = r.reserve_copy_holders(self.wt, self.rule(min_age_s=0), "NEW")
+            self.assertEqual(killed, [601])
+            self.assertIn("59291 started before copy was taken", reason)
+            self.assertEqual(len(self.contain_logged()), 1)
+            self.assertEqual(self.contain_logged()[0]["how"], "spared")
+            self.assertEqual([e["pid"] for e in self.contain_logged()[0]["spared"]], [59291])
+            self.assertEqual(r.reap_copy_holders(self.wt, self.rule(min_age_s=0)), [])
+            self.assertEqual(len(self.contain_logged()), 2)
+        with mock.patch.object(r, "copy_has_process", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "live process"):
+                r._rm_tree_locked(self.wt, min_idle_s=0)
+        self.assertTrue(os.path.isdir(self.wt))
+
+    def test_sequential_jobs_on_same_copy_and_unclear_start_times(self):
+        # Old copy (5 days old) used by Job 1, then Job 2; VM restarted 5 min before Job 2.
+        five_days_ago = time.time() - 5 * 86400
+        os.utime(self.lock_path, (five_days_ago, five_days_ago))
+        # Job 1 took the copy 2 hours ago and left an open-fd leftover started 10 s after Job 1 took it.
+        t1_wall = time.time() - 7200
+        with open(os.path.join(self.wt, ".heavy", "taken_at"), "w") as stream:
+            json.dump({"wall": t1_wall}, stream)
+        # Before Job 2 takes the copy, reservation/reaper sees Job 1's taken_at and ends Job 1's leftover.
+        self.assertIsNone(r.spared_copy_holder_reason(self.wt, 7190, [("4", self.wt + "/a")]))
+        # Job 2 now takes the clean copy -> updates taken_at.
+        t2 = r.record_copy_taken(self.wt)
+        # VM restarted 5 minutes before Job 2 (younger than the 5-day copy, but > 60 s older than Job 2) -> spared!
+        self.assertIsNotNone(r.spared_copy_holder_reason(self.wt, 300, [("18", self.wt)]))
+        # Whole-second / boundary margin: <= 60 s older than take -> live rule decides (None); > 60 s -> spared.
+        now, mono = t2[0] + 40.0, t2[1] + 40.0
+        self.assertIsNone(r.spared_copy_holder_reason(self.wt, 100.0, [("18", self.wt)], taken_at=t2, now=now, mono_now=mono))
+        self.assertIsNotNone(r.spared_copy_holder_reason(self.wt, 101.0, [("18", self.wt)], taken_at=t2, now=now, mono_now=mono))
+        # Backward wall-clock jump (120 s) with monotonic stamp: 20 s job leftover still ends; 3-day VM still spared.
+        self.assertIsNone(r.spared_copy_holder_reason(self.wt, 20.0, [("4", self.wt)], taken_at=t2,
+                                                      now=t2[0] - 100.0, mono_now=t2[1] + 20.0))
+        self.assertIsNotNone(r.spared_copy_holder_reason(self.wt, 250000.0, [("18", self.wt)], taken_at=t2,
+                                                         now=t2[0] - 100.0, mono_now=t2[1] + 20.0))
+        # Backward wall-clock jump (5 s) without monotonic stamp: young leftover ends; old VM spared.
+        self.assertIsNone(r.spared_copy_holder_reason(self.wt, 4.0, [("4", self.wt)], taken_at=now + 5.0, now=now))
+        self.assertIsNotNone(r.spared_copy_holder_reason(self.wt, 250000.0, [("18", self.wt)], taken_at=now + 5.0, now=now))
+        # Wildly future timestamp (> 60 s ahead, no mono) or missing timestamp -> unclear -> live rule decides.
+        self.assertIsNone(r.spared_copy_holder_reason(self.wt, 250000.0, [("18", self.wt)], taken_at=now + 300.0, now=now))
+        self.assertIsNone(r.spared_copy_holder_reason(self.wt, 250000.0, [("18", self.wt)], taken_at=(None, None), now=now))
+
+    def test_reap_orphans_ends_cwd_leftovers_including_system_paths(self):
+        r.record_copy_taken(self.wt)
+        uid = os.getuid()
+        ps_out = "\n".join([
+            f"701 1 {uid} 05:00 /sbin/ping -i 60 127.0.0.1",
+            f"702 1 {uid} 05:00 /cache/webkit/com.apple.WebKit.GPU.xpc/Contents/MacOS/WebKit.GPU",
+            f"601 1 {uid} 05:00 node leaked.mjs",
+        ]) + "\n"
+        lsof_out = f"p701\nn{self.wt}\np702\nn{self.wt}\np601\nn{self.wt}\n"
+
+        def fake_run(argv, **kw):
+            if argv[0] == "/bin/ps":
+                return mock.Mock(returncode=0, stdout=ps_out, stderr="")
+            return mock.Mock(returncode=0, stdout=lsof_out, stderr="")
+
+        with mock.patch.object(r.subprocess, "run", side_effect=fake_run):
+            reaped = r.reap_orphans(busy=set(), live=set(), dry=True, min_age_s=120)
+        self.assertEqual(sorted(item["pid"] for item in reaped), [601, 701, 702])
 
     def test_a_failed_scan_ends_nothing(self):
         with mock.patch.object(r, "copy_holders", return_value=None):
@@ -173,6 +294,30 @@ class RealOrphan(Fixture):
         with open(self.lock_path, "a") as runner:
             fcntl.flock(runner, fcntl.LOCK_EX)
             self.assertIsNone(r.reserve_copy_holders(self.wt, self.rule(min_age_s=0), "NEW"))   # old behaviour
+
+    def test_moved_open_file_leftover_started_after_copy_take_still_ends(self):
+        """Case 1: a detached leftover that changed cwd to / and holds only an open file in wt still ends."""
+        r.record_copy_taken(self.wt)
+        target = os.path.join(self.wt, "held.txt")
+        open(target, "w").close()
+        detached = ("'%s' -c 'import os, time; os.setsid(); f = open(os.environ[\"HELD_TARGET\"]); "
+                    "os.chdir(\"/\"); time.sleep(600)' >/dev/null 2>&1 </dev/null & echo $!") % sys.executable
+        out = subprocess.run(["/bin/sh", "-c", detached], cwd="/",
+                             env=dict(os.environ, HELD_TARGET=target),
+                             capture_output=True, text=True, check=True)
+        pid = int(out.stdout.split()[-1])
+        self.addCleanup(lambda: subprocess.run(["/bin/kill", "-9", str(pid)], capture_output=True))
+        deadline = time.time() + 5
+        while time.time() < deadline and not r.copy_has_process(self.wt):
+            time.sleep(0.1)
+        self.assertTrue(r.copy_has_process(self.wt))
+        held = r.stale_copy_holders(self.wt, self.rule(min_age_s=0))
+        self.assertIn(pid, held["stale"])
+        self.assertIsNone(r.reserve_copy_holders(self.wt, self.rule(min_age_s=0), "NEW"))
+        deadline = time.time() + 5
+        while time.time() < deadline and r.pid_alive(pid):
+            time.sleep(0.1)
+        self.assertFalse(r.pid_alive(pid))
 
 
 class Bound(Fixture):
@@ -248,8 +393,7 @@ class SharedScan(unittest.TestCase):
         self.assertIn("process_copy_paths([wt], exclude_pids=(os.getpid(),), max_age_s=LSOF_CACHE_S)   # polled", source)
 
     def test_a_writer_is_not_starved_by_overlapping_readers(self):
-        """Readers that overlap without a gap held LOCK_SH for 472 s against an ingest. With the
-        turnstile a waiting writer gets the lock once the readers in flight end, and a new reader waits behind it."""
+        """A waiting writer gets the lock once the readers in flight end, and a new reader waits behind it."""
         import fcntl, threading
         base = tempfile.mkdtemp(prefix="turn-fixture-")
         self.addCleanup(shutil.rmtree, base, True)

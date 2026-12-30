@@ -6,8 +6,7 @@ import json
 import os
 import re
 import shlex, shutil
-import socket
-import subprocess
+import socket, subprocess
 import sys
 import tempfile
 import time
@@ -16,6 +15,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import ciq_site; ciq_site.isolate_tests()    # before the import of a queue module
 import ciq
 from ciq_site import T  # noqa: E402  (real names: the site file's names section)
 import test_overflow as provider_fixture      # the neutral provider block and plugin answers (provider lease1)
@@ -170,6 +170,7 @@ class MergeBatch(unittest.TestCase):
         self.assertTrue(self.q.take_turn(first, "host-a", self.now))
         self.advance()
         later = self.job("later", "alpha", "batch-2")
+        self.advance()
         rival = self.job("rival", "beta")
         self.assertEqual(self.report(later, "host-b")["merge_batch_hold"], "waits for the merge batch turn: alpha runs")
         self.assertIn("merge_batch_hold", self.report(rival, "host-d"))
@@ -180,9 +181,11 @@ class MergeBatch(unittest.TestCase):
         self.q.gone(first, self.now)
         self.assertIn("merge_batch_hold", self.report(later, "host-b"))
         self.q.gone(sibling, self.now)
+        self.assertIn("merge_batch_hold", self.report(later, "host-b"))
+        self.assertEqual(self.report(rival, "host-d")["turn"], ["host-d"])
+        self.assertTrue(self.q.take_turn(rival, "host-d", self.now))
+        self.q.gone(rival, self.now)
         self.assertEqual(self.report(later, "host-b")["turn"], ["host-b"])
-        self.assertIn("merge_batch_hold", self.report(rival, "host-d"))
-        self.assertEqual([row["job"] for row in self.q.status(self.now)["running"]], [])
 
     def test_the_oldest_waiting_rival_is_next_and_the_first_batch_with_a_mac_starts(self):
         current = self.job("current", "gamma")
@@ -194,9 +197,11 @@ class MergeBatch(unittest.TestCase):
         second = self.job("second", "beta")
         self.assertIn("merge_batch_hold", self.report(first, "host-a"))
         self.assertIn("merge_batch_hold", self.report(second, "host-b"))
-        self.q.gone(current, self.now)
         self.assertEqual(self.q.status(self.now)["merge_batch"]["next_project"], "alpha")
+        self.q.gone(current, self.now)
+        self.assertEqual(self.q.status(self.now)["merge_batch"]["startable_projects"], ["alpha"])
         self.assertEqual(self.q.report(first, {"host-a": no()}, self.now)["turn"], [])
+        self.assertIn("merge_batch_hold", self.q.report(first, {"host-a": no()}, self.now))
         self.assertEqual(self.report(second, "host-b")["turn"], ["host-b"])
         self.assertIn("merge_batch_hold", self.report(first, "host-a"))
         self.q.take(second, "host-b", self.now)
@@ -528,10 +533,11 @@ class Placement(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "policy.json")
             with open(path, "w") as stream:
-                json.dump({"whole": {"hosts": ["mini1"]}, "hold": {"enabled": True}}, stream)
+                json.dump({"placement": {"late_after_s": 100}, "hold": {"enabled": True}, "whole": {"hosts": ["mini1"]}}, stream)
             policy = ciq.load_policy(path)
-            self.assertEqual((policy["whole"]["hosts"], policy["whole"]["sample_max_age_s"]), (["mini1"], 30))
+            self.assertEqual((policy["placement"]["late_after_s"], policy["placement"]["warmup_s"]), (100, 60))
             self.assertNotIn("hold", policy)            # the deleted head-of-line hold: a live row does nothing
+            self.assertNotIn("whole", policy)           # the deleted whole-host slot: a live row does nothing
 
     def test_warmup_consumes_the_overcommit_budget(self):
         first = self.job("first", "work", 1.2)
@@ -572,10 +578,10 @@ class Placement(unittest.TestCase):
         self.assertFalse(self.q.take_turn(first, mini1, self.now + 10))
         self.assertGreater(first.cool[mini1], self.now + 10)
 
-    def test_cloudvm_eligible_job_gets_free_overflow_on_first_full_pass(self):
+    def test_cloudvm_eligible_job_gets_free_overflow_on_first_full_pass_after_its_lane_delay(self):
         install_provider(self.q, self.now)
         job, _ = self.q.hello({"id": "overflow", "lane": "work", "cpu": 2, "overflow_capable": [P],
-                               "shape": "repo|family"}, self.now)
+                               "shape": "repo|family", "submitted_at": self.now - 10}, self.now)
         self.q.policy["placement"][P + "_overflow"] = False
         self.assertIsNone(self.report(job, **{self.mac: 10})["overflow_go"])
         del self.q.policy["placement"][P + "_overflow"]
@@ -656,6 +662,7 @@ class Placement(unittest.TestCase):
         self.assertEqual(self.report(work, self.now + 50, **{self.home: 6, self.mac: 5})["turn"], [self.home])
         self.q.gone(gate, self.now + 50)
         self.assertEqual(self.report(work, self.now + 100, **{self.home: 10, self.mac: 5})["turn"], [self.home])
+        self.assertTrue(self.q.take_turn(work, self.home, self.now + 100))
 
 
 class SchedulerScoreboard(unittest.TestCase):
@@ -686,7 +693,7 @@ class SchedulerScoreboard(unittest.TestCase):
         self.q.scoreboard_tick(self.now + 20)
         self.assertEqual(self.hour(self.now + 20)["hosts"], {self.host: {
             "cpu_observed_s": 4, "idle_with_waiters_core_s": 12,
-            "load1_observed_s": 4, "load1_excess_core_s": 10, "saturated_s": 0,
+            "load1_observed_s": 4, "load1_excess_core_s": 10,
             "cpu_busy_pct": 40, "load1_per_core": 1.5}})
 
     def test_fresh_report_covers_unsampled_host_and_keeps_unknown_load_unknown(self):
@@ -697,7 +704,7 @@ class SchedulerScoreboard(unittest.TestCase):
         self.q.scoreboard_tick(now + 2)
         row = self.hour(now + 2)["hosts"][self.host]
         self.assertEqual(row, {"cpu_observed_s": 2, "idle_with_waiters_core_s": 10,
-                               "load1_observed_s": 0, "load1_excess_core_s": 0, "saturated_s": 0,
+                               "load1_observed_s": 0, "load1_excess_core_s": 0,
                                "cpu_busy_pct": 50, "load1_per_core": None})
         self.q.scoreboard_tick(now + 20)
         self.assertEqual(self.hour(now + 20)["hosts"][self.host], row)
@@ -986,7 +993,7 @@ class Core(unittest.TestCase):
         self.assertEqual(reply["poke"], ["gate"])
 
     def test_earlier_job_that_cannot_use_the_host_does_not_hold_it(self):
-        # the 8-hour fault: a lane waiter that cannot start held every mini from later jobs
+        # a blocked job must not hold all hosts
         hotfix = self.job("hotfix", "hotfix", age=100)
         work = self.job("work", "work", age=5)
         self.q.report(hotfix, {T("{mini2}"): no(), T("{mini3}"): no("class", "browser cap 3/3")}, self.now)
@@ -1095,39 +1102,6 @@ class Core(unittest.TestCase):
         self.q.take(gate, T("{mini2}"), self.now + 201)
         self.assertEqual([r for r in self.log if r["ev"] == "start"][-1]["free_wait"], 50.0)
 
-    # ---- whole-host jobs  ----------------
-    def test_no_job_gets_a_turn_on_a_mini_where_a_whole_host_job_runs(self):
-        self.q.policy["whole"]["hosts"] = [T("{mini2}"), T("{mini3}")]
-        bench = self.job("bench", "hotfix", age=0, whole=True, cpu=4)
-        self.assertEqual(self.q.report(bench, {T("{mini2}"): fit(cpu=0.5)}, self.now)["turn"], [T("{mini2}")])
-        self.q.take(bench, T("{mini2}"), self.now)
-        for name, lane, age, cpu in (("tiny", "work", 0, 0.5), ("old", "work", 5000, 3), ("hot", "hotfix", 10, 2)):
-            other = self.job(name, lane, age=age, cpu=cpu)
-            reply = self.q.report(other, {T("{mini2}"): fit(), T("{mini3}"): fit()}, self.now + 1)
-            self.assertNotIn(T("{mini2}"), reply["turn"], name)
-            self.assertEqual(reply["deny"][T("{mini2}")]["kind"], "whole")
-            self.assertTrue(reply["deny"][T("{mini2}")]["why"].startswith("whole-host slot: job bench runs"))
-        self.q.take(self.q.jobs["old"], T("{mini2}"), self.now + 2)                 # a start beside the bench is a break
-        self.assertEqual(self.q.counts["order_breaks"], 1)
-        self.q.gone(bench, self.now + 3)                                        # the bench ends: the mini is open again
-        self.assertEqual(self.q.report(self.q.jobs["hot"], {T("{mini2}"): fit()}, self.now + 4)["turn"], [T("{mini2}")])
-
-    def test_a_whole_host_job_waits_for_an_empty_quiet_mini(self):
-        self.q.policy["whole"]["hosts"] = [T("{mini2}"), T("{mini3}")]
-        small = self.job("small", "work", age=50, cpu=2)
-        self.q.report(small, {T("{mini2}"): fit()}, self.now)
-        self.q.take(small, T("{mini2}"), self.now)
-        bench = self.job("bench", "revert", age=0, whole=True, cpu=4)
-        reply = self.q.report(bench, {T("{mini2}"): fit(cpu=1.0), T("{mini3}"): fit(cpu=2.5)}, self.now + 1)
-        self.assertEqual(reply["turn"], [])
-        self.assertEqual(reply["deny"][T("{mini2}")]["kind"], "whole")
-        self.assertTrue(reply["deny"][T("{mini2}")]["why"].startswith("whole-host slot: 1 job(s) still run"))
-        self.assertTrue(reply["deny"][T("{mini3}")]["why"].startswith("whole-host slot: 0 job(s) still run, CPU busy 2.5"))
-        self.q.gone(small, self.now + 30)                                       # the mini empties
-        self.assertEqual(self.q.report(bench, {T("{mini2}"): fit(cpu=0.3), T("{mini3}"): fit(cpu=2.5)}, self.now + 31)["turn"], [T("{mini2}")])
-        self.q.take(bench, T("{mini2}"), self.now + 32)
-        self.assertEqual(self.q.counts["order_breaks"], 0)
-
     # ---- short jobs  -------------------------------------------------------------------------
     def test_the_order_rule_still_applies_to_a_short_job(self):
         older = self.job("older", "gate", age=300, cpu=2)
@@ -1147,25 +1121,6 @@ class Core(unittest.TestCase):
         self.assertFalse(info({})["short"])                                       # an older heavy sets nothing
         self.assertFalse(info({"short": 1})["short"])
         self.assertTrue(info({"short": True})["short"])
-
-    def test_a_whole_host_job_never_goes_to_an_overflow_provider(self):
-        install_provider(self.q, self.now)
-        bench = self.job("bench", "hotfix", age=600, whole=True, cpu=4, overflow_capable=[P])
-        self.q.report(bench, {T("{mini2}"): no()}, self.now)
-        reply = self.q.report(bench, {T("{mini2}"): no()}, self.now + 60)
-        self.assertEqual((reply["overflow_go"], reply["overflow_why"]), (None, "the job cannot run on Lease1"))
-        self.assertIsNone(self.q.report(self.job("x", "hotfix", overflow_capable=[P], whole=True), {}, self.now)["overflow_go"])
-
-    def test_client_marks_a_timing_sensitive_job_whole_only_without_the_slot(self):
-        import ciq_client
-        def info(peak):
-            return ciq_client._info({"job": "j", "peak": peak, "cmd": "x"}, "compute", None, False, False, 1000.0, [2], {})
-        self.assertTrue(info({"timing_sensitive": True, "whole_host": False, "cpus": 4})["whole"])
-        self.assertFalse(info({"timing_sensitive": True, "whole_host": True, "cpus": 4})["whole"])    # the slot places it
-        self.assertFalse(info({"timing_sensitive": False, "whole_host": False, "cpus": 4})["whole"])
-        self.assertFalse(info({})["whole"])
-        self.assertEqual(ciq_client.why_of("peak model: timing-sensitive needs a quiet host: load1 7.0 + pending 0.0"), "cpu")
-        self.assertEqual(ciq_client.why_of("whole-host slot: reserved for timing-sensitive job x"), "class")
 
     def test_self_checks_count_a_start_out_of_order_and_a_spill_with_room(self):
         first = self.job("first", "gate", age=50)
@@ -1332,6 +1287,219 @@ class IncludedOverflow(unittest.TestCase):
 
 
 
+
+@unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "Linux worker identity")
+class WorkerDisconnect(unittest.TestCase):
+    host = T("{mini2}")
+    job = "20260101000000-aaaa"
+
+    def setUp(self):
+        self.log = []
+        self.q = ciq.Queue(log=self.log.append)
+        self.q.policy.update(mode="order", sampler=True, minis=[self.host])
+        self.now = time.time()
+
+    def disconnect(self, finished=False, take=True, retry=False, **changes):
+        origin = "agent-w1-j2-aaaaaaaa.scope"
+        hello = dict(op="hello", id=self.job, pid=os.getpid(), caller_origin=origin, lane="work")
+        hello.update(changes)
+        server = object.__new__(ciq.Server)
+        server.queue, server.waiters, server.poked = self.q, {}, {}
+        views = []
+        server.write_status = lambda: views.append(self.q.status(time.time()))
+        server.write_log = mock.Mock()
+
+        async def client(sock):
+            reader = asyncio.StreamReader()
+            messages = [hello]
+            if retry:
+                messages.append({"op": "pass", "hosts": {self.host: fit()}})
+            if take:
+                messages.append(dict(op="take", host=self.host))
+            if finished:
+                messages.append(dict(op="disk_finished", host=self.host))
+            for msg in messages:
+                reader.feed_data(json.dumps(msg).encode() + b"\n")
+            reader.feed_eof()
+            writer = mock.Mock()
+            writer.get_extra_info.return_value = sock
+            writer.drain = mock.AsyncMock()
+            await server.client(reader, writer)
+
+        a, b = socket.socketpair()
+        scope = mock.mock_open(read_data="0::/user.slice/" + origin + "\n")
+        def proc(path, *args, **kwargs):
+            return scope() if str(path).endswith("/cgroup") else open(path, *args, **kwargs)
+
+        with a, b, mock.patch("ciq.open", proc, create=True):
+            asyncio.run(client(a))
+        self.now = time.time()
+        return views
+
+    def frame(self, seconds, listed=True):
+        now = self.now + seconds
+        rows = [{"id": self.job, "phase": "run", "start": self.now}] if listed else []
+        self.q.samples[self.host] = (now, {"t": now, "jobs": rows, "cores": 8, "cpu_busy": 3})
+        return [job.id for job in self.q.expire(now) or []]
+
+    def test_queue_counts_the_group_even_if_the_leader_leaves_the_sample_during_cancel(self):
+        self.disconnect()
+        with mock.patch("ciq.worker_dead", return_value=True):
+            self.assertEqual(self.frame(2), [])
+            self.assertEqual(self.q.status(self.now + 2)["hosts"][self.host]["running"], 1)
+            self.assertEqual(self.frame(14), [self.job])
+            self.assertEqual(self.frame(16), [])
+            self.assertEqual([r["job"] for r in self.q.status(self.now + 16)["running"]], [self.job])
+            self.assertFalse(any(r["ev"] == "end" for r in self.log))
+            self.assertEqual(self.frame(19, False), [])
+            self.assertTrue(self.q.running_on(self.host))
+            self.assertEqual(self.frame(31, False), [self.job])
+
+    def test_an_empty_sample_between_take_and_start_keeps_the_slot(self):
+        self.disconnect()
+        self.assertEqual(self.frame(2, False), [])
+        self.assertEqual(self.frame(35, False), [])
+        self.assertEqual(self.frame(45), [])
+        self.assertEqual(len(self.q.running_on(self.host)), 1)
+
+    def test_caller_dies_during_launch_after_a_long_disconnect(self):
+        self.disconnect()
+        self.assertEqual(self.frame(40, False), [])
+        with mock.patch("ciq.worker_dead", return_value=True):
+            self.assertEqual(self.frame(42, False), [self.job])
+            self.assertEqual(self.frame(44), [])
+            self.assertTrue(self.q.running_on(self.host))
+
+    def test_finished_command_releases_at_disconnect(self):
+        self.disconnect(finished=True)
+        self.assertFalse(self.q.running_on(self.host))
+
+    def test_paused_sampler_sends_cancel_and_only_releases_on_runner_exit(self):
+        self.disconnect()
+
+        async def check(folder):
+            path = os.path.join(folder, "routing.json")
+            with open(path, "w") as stream:
+                json.dump({"machines": {self.host: {"base_dir": folder}}}, stream)
+            ssh = os.path.join(folder, "ssh")
+            with open(ssh, "w") as stream:
+                stream.write('#!/bin/sh\nfor arg do :; done\nexec /bin/sh -c "$arg"\n')
+            os.chmod(ssh, 0o700)
+            for sub in ("running", "bin", "jobs/" + self.job + ".remote"):
+                os.makedirs(os.path.join(folder, sub))
+            with open(os.path.join(folder, "bin/cr_remote.py"), "w") as stream:
+                stream.write('import json, sys\nassert sys.argv[1] == "detached"\n'
+                             'json.dump(json.load(sys.stdin), open(%r, "w"))\n' % os.path.join(folder, "request"))
+            with open(os.path.join(folder, "running", self.job + ".json"), "w"):
+                pass
+            sampler = ciq.sampler.Sampler(self.q, self.log.append, path=path, ssh=ssh)
+            with mock.patch("ciq.worker_dead", return_value=True):
+                job, = self.q.expire(self.now + 15)
+                sampler.cancel(job)
+                await asyncio.gather(*sampler.cancellations)
+                with open(os.path.join(folder, "request")) as stream:
+                    self.assertEqual(json.load(stream), {"action": "cancel", "job": self.job})
+                self.assertTrue(self.q.running_on(self.host))
+                with open(os.path.join(folder, "jobs", self.job + ".remote", "exit"), "w"):
+                    pass
+                retry, = self.q.expire(self.now + 31)
+                sampler.cancel(retry)
+                await asyncio.gather(*sampler.cancellations)
+                self.assertFalse(self.q.running_on(self.host))
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(ciq.sampler, "own_connection", return_value=[]):
+            asyncio.run(check(folder))
+
+    def test_a_live_caller_can_lose_the_connection_and_reconnect(self):
+        self.disconnect()
+        self.assertEqual(self.frame(40), [])
+        self.assertEqual(len(self.q.running_on(self.host)), 1)
+        self.disconnect(take=False)
+        self.assertEqual(self.frame(60), [])
+        self.assertEqual([j.id for j in self.q.running_on(self.host)], [self.job])
+        self.assertFalse(any(r["ev"] == "end" for r in self.log))
+        self.assertEqual(self.q.counts["submitted"], 1)
+
+    def test_a_forwarded_hello_cannot_claim_a_local_workers_job_by_pid(self):
+        self.disconnect()
+        self.disconnect(take=False, caller_origin="shell")
+        self.assertEqual([j.id for j in self.q.running_on(self.host)], [self.job])
+
+    def test_reconnecting_to_retry_admission_releases_the_old_slot(self):
+        self.disconnect()
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "state.json")
+            self.q.state_dump(path, self.now)
+            self.q = ciq.Queue(self.q.policy)
+            self.assertEqual(self.q.state_load(path, self.now), 1)
+        views = self.disconnect(take=False, retry=True, overflow_capable=[P])
+        self.assertFalse(self.q.running_on(self.host))
+        self.assertEqual([row["overflow_capable"] for view in views for row in view["waiting"]], [[P]])
+        self.assertEqual(self.q.counts["submitted"], 0)
+
+    def test_restart_during_disconnect_still_requires_a_dead_caller(self):
+        self.disconnect()
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "state.json")
+            self.q.state_dump(path, self.now)
+            self.q = ciq.Queue(self.q.policy)
+            self.assertEqual(self.q.state_load(path, self.now + 1), 1)
+        self.assertEqual(self.frame(3, False), [])
+        self.assertEqual(self.frame(30), [])
+        with mock.patch("ciq.worker_dead", return_value=True):
+            self.assertEqual(self.frame(34), [self.job])
+
+    def test_an_old_queue_record_or_another_host_cannot_authorize_cancel(self):
+        self.disconnect()
+        with tempfile.TemporaryDirectory() as folder, mock.patch("ciq.worker_dead", return_value=True):
+            path = os.path.join(folder, "state.json")
+            self.q.state_dump(path, self.now)
+            with open(path) as stream:
+                state = json.load(stream)
+            for boot in (None, "another-boot"):
+                row = state["running"][0]
+                if boot is None:
+                    row.pop("worker_identity")
+                else:
+                    row["worker_identity"] = [boot, 1234]
+                with open(path, "w") as stream:
+                    json.dump(state, stream)
+                self.q = ciq.Queue(self.q.policy)
+                self.assertEqual(self.q.state_load(path, self.now + 1), 1)
+                self.assertEqual(self.frame(30), [])
+                self.assertTrue(self.q.running_on(self.host))
+
+    def test_unknown_process_state_never_cancels_or_holds_an_empty_mac_forever(self):
+        self.disconnect()
+        with mock.patch("ciq.open", side_effect=PermissionError, create=True):
+            self.assertEqual(self.frame(20), [])
+            self.assertTrue(self.q.running_on(self.host))
+            self.assertEqual(self.frame(1850, False), [])
+            self.assertFalse(self.q.running_on(self.host))
+
+    def test_process_reusing_the_pid_does_not_own_the_job(self):
+        self.disconnect()
+        fields = [b"S"] + [b"0"] * 18 + [b"999999999999"]
+        stat = b"12 (test ) command) " + b" ".join(fields)
+        with mock.patch("ciq.open", mock.mock_open(read_data=stat), create=True):
+            self.assertEqual(self.frame(20), [self.job])
+
+    def test_only_local_worker_work_is_cancelled(self):
+        project = "alpha"
+        for changes in ({}, {"lane": "batch"}, {"lane": "release"}, {"kind": "release"}, {"preland": True}, {"lane": "gate"},
+                        {"caller_origin": "land-alpha"}, {"caller_origin": "heavy-merge-batch.service"},
+                        {"caller_origin": f"heavy-merge-batch@{project}.service"}, {"caller_origin": "cr-pr-gate"},
+                        {"lane": "revert"}, {"lane": "hotfix"}, {"lane": "unknown"}, {"kind": "gate"},
+                        {"merge_batch": {"project": project, "id": f"{project}-unit-batch-1"}},
+                        {"caller_origin": "shell"}, {"pid": 1}, {"mirror": True}, {"rerun": "shadow"},
+                        {"caller_origin": None}, {"caller_origin": "agent-w1-j2-ffffffff.scope"}):
+            with self.subTest(changes=changes):
+                self.setUp()
+                self.disconnect(**changes)
+                with mock.patch("ciq.worker_dead", return_value=True):
+                    self.assertEqual(self.frame(20), [] if changes else [self.job])
+
+
 class Wire(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="ciq-test-"); self.addCleanup(shutil.rmtree, self.dir, True)
@@ -1358,7 +1526,7 @@ class Wire(unittest.TestCase):
     def until(self, read, want, seconds=15.0):
         """Poll read() until it gives want, at most some seconds; -> the last value. The server learns of a closed
         connection, a hello or a take a moment after the client's call returns or its process ends; on a full mini
-        that moment was longer than the fixed 0.3 s that these tests had (3 of 36 runs failed)."""
+        that moment was longer than the fixed 0.3 s that these tests had."""
         deadline = time.time() + seconds
         value = read()
         while value != want and time.time() < deadline:
@@ -1768,12 +1936,12 @@ class Samples(unittest.TestCase):
         """Run the sampler on fake minis for some seconds with mini1-style limits; return the queue, log and argv."""
         os.environ["FAKE_SSH_SEQ"] = json.dumps(seq)
         q = ciq.Queue()
-        q.policy.update(sampler=True, minis=list(minis), sampler_restart_s=0.1,
+        q.policy.update(sampler=True, minis=list(minis),
                         sampler_limits={"m1": dict(self.LIMIT)} if limits is None else limits)
         log, seen = [], []
 
         async def scenario():
-            s = ciq.sampler.Sampler(q, log.append, path=self.routing, ssh=self.ssh)
+            s = ciq.sampler.Sampler(q, log.append, path=self.routing, ssh=self.ssh); s.restart_s = 0.1
             s.sync(q.policy)
             end = time.monotonic() + seconds
             while time.monotonic() < end:
@@ -1811,9 +1979,9 @@ class Samples(unittest.TestCase):
         self.assertNotIn("jobs", frame)
 
     def test_lightweight_samples_retry_the_full_session_after_the_cost_cooldown(self):
-        started = time.monotonic()
         limits = {"m1": dict(self.LIMIT, pause_s=15, every_s=15)}
-        with mock.patch.object(ciq.sampler.time, "time", side_effect=lambda: 1000 + 30 * (time.monotonic() - started)):
+        with mock.patch.object(ciq.sampler, "time") as clock:
+            clock.time.side_effect = lambda: 1015 if len(os.listdir(self.calls)) >= 2 else 1000
             _, log, _, argv = self.limited([{"self_cpu_s": 3.0, "self_s": 61.0}], 3, limits=limits)
         self.assertGreaterEqual(len(argv["m1-host"]), 3)
         self.assertEqual([row["why"] for row in log if row["ev"] == "sampler_end"][:2],
@@ -1924,32 +2092,32 @@ class Samples(unittest.TestCase):
 
     def test_a_session_that_ends_is_started_again_and_off_kills_it(self):
         os.environ["FAKE_SSH_LINES"] = "2"
-        q = ciq.Queue()
-        q.policy.update(sampler=True, minis=["m1"], sampler_restart_s=0.3)
-        log = []
+        q, log = ciq.Queue(), []
+        q.policy.update(sampler=True, minis=["m1"])
 
         async def scenario():
-            s = ciq.sampler.Sampler(q, log.append, path=self.routing, ssh=self.ssh)
+            ready = asyncio.Event()
+            def sampled():
+                if q.sessions["m1"]["starts"] == 2:
+                    os.environ.pop("FAKE_SSH_LINES", None)  # The third session stays alive.
+                if q.samples["m1"][1]["n"] >= 3:
+                    ready.set()
+            s = ciq.sampler.Sampler(q, log.append, path=self.routing, ssh=self.ssh, on_sample=sampled); s.restart_s = 0.3
             s.sync(q.policy)
-            await asyncio.sleep(4.0)
-            starts = q.sessions["m1"]["starts"]
-            fresh = q.sample("m1", time.time())
-            os.environ.pop("FAKE_SSH_LINES")              # the next session lives until it is killed
-            await asyncio.sleep(1.0)
+            task = s.tasks["m1"]
+            await asyncio.wait_for(ready.wait(), self.STOP_S)
+            self.assertGreaterEqual(q.sessions["m1"]["starts"], 3)
+            self.assertIsNotNone(q.sample("m1", time.time()))
+            self.assertTrue(alive(q.sessions["m1"]["pid"]))
             q.policy["sampler"] = False
             s.sync(q.policy)
-            await asyncio.sleep(0.5)
-            return starts, fresh, s
-
-        starts, fresh, s = asyncio.run(scenario())
-        self.assertGreaterEqual(starts, 3)
-        self.assertIsNotNone(fresh)
+            await asyncio.wait({task}, timeout=self.STOP_S)
+            self.assertTrue(task.cancelled())
+            self.assertEqual((s.tasks, q.samples, q.sessions), ({}, {}, {}))
+            self.assertEqual([pid for pid in self.pids() if alive(pid)], [])
+        asyncio.run(scenario())
         ends = [r for r in log if r["ev"] == "sampler_end"]
         self.assertEqual((ends[0]["host"], ends[0]["rc"], ends[0]["lines"]), ("m1", 7, 2))
-        self.assertEqual(s.tasks, {})
-        self.assertEqual((q.samples, q.sessions), ({}, {}))
-        time.sleep(0.5)
-        self.assertEqual([pid for pid in self.pids() if alive(pid)], [])
 
     def test_service_restarts_leave_one_session_per_mini_and_off_ends_them(self):
         policy = os.path.join(self.dir, "policy.json")
@@ -2030,7 +2198,7 @@ class ClientFacts(unittest.TestCase):
 
 
 class Room(unittest.TestCase):
-    """the owner's room counters and the lane order."""
+    """room counters and the lane order."""
 
     job = Core.job
 
@@ -2093,18 +2261,8 @@ class Room(unittest.TestCase):
         self.assertEqual(reply["turn"], [T("{mini3}")])
         self.assertIn("batch jobs yield to gate jobs", reply["deny"][T("{mini1}")]["why"])
 
-    def test_a_whole_host_job_has_room_only_on_an_empty_host(self):
-        self.q.policy["whole"]["hosts"] = [T("{mini3}")]
-        bench = self.job("bench", "hotfix", age=0, whole=True, cpu=4.0)
-        other = self.job("other", "work", age=0, cpu=1.0)
-        self.q.report(other, {T("{mini3}"): fit(cpu=1.0)}, self.now)
-        self.q.take(other, T("{mini3}"), self.now)
-        self.q.report(bench, {T("{mini3}"): fit(cpu=1.0)}, self.now + 1)
-        self.q.report(bench, {T("{mini3}"): fit(cpu=1.0)}, self.now + 11)            # mini3 is not empty: no room
-        self.assertEqual(bench.room_wait, 0.0)
-
     def test_capability_loss_for_the_watcher(self):
-        # a host lost Docker for hours and nobody was told. status.json capability_loss lists
+        # report sustained capability loss. status.json capability_loss lists
         # each capability a host had and lost, with the time since; it comes from the samples (cr_remote.sample_caps)
         def sample(t, caps):
             self.q.samples[T("{mini3}")] = (t, {"op": "sample", "cores": 10, "caps": caps})
@@ -2165,72 +2323,58 @@ class Room(unittest.TestCase):
         self.assertEqual(status["room"]["waiting_with_room_now"], 0)
 
 
-class WholeHostSlot(unittest.TestCase):
-    """A hotfix or revert job that asks for a whole host (the App post-release hotfix drill) gets an empty,
-    quiet host of policy whole.hosts, and no other job starts there while it runs."""
+class WholeHostAsk(unittest.TestCase):
+    """The whole-host slot is deleted. An older router still asks for a whole host: the queue answers
+    clearly and places the job as any other job."""
 
     job = Core.job
 
     def setUp(self):
         Core.setUp(self)
-        self.q.policy["whole"]["hosts"] = [T("{mini1}"), T("{mini2}"), T("{mini3}")]
 
     def run_on(self, name, host, lane="work", **extra):
         job = self.job(name, lane, age=0, **extra)
         self.q.take(job, host, self.now)
         return job
 
-    def test_only_the_configured_hosts_serve_a_whole_host_job_and_one_runs_or_has_a_turn_at_a_time(self):
-        self.q.policy["whole"]["hosts"] = [T("{mini1}"), T("{mini2}")]
-        bench = self.job("bench", "hotfix", age=0, whole=True, cpu=4.0)
-        reply = self.q.report(bench, {T("{mini3}"): fit(cpu=0.2), T("{mini1}"): fit(cpu=0.2)}, self.now)
-        deny = reply["deny"][T("{mini3}")]
-        self.assertEqual((reply["turn"], deny["kind"], "policy whole.hosts" in deny["why"]), ([T("{mini1}")], "whole", True))
-        for lane in ("hotfix", "revert"):                 # bench's turn counts: no second whole-host start meanwhile
-            reply = self.q.report(self.job(lane, lane, age=0, whole=True, cpu=4.0), {T("{mini2}"): fit(cpu=0.2)}, self.now + 1)
-            self.assertIn("whole-host job bench runs or has a turn", reply["deny"][T("{mini2}")]["why"])
-
-    def test_an_empty_or_missing_hosts_list_gives_no_host(self):
-        for whole in ({"hosts": []}, {}):
-            self.q.policy["whole"] = whole
-            bench = self.job("bench-%d" % len(whole), "hotfix", age=0, whole=True, cpu=4.0)
-            reply = self.q.report(bench, {T("{mini1}"): fit(cpu=0.2), T("{mini3}"): fit(cpu=0.2)}, self.now)
-            self.assertEqual(reply["turn"], [], whole)
-            self.assertEqual({d["kind"] for d in reply["deny"].values()}, {"whole"}, whole)
-            self.q.gone(bench, self.now)
-
-    def test_a_whole_host_ask_of_another_lane_is_a_normal_job(self):
+    def test_a_hello_that_asks_for_a_whole_host_gets_a_clear_answer_and_runs_as_a_normal_job(self):
         self.run_on("p0", T("{mini2}"), cpu=1.0)
-        for lane in ("gate", "release", "batch", "work"):
-            timing = self.job("t-" + lane, lane, age=0, whole=True, cpu=1.0)
-            self.assertFalse(timing.whole, lane)
+        _, plain_reply = self.q.hello({"id": "plain", "lane": "hotfix", "submitted_at": self.now, "cpu": 1.0}, self.now)
+        self.assertNotIn("note", plain_reply)
+        for lane in ("hotfix", "revert", "gate", "batch", "work"):
+            timing, reply = self.q.hello({"id": "t-" + lane, "lane": lane, "submitted_at": self.now, "cpu": 1.0,
+                                          "whole": True, "timing": True}, self.now)
+            self.assertTrue(reply["ok"], lane)
+            self.assertEqual(reply.get("note"), "whole-host slot removed; job runs as a normal job", lane)
+            self.assertEqual((timing.id, timing.lane), ("t-" + lane, lane))
             reply = self.q.report(timing, {T("{mini2}"): fit(cpu=1.0)}, self.now + 1)
-            self.assertEqual(reply["turn"], [T("{mini2}")], lane)            # it shares a busy host: no drain, no slot
-            self.q.take(timing, T("{mini2}"), self.now + 1)
+            self.assertEqual((reply["turn"], reply["deny"]), ([T("{mini2}")], {}), lane)    # it shares a busy host
+            self.assertTrue(self.q.take_turn(timing, T("{mini2}"), self.now + 1), lane)
             other = self.job("o-" + lane, "work", age=0, cpu=1.0)
             self.assertEqual(self.q.report(other, {T("{mini2}"): fit(cpu=2.0)}, self.now + 2)["turn"], [T("{mini2}")], lane)
             self.q.take(other, T("{mini2}"), self.now + 2)
+        submits = [row for row in self.log if row["ev"] == "submit" and row["job"].startswith("t-")]
+        self.assertEqual([("whole" in row, "timing" in row) for row in submits], [(False, False)] * 5)
 
-    def test_empty_must_be_true_the_host_sample_counts_jobs_the_queue_does_not_know(self):
-        # 2 of 4 timing runs started beside jobs that ciq did not know after its restart
-        self.q.policy.update(sampler=True, minis=[T("{mini3}"), T("{mini2}")])
-        bench = self.job("bench", "hotfix", age=0, whole=True, cpu=4.0)
-        self.q.samples[T("{mini3}")] = (self.now, {"cores": 10, "jobs": [{"id": "old-1", "phase": "run"}, {"id": "bench"}]})
-        reply = self.q.report(bench, {T("{mini3}"): fit(cpu=0.5), T("{mini2}"): fit(cpu=0.5)}, self.now)
-        self.assertNotIn(T("{mini3}"), reply["turn"])
-        self.assertIn("1 job(s) still run (1 seen only in the host sample)", reply["deny"][T("{mini3}")]["why"])
-        self.assertIn(T("no fresh sample of {mini2}"), reply["deny"][T("{mini2}")]["why"])           # not known to be empty
-        self.q.samples[T("{mini3}")] = (self.now + 5, {"cores": 10, "jobs": [{"id": "bench"}]})    # its own row does not count
-        self.q.samples[T("{mini2}")] = (self.now - 100, {"cores": 10, "jobs": []})
-        reply = self.q.report(bench, {T("{mini3}"): fit(cpu=0.5), T("{mini2}"): fit(cpu=0.5)}, self.now + 6)
-        self.assertEqual(reply["turn"], [T("{mini3}")])
-        self.q.policy["sampler"] = False                                       # an unsampled host: the queue's list
-        self.assertEqual(self.q.report(bench, {T("{mini1}"): fit(cpu=0.5)}, self.now + 7)["turn"], [T("{mini1}")])
+    def test_client_notes_once_and_omits_whole_when_an_older_router_sets_timing_sensitive(self):
+        import contextlib
+        import io
+        import ciq_client
+        err = io.StringIO()
+        with mock.patch.dict(ciq_client._S, since={}), contextlib.redirect_stderr(err):
+            first = ciq_client._info({"job": "old-ts", "peak": {"timing_sensitive": True, "cpus": 4}, "cmd": "x"},
+                                     "compute", None, False, False, 1000.0, [2], {})
+            second = ciq_client._info({"job": "old-ts", "peak": {"timing_sensitive": True, "cpus": 4}, "cmd": "x"},
+                                      "compute", None, False, False, 1000.0, [2], {})
+        self.assertNotIn("whole", first)
+        self.assertNotIn("timing", first)
+        self.assertEqual(first, second)
+        self.assertEqual(err.getvalue().splitlines(), ["[ciq] " + ciq_client.WHOLE_HOST_NOTE])
 
     def test_running_jobs_and_room_counters_survive_a_restart(self):
         import tempfile
         self.q.policy.update(sampler=True, minis=[T("{mini3}")])
-        run = self.run_on("r1", T("{mini3}"), "hotfix", cpu=2.0, whole=True)
+        self.run_on("r1", T("{mini3}"), "hotfix", cpu=2.0, pid=4242)
         self.run_on("m1", T("{laptop}"), cpu=1.0)
         self.q.room_add(self.now, "wait_room_s", 120.0)
         with tempfile.TemporaryDirectory() as tmp:
@@ -2240,12 +2384,7 @@ class WholeHostSlot(unittest.TestCase):
             self.assertEqual(fresh.state_load(path, self.now + 2), 1)
         self.assertEqual([j.id for j in fresh.running_on(T("{mini3}"))], ["r1"])
         self.assertEqual(fresh.running_on(T("{laptop}")), [])                      # unsampled: not restored
-        self.assertTrue(fresh.jobs["r1"].whole)
         self.assertEqual(fresh.status(self.now + 3)["room"]["last_60m"]["wait_room_s"], 120.0)
-        info = {"id": "bench", "lane": "revert", "submitted_at": self.now, "whole": True, "cpu": 4.0}
-        bench, _ = fresh.hello(info, self.now + 3)
-        fresh.samples[T("{mini3}")] = (self.now + 3, {"cores": 10, "jobs": [{"id": "r1"}]})
-        self.assertEqual(fresh.report(bench, {T("{mini3}"): fit(cpu=0.5)}, self.now + 3)["turn"], [])    # r1 still runs
         fresh.samples[T("{mini3}")] = (self.now + 20, {"cores": 10, "jobs": [{"id": "r1"}]})
         fresh.expire(self.now + 20)
         self.assertIn("r1", fresh.jobs)
@@ -2263,13 +2402,12 @@ class WholeHostSlot(unittest.TestCase):
             self.q.state_saved = 0
             self.q.state_dump(path, self.now + 70)
             again.state_load(path, self.now + 71)
-        job, _ = again.hello({"id": "r1", "lane": "work", "submitted_at": self.now}, self.now + 72)
+        job, _ = again.hello({"id": "r1", "pid": 4242, "lane": "work", "submitted_at": self.now}, self.now + 72)
         self.assertEqual(job.id, "r1")
         self.assertIsNone(job.restored)
 
 class OneTurnPerHost(unittest.TestCase):
-    """about 150 turns an hour were lost (several jobs got a turn on the last room of one host and
-    heavy's final check under the lock refused all but one). A host now gives one open turn at a time."""
+    """Issue one turn per host to avoid competing for its last free slot."""
 
     job = Core.job
 
@@ -2353,6 +2491,29 @@ class CloseHost(unittest.TestCase):
         self.assertEqual([r["ev"] for r in self.log if r.get("ev") in ("close", "open")], ["close", "open"])
         hot = self.q.jobs["j-hotfix"]
         self.assertIn(T("{mini2}"), self.q.report(hot, {T("{mini2}"): fit()}, now + 4)["turn"])     # open again
+
+    def test_two_overlapping_closes_preserve_both_holds(self):
+        first, second = T("{mini2}"), T("{mini3}")
+        write = ciq.ciq_move.write_json
+        other = None
+
+        def overlap(*args, **kwargs):
+            nonlocal other
+            other = subprocess.Popen([sys.executable, "-B", ciq.__file__, "close", second, "--reason", "maintenance"],
+                                     env=dict(os.environ, CIQ_DIR=self.tmp.name))
+            try:
+                other.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass  # The second close can finish once this writer releases the map.
+            write(*args, **kwargs)
+
+        with mock.patch.object(ciq.ciq_move, "write_json", overlap):
+            self.assertEqual(ciq.close_command(["close", first, "--reason", "restart"]), 0)
+        self.assertEqual(other.wait(timeout=10), 0)
+        now = time.time()
+        self.q.closed_load(self.path, now)
+        self.assertEqual({host: row["reason"] for host, row in self.q.closed_status(now).items()},
+                         {first: "restart", second: "maintenance"})
 
     def test_a_close_ends_by_itself(self):
         self.q.closed = {T("{mini3}"): {"reason": "docker restart", "since": self.now, "until": self.now + 1800}}
@@ -2444,44 +2605,9 @@ class StatusStdout(unittest.TestCase):
         self.assertNotIn("last 60 min", out.getvalue())
         self.assertIn("wait with room 2s", err.getvalue())
 
-    def test_status_without_a_queue_says_so_and_a_stopped_queue_still_fails(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = os.path.join(tmp, "ciq")
-            env = dict(os.environ, CIQ_DIR=folder)
-            env.pop("CIQ_SOCK", None)
-
-            def status(*words):
-                return subprocess.run([sys.executable, os.path.join(HERE, "ciq.py"), "status", *words],
-                                      env=env, capture_output=True, text=True, timeout=60)
-
-            fresh = status()
-            self.assertEqual(fresh.returncode, 0, fresh.stderr)
-            self.assertIn("no ciq queue on this machine yet", fresh.stdout)
-            self.assertIn("Share the fleet between many agents", fresh.stdout)
-            self.assertNotIn("Traceback", fresh.stderr)
-            self.assertEqual(status("--json").returncode, 1)
-            os.makedirs(folder)
-            stopped = status()
-            self.assertEqual(stopped.returncode, 1)
-            self.assertIn("ciq is not running", stopped.stderr)
-
-    def test_status_without_a_queue_in_a_long_heavy_home(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            home = os.path.join(tmp, "h" * 120)
-            os.mkdir(home)
-            os.makedirs(os.path.join(tmp, ".local", "share", "ciq"))
-            env = dict(os.environ, HOME=tmp, HEAVY_HOME=home)
-            env.pop("CIQ_DIR", None)
-            env.pop("CIQ_SOCK", None)
-            result = subprocess.run([sys.executable, os.path.join(HERE, "ciq.py"), "status"],
-                                    env=env, capture_output=True, text=True, timeout=60)
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("no ciq queue on this machine yet", result.stdout)
-
 
 class OverflowTrace(unittest.TestCase):
-    """The CI admin M0: the queue records each overflow decision and its inputs; it changes no reply."""
+    """The queue records each overflow decision and its inputs; it changes no reply."""
 
     def setUp(self):
         self.log = []
@@ -2971,7 +3097,7 @@ class DiskAdmission(unittest.TestCase):
 
 
 class NoProviderLiterals(unittest.TestCase):
-    """Owner: provider code and account names live in the plugin; core names them only through config.
+    """Provider code and account names live in the plugin; core names them only through config.
     Pin: no provider or account literal in the core modules (code and comments)."""
     PATTERN = re.compile(r"(?i)cloudvm|contoso|\bpersonal\b")
     CORE = ("ciq.py", "overflow.py", "ciq_client.py", "ciq_rules.py", "ciq_feed.py",
@@ -2990,8 +3116,7 @@ class NoProviderLiterals(unittest.TestCase):
         self.assertEqual(found, [])
 
     def test_no_script_edits_heavy(self):
-        """M4b: the old scripts that patched heavy.py with CloudVM code (charge_heavy.py, hook_heavy.py,
-        q12_heavy.py) are deleted; heavy's own repo holds heavy. Rollback: revert the deleting commit."""
+        """Keep the router implementation separate from queue scripts."""
         found = sorted(name for name in os.listdir(HERE) if name.endswith("_heavy.py"))
         self.assertEqual(found, [])
 

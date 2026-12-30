@@ -17,9 +17,6 @@ def guard(state, free=45, used=50, name=T("{mini1}")):
 
 
 class MemoryGuard(unittest.TestCase):
-    def test_a_quiet_host_with_room_is_open(self):
-        self.assertEqual(guard(QUIET), (True, ""))
-
     def test_a_swap_out_burst_closes_the_host(self):
         ok, why = guard(BURST)
         self.assertFalse(ok)

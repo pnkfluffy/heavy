@@ -1,0 +1,29 @@
+<script>(function(){
+const GB=1073741824,bt=b=>b>=GB?(b/GB).toFixed(b>=10*GB?0:1)+" GB":Math.round(b/1048576)+" MB";
+const dur=s=>{s=Math.max(0,Math.floor(s));const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+" d ":"")+(d||h?h+" h ":"")+m+" m"};
+const OFF='<path d="m3 3 18 18"/><path d="M8.7 16.3a4.8 4.8 0 0 1 6.6 0M5.2 12.8a9.8 9.8 0 0 1 4.6-2.5M18.8 12.8a9.8 9.8 0 0 0-2.1-1.6M2 9.3a14.6 14.6 0 0 1 4-2.6M22 9.3A14.6 14.6 0 0 0 10.6 5.6M12 20h.01"/>';
+const WARN='<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>';
+const clock=/*@CLOCK*/null;
+const at=t=>new Date(t*1000).toLocaleString("en-GB",{timeZone:clock.zone,month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})+" "+clock.label;
+if(typeof render!=="function")return;const r0=render;
+render=function(H){r0(H);for(const h of H||[]){const el=document.getElementById("r-"+h.id),n=h.now;if(!el||!n||!n.host)continue;
+ const m=el.querySelector(".ramM");if(m&&n.ram_total){const fr=Math.max(0,n.ram_total-n.ram_used);
+  m.innerHTML=Math.round(100*n.ram_used/n.ram_total)+"%<span class=cf> \u00b7 "+bt(fr)+" free</span>"+(n.swap_total?"<span class=cs> \u00b7 swap "+bt(n.swap_used||0).replace(/ GB$/,"")+"/"+bt(n.swap_total)+"</span>":"");
+  m.title=Math.round(100*n.ram_used/n.ram_total)+"% used \u00b7 "+bt(fr)+" free"+(n.swap_total?" \u00b7 swap "+bt(n.swap_used||0)+" of "+bt(n.swap_total):"")}
+ let b=el.querySelector(".cif-off:not(.cif-warn)");
+ // online comes from the shared host state; a failing probe or a silent stats agent is a warning
+ let w=el.querySelector(".cif-warn");const W=(h.cif&&h.cif.warn)||[];
+ if(h.online&&W.length){if(!w){w=document.createElement("span");w.className="cif-off cif-warn";el.querySelector(".rowhead h2").after(w);
+   w.innerHTML='<span class="cif-ic" tabindex="0" role="img"><svg viewBox="0 0 24 24" aria-hidden="true">'+WARN+'</svg></span><span class="cif-d"></span>'}
+  const wt="Online \u{2014} "+W.join("; ");w.firstChild.setAttribute("aria-label",wt);w.firstChild.dataset.tip=wt;w.lastChild.textContent=W[0].split(/[:;]/)[0];
+  if(n.cif_numbers==="queue"){const c=n.conn||[],t=c.length?c[c.length-1][0]:null;
+   el.querySelector(".sub").textContent=n.host+" \u00b7 CPU and memory from the CI queue"+(t?" \u00b7 other numbers from its last report, "+at(t):"")}}
+ else if(w)w.remove();
+ if(h.online){if(b)b.remove();continue}
+ const c=n.conn||[],t=c.length?c[c.length-1][0]:null;   // the last report: the newest connectivity sample it sent
+ if(!b){b=document.createElement("span");b.className="cif-off";el.querySelector(".rowhead h2").after(b);
+  b.innerHTML='<span class="cif-ic" tabindex="0" role="img"><svg viewBox="0 0 24 24" aria-hidden="true">'+OFF+'</svg></span><span class="cif-d"></span>'}
+ const tip="Offline \u{2014} "+(t?"for "+dur(Date.now()/1000-t)+", since "+at(t):"no report yet");
+ b.firstChild.setAttribute("aria-label",tip);b.firstChild.dataset.tip=tip;b.lastChild.textContent=t?dur(Date.now()/1000-t):"";
+ el.querySelector(".sub").textContent=(t?"since "+at(t)+" \u00b7 ":"")+n.host+" \u00b7 "+(n.model||n.os||"")+" \u00b7 numbers are from its last report"}};
+if(typeof last!=="undefined"&&last.length)render(last)})();</script>

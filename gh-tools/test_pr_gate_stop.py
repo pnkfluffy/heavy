@@ -1,3 +1,5 @@
+import concurrent.futures
+import json
 import os
 import time
 import unittest
@@ -9,20 +11,31 @@ import test_pr_gate as base
 pr_gate = base.pr_gate
 
 MAIN = base.MAIN
+
+
+def a_later_second():
+    """Git's clock one second on, for a commit that must differ from one with the same tree and parent."""
+    when = '%d +0000' % (time.time() + 1)
+    return mock.patch.dict(os.environ, {'GIT_AUTHOR_DATE': when, 'GIT_COMMITTER_DATE': when})
+
+
+def settle(gate):
+    """Wait for every gate the ticks started, so none still writes the state folder when the test removes it."""
+    with gate.lock:
+        futures = [waits.future for waits in gate.target_waits.values() if waits.future is not None]
+    concurrent.futures.wait(futures, timeout=120)
+
+
 # The first suite client of a tree with HOLD waits like a job that no host fits, until release or SIGTERM.
 HOLDING_HEAVY = '''#!/bin/sh
 while [ "$1" != "--" ]; do shift; done
 shift
-if [ -e HOLD ] && (set -C; : > "$HOLD_DIR/held") 2>/dev/null; then
+if [ -e HOLD ] && mkdir "$HOLD_DIR/held" 2>/dev/null; then
     trap 'echo "$HEAVY_GATE_PR" >> "$HOLD_DIR/stopped"; exit 143' TERM
     echo $$ >> "$HOLD_DIR/waiting"
     while [ ! -e "$HOLD_DIR/release" ]; do sleep 0.1; done
 fi
 exec "$@"
-'''
-
-EXISTING_FOLDER_MKDIR = '''#!/bin/sh
-exec /bin/mkdir -p "$@"
 '''
 
 
@@ -36,13 +49,8 @@ class StaleTargetStopTest(unittest.TestCase):
         heavy = Path(self.tmp.name) / 'holding-heavy'
         heavy.write_text(HOLDING_HEAVY)
         heavy.chmod(0o755)
-        tools = Path(self.tmp.name) / 'tools'
-        tools.mkdir()
-        (tools / 'mkdir').write_text(EXISTING_FOLDER_MKDIR)
-        (tools / 'mkdir').chmod(0o755)
-        path = f'{tools}{os.pathsep}{os.environ["PATH"]}'
         for patcher in (mock.patch.object(pr_gate, 'HEAVY', str(heavy)),
-                        mock.patch.dict(os.environ, {'HOLD_DIR': str(self.held), 'PATH': path})):
+                        mock.patch.dict(os.environ, {'HOLD_DIR': str(self.held)})):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.addCleanup(self.release_all)
@@ -80,11 +88,17 @@ class StaleTargetStopTest(unittest.TestCase):
     def test_a_new_pr_head_stops_the_old_heads_waiting_client(self):
         self.hold()
         old, old_gate = self.start_held_pr(21)
+        client = int(self.read('waiting')[0])
+        data = pr_gate.HEAVY_QUEUE_STATE.parent
+        pr_gate.failure_records.record(data, dict(job="20261224000002-a2b3", pid=client, attempt_class="cancelled", exit=143))
         new = self.fx.open_pr(21, MAIN, {'pr21.py': 'x = 2\n'})
         self.gate.tick()
         self.assertEqual(self.wait_for('stopped'), ['21'], 'the old head client got SIGTERM')
         self.assert_no_late_status(old, old_gate)
         self.assertEqual(self.fx.states(old), ['pending'])
+        with pr_gate.failure_records._journal(data) as db:
+            row, = db.execute("SELECT body FROM failures").fetchone()
+        self.assertEqual(json.loads(row)['class'], 'superseded')
         self.assertEqual(base.gate_future(self.gate, new).result(timeout=60), 'success')
 
     def test_a_closed_or_merged_pr_stops_its_waiting_client_and_posts_nothing(self):
@@ -116,21 +130,24 @@ class StaleTargetStopTest(unittest.TestCase):
         self.hold()
         files = {'HOLD': '', 'shared.py': 'x = 1\n'}
         closed = self.fx.open_pr(24, MAIN, files)
-        time.sleep(1.1)     # a later commit time: another head with the same tree
-        kept = self.fx.open_pr(25, MAIN, files)
+        with a_later_second():      # a later commit time: another head with the same tree
+            kept = self.fx.open_pr(25, MAIN, files)
         self.assertNotEqual(closed, kept)
         self.gate.tick()
         self.assertTrue(self.wait_for('waiting'))
         deadline = time.monotonic() + 10
-        while not self.fx.states(closed) and time.monotonic() < deadline:   # both gates have asked for the run
+        while not (self.fx.states(closed) and all(waits.ready for waits in self.gate.target_waits.values())) \
+                and time.monotonic() < deadline:   # both gates have asked for the run
             time.sleep(0.05)
         closed_gate = base.gate_future(self.gate, closed)
         del self.fx.prs[24]
         self.gate.tick()
-        self.assertEqual(self.wait_for('stopped', 1.5), [], 'a change still waits for the shared run')
         (self.held / 'release').touch()
-        self.assertEqual(base.gate_future(self.gate, kept).result(timeout=60), 'success')
+        kept_state = base.gate_future(self.gate, kept).result(timeout=60)
         closed_gate.result(timeout=30)
+        settle(self.gate)
+        self.assertEqual(self.read('stopped'), [], 'a change still waits for the shared run')
+        self.assertEqual(kept_state, 'success')
         self.assertEqual(self.fx.states(closed), ['pending'])
 
 

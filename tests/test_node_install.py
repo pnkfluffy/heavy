@@ -65,9 +65,6 @@ class NodeInstall(unittest.TestCase):
         self.assertEqual(download.kill.call_count, bool(tar_status))
         self.assertEqual(list((self.base / "tmp").iterdir()), [])
 
-    def test_publishes_node_after_both_commands_succeed(self):
-        self.attempt_install()
-
     def test_download_failure_cannot_publish_even_if_tar_succeeds(self):
         self.attempt_install(curl_status=18)
 

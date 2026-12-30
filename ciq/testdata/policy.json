@@ -14,8 +14,7 @@
       {"provider": "lease1", "shapes": ["|"],
        "lanes": {"hotfix": 10, "gate": 60, "revert": 60, "release": 60, "work": 10, "batch": 300},
        "when": {"local_turn": false, "policy_refusal": false, "home_fallback": false,
-                "local_refusals": ["cpu", "mem", "disk", "whole", "class", "copy", "inel", "closed"]},
-       "job": {"whole_host": false}}
+                "local_refusals": ["cpu", "mem", "disk", "class", "copy", "inel", "closed"]}}
     ],
     "_note": "Example: one lease provider plugin takes a job in any lane after the lane's start target. order [] turns overflow off."
   },
@@ -28,8 +27,7 @@
           {"provider": "lease1", "shapes": ["|"],
            "lanes": {"hotfix": 10, "gate": 60, "revert": 60, "release": 60, "work": 10, "batch": 300},
            "when": {"local_turn": false, "policy_refusal": false, "home_fallback": false,
-                    "local_refusals": ["cpu", "mem", "disk", "whole", "class", "copy", "inel", "closed"]},
-           "job": {"whole_host": false}}
+                    "local_refusals": ["cpu", "mem", "disk", "class", "copy", "inel", "closed"]}}
         ]
       }
     }

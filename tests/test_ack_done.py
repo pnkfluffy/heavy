@@ -58,6 +58,31 @@ class AckDone(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.acks, "done", "job-c.json")))
         self.assertTrue(os.path.exists(os.path.join(self.acks, "job-d.json")))
 
+    def test_damaged_records_are_skipped_and_the_good_one_still_goes_out(self):
+        with mock.patch.object(heavy, "warn"):
+            heavy.acknowledge_collection(Backend(fail=True), "job-h", 10, [])
+        damaged = {"broken": "{not json", "list": "[1, 2]", "number": "7", "no-job": json.dumps(
+            {"host": T("{mini3}"), "state": "pending"}), "bad-time": json.dumps(
+            {"host": T("{mini3}"), "state": "pending", "job": "job-x", "attempted_at": "soon"})}
+        for name, text in damaged.items():
+            with open(os.path.join(self.acks, name + ".json"), "w") as f:
+                f.write(text)
+        self.assertEqual([row[2]["job"] for row in heavy.pending_collections(T("{mini3}"))], ["job-h"])
+        backend = Backend(reply={"acknowledgments": [{"job": "job-h", "action": "outputs-saved"}]})
+        with mock.patch.object(heavy, "backend_for", return_value=backend):
+            heavy.retry_saved_collections(T("{mini3}"), {})
+        self.assertEqual([row["job"] for row in backend.calls[0][1]["acknowledgments"]], ["job-h"])
+
+    def test_a_holding_runner_gets_the_acknowledgment_later_not_on_the_critical_path(self):
+        backend = Backend()
+        backend.m, backend.end_reply = {}, {"state": "finished", "wait_s": 0.4}
+        self.assertEqual(heavy.acknowledge_collection(backend, "job-f", 10, []), {"job": "job-f", "action": "outputs-pending"})
+        self.assertEqual(backend.calls, [])
+        self.assertEqual([row[2]["job"] for row in heavy.pending_collections(T("{mini3}"))], ["job-f"])
+        backend.m = {"cleanup_router_only": True}
+        heavy.acknowledge_collection(backend, "job-g", 10, [])
+        self.assertEqual([call[0] for call in backend.calls], ["job-g"], "no after-job pass would send it")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,14 +27,10 @@ file has no gate_publisher, to gate_publisher, and prints both. It never changes
 With CMD it writes a starter .ci/factory.json when the checkout has none, with the install step and the Node version
 file that a Node command needs, and only when the engine accepts the result.
 """
-import argparse
-import importlib.util
-import json
-import os
-import re
-import shlex
-import subprocess
-import sys
+import argparse, importlib.util, json, os, re, shlex, subprocess, sys
+from importlib.machinery import ModuleSpec, SourceFileLoader
+from types import ModuleType
+from typing import Callable, Optional, Protocol, cast, final
 
 import local_host
 import no_hosts
@@ -57,18 +53,21 @@ LOCKFILES = (("package-lock.json", ["npm", "ci"]), ("npm-shrinkwrap.json", ["npm
              ("pnpm-lock.yaml", ["pnpm", "install", "--frozen-lockfile"]),
              ("yarn.lock", ["yarn", "install", "--frozen-lockfile"]))
 GITHUB = re.compile(r"^(?:git@github\.com:|ssh://git@github\.com/|https://(?:[^@/\s]+@)?github\.com/)"
-                    r"([A-Za-z0-9-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$")
+                    + r"([A-Za-z0-9-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$")
 
 
 class Refused(Exception):
     """The command writes nothing; the text says what to do."""
 
 
-def system():
-    return site_config.system()
+class Tree(Protocol):
+    """The engine's view of a project tree (pipeline/engine/tree.py) that project add reads."""
+    label: str
+    def exists(self, rel: str, /) -> bool: ...
+    def read(self, rel: str, /) -> Optional[str]: ...
 
 
-def shown(path):
+def shown(path: str) -> str:
     try:
         near = os.path.relpath(path)
     except OSError:
@@ -79,7 +78,7 @@ def shown(path):
     return "~/" + path[len(home):] if path.startswith(home) else path
 
 
-def no_machine(system_path, state):
+def no_machine(system_path: str, state: str) -> str:
     if state == no_hosts.LOCAL_ONLY:
         return ("stopped: this needs an SSH host, and this machine is a local-only host (%s is missing)\n"
                 "next: `heavy <cmd>` runs a command here; for SSH, run `heavy host add` again and fix what it prints"
@@ -90,11 +89,11 @@ def no_machine(system_path, state):
             "next: %s, or try the offline demo: sh %s" % (shown(system_path), fix, shown(DEMO)))
 
 
-def tagged(text):
+def tagged(text: object) -> str:
     return "\n".join("[heavy] " + line for line in str(text).splitlines() or [""])
 
 
-def rsync_fix(line, where):
+def rsync_fix(line: Optional[str], where: str) -> Optional[str]:
     found = re.search(r"\brsync\s+version\s+v?(\d+)\.(\d+)", line or "")
     if found and (int(found.group(1)), int(found.group(2))) >= (3, 1):
         return None
@@ -115,7 +114,7 @@ SSH_FIXES = (
 )
 
 
-def ssh_fix(target, why):
+def ssh_fix(target: str, why: str) -> str:
     """The fix for the last error line of a failed `ssh target true`: by the error, else the first-contact steps."""
     for errors, fix in SSH_FIXES:
         if any(error in why for error in errors):
@@ -125,7 +124,7 @@ def ssh_fix(target, why):
     return "run `ssh {0}` once to check and accept its host key, then `ssh-copy-id {0}`".format(target)
 
 
-def probe(target):
+def probe(target: str) -> tuple[Optional[str], list[str]]:
     """(os or None, [fix line]): one BatchMode ssh call that reads uname, /usr/bin/python3, git and rsync."""
     if not os.path.isfile(SSH_CONFIG):
         return None, ["fix: create %s (it can be empty): heavy passes it to each ssh call (`mkdir -p ~/.ssh && "
@@ -135,7 +134,7 @@ def probe(target):
                    "the PATH of a non-interactive ssh")
 
 
-def this_machine():
+def this_machine() -> tuple[Optional[dict[str, object]], list[str]]:
     """(row or None, [fix line]): the system.json row of this machine as a local host, checked the way heavy runs
     its jobs here (router/local_host.py)."""
     kind, fixes = checked("this machine", local_host.argv(site_config.REAL_HOME) + [LOCAL, PROBE],
@@ -144,7 +143,7 @@ def this_machine():
     return (None if fixes else {"local": True, "os": kind}), fixes
 
 
-def checked(target, command, unreachable, path):
+def checked(target: str, command: list[str], unreachable: Callable[[str], str], path: str) -> tuple[Optional[str], list[str]]:
     """(os or None, [fix line]) of the PROBE that command runs on target; unreachable(why) is the fix when command
     cannot run it, and path names the PATH that the rsync check reads."""
     try:
@@ -155,12 +154,12 @@ def checked(target, command, unreachable, path):
         return None, [unreachable((run.stderr.strip().splitlines() or ["no answer"])[-1])]
     lines = run.stdout.splitlines()
     kernel = lines[0].strip() if lines else ""
-    fixes = []
+    fixes: list[str] = []
     if kernel not in OS_NAMES:
         fixes.append("fix: heavy runs jobs on Linux and macOS hosts; %s says `%s`" % (target, kernel or "nothing"))
     if "python3=yes" not in lines:
-        fixes.append("fix: install /usr/bin/python3 on %s (macOS: `xcode-select --install`; Linux: the python3 "
-                     "package)" % target)
+        fixes.append(("fix: install /usr/bin/python3 on %s (macOS: `xcode-select --install`; Linux: the python3 "
+                      "package)") % target)
     if "git=yes" not in lines:
         fixes.append("fix: install Git on %s (macOS: `xcode-select --install`; Linux: the git package)" % target)
     rsync = next((line for line in lines if "rsync" in line), None)
@@ -168,7 +167,7 @@ def checked(target, command, unreachable, path):
     return OS_NAMES.get(kernel), fixes
 
 
-def local_rsync_fix():
+def local_rsync_fix() -> Optional[str]:
     try:
         line = subprocess.run([RSYNC, "--version"], capture_output=True, text=True, timeout=20).stdout
     except (OSError, subprocess.TimeoutExpired):
@@ -176,56 +175,64 @@ def local_rsync_fix():
     return rsync_fix((line.splitlines() or [""])[0], "on this machine (%s)" % RSYNC)
 
 
-def read_system():
+def read_system(*, enrolling: bool = False) -> dict[str, object]:
     """The system file as written, {} when there is none."""
+    system = site_config.system()
     try:
-        system().refuse_release(SYSTEM)
-    except system().Invalid as error:
+        system.refuse_release(SYSTEM)
+    except system.Invalid as error:
         raise Refused(str(error)) from None
     try:
-        data = system().read_json(SYSTEM)
+        data = system.read_json(SYSTEM)
     except FileNotFoundError:
         return {}
-    problems = system().errors(data, system().read_json(system().SCHEMA))
-    if problems:
-        raise system().Invalid("%s: %s" % (SYSTEM, "; ".join(problems)))
-    return data
+    if enrolling and isinstance(data, dict) and data.get("pushers") == []:
+        # Enrollment fills the empty list with the GitHub login after the project passes validation.
+        del data["pushers"]
+    if problems := system.check_schema(data):
+        raise system.Invalid("%s: %s" % (SYSTEM, "; ".join(problems)))
+    return cast("dict[str, object]", data)
 
 
-def host_add(args):
-    name = args.name or LOCAL
-    target = args.target or (name if args.name else "localhost")
+def host_add(args: argparse.Namespace) -> int:
+    requested = cast("Optional[str]", args.name)
+    replace, offers, state = cast(bool, args.replace), cast("Optional[str]", args.offers), cast(str, args.state)
+    name = requested or LOCAL
+    target = cast("Optional[str]", args.target) or (name if requested else "localhost")
     if target.startswith("-"):
         raise Refused("%s is not an ssh address" % target)
-    hosts = read_system().get("hosts") or {}
+    hosts = cast("dict[str, dict[str, object]]", read_system().get("hosts") or {})
     old = hosts.get(name)
-    if not args.name and (old or {}).get("local") and not args.replace:
+    if not requested and old and old.get("local") and not replace:
         print("already added: %s (%s)" % (name, json.dumps(old)))
         return 0
-    if old is not None and old.get("ssh") != target and not args.replace:
+    if old is not None and old.get("ssh") != target and not replace:
         raise Refused("%s is a host with another row (%s); --replace writes the new one"
                       % (name, json.dumps(old, sort_keys=True)))
     kind, fixes = probe(target)
     fixes += filter(None, [local_rsync_fix()])
-    if fixes and args.state != no_hosts.FLEET and not (args.name or args.offers or args.replace):
-        return local_only(fixes, args.state)
+    if fixes and state != no_hosts.FLEET and not (requested or offers or replace):
+        return local_only(fixes, state)
     if fixes:
         print("\n".join(fixes))
         raise Refused("%s not added: fix the lines above, then run this command again\n"
-                      "no SSH server yet? try the offline demo: sh %s"
-                      % (name, shown(DEMO)))
-    row = {"ssh": target, "os": kind}
-    if args.offers:
-        row["offers"] = [offer.strip() for offer in args.offers.split(",") if offer.strip()]
+                      "no SSH server yet? try the offline demo: sh %s" % (name, shown(DEMO)))
+    row: dict[str, object] = {"ssh": target, "os": kind}
+    if offers:
+        row["offers"] = [offer.strip() for offer in offers.split(",") if offer.strip()]
     if old == row:
         print("already added: %s (%s)" % (name, json.dumps(row)))
         return 0
-    if old is not None and not args.replace:
+    if old is not None and not replace:
         raise Refused("%s is a host with another row (%s); --replace writes the new one"
                       % (name, json.dumps(old, sort_keys=True)))
-    first = args.state != no_hosts.FLEET and name != LOCAL and target.rsplit("@", 1)[-1] not in SELF
-    here, here_fixes = this_machine() if first else (None, [])
-    system().write(SYSTEM, ([(("hosts", LOCAL), here)] if here else []) + [(("hosts", name), row)])
+    first = state != no_hosts.FLEET and name != LOCAL and target.rsplit("@", 1)[-1] not in SELF
+    here, here_fixes = this_machine() if first else (None, list[str]())
+    edits: list[tuple[tuple[str, ...], object]] = []
+    if here:
+        edits.append((("hosts", LOCAL), here))
+    edits.append((("hosts", name), row))
+    site_config.system().write(SYSTEM, edits)
     print("added host %s to %s: %s" % (name, SYSTEM, json.dumps(row)))
     print("next: `heavy where <cmd>` shows the host that heavy picks; `heavy <cmd>` runs the command there")
     left = no_hosts.forget(os.path.dirname(SYSTEM))
@@ -240,7 +247,7 @@ def host_add(args):
     return 0
 
 
-def local_only(fixes, state):
+def local_only(fixes: list[str], state: str) -> int:
     if state == no_hosts.LOCAL_ONLY:
         print("already added (local-only): `heavy <cmd>` %s" % no_hosts.ISOLATION)
         print("SSH is needed only for other machines and the PR gate. To switch to it, fix this, then run "
@@ -255,25 +262,25 @@ def local_only(fixes, state):
     return 0
 
 
-def git(root, *args):
+def git(root: str, *args: str) -> Optional[str]:
     run = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True)
     return run.stdout.strip() if run.returncode == 0 else None
 
 
-def origin_repo(root):
+def origin_repo(root: str) -> str:
     url = git(root, "remote", "get-url", "origin")
     found = GITHUB.search(url or "")
     if not found:
-        raise Refused("name the repository (heavy project add OWNER/REPO): the origin remote of %s is %s, not a "
-                      "GitHub repository" % (root, url or "missing"))
+        raise Refused(("name the repository (heavy project add OWNER/REPO): the origin remote of %s is %s, not a "
+                       "GitHub repository") % (root, url or "missing"))
     return found.group(1)
 
 
-def project_name(root, repo):
+def project_name(root: str, repo: str) -> str:
     """The project id: the one the checkout's project file names, else the repository name in the engine's form."""
     try:
         with open(os.path.join(root, STARTER), encoding="utf-8") as stream:
-            named = json.load(stream).get("project")
+            named = cast("dict[str, object]", json.load(stream)).get("project")
     except (OSError, ValueError, AttributeError):
         named = None
     if isinstance(named, str) and named:
@@ -286,23 +293,24 @@ def project_name(root, repo):
     return name
 
 
+@final
 class Planned:
     """A folder tree with the files that project add will write, for the engine's check before it writes them."""
 
-    def __init__(self, tree, extra):
+    def __init__(self, tree: Tree, extra: dict[str, str]) -> None:
         self.tree, self.extra, self.label = tree, extra, tree.label
 
-    def exists(self, rel):
+    def exists(self, rel: str) -> bool:
         return rel in self.extra or self.tree.exists(rel)
 
-    def read(self, rel):
+    def read(self, rel: str) -> Optional[str]:
         return self.extra[rel] if rel in self.extra else self.tree.read(rel)
 
-    def __getattr__(self, name):
-        return getattr(self.tree, name)
+    def __getattr__(self, name: str) -> object:
+        return cast(object, getattr(self.tree, name))
 
 
-def no_links(root, rel):
+def no_links(root: str, rel: str) -> None:
     """Refuse a file of the checkout that is, or is below, a symbolic link: a cloned repository could point it
     anywhere."""
     path = root
@@ -312,12 +320,12 @@ def no_links(root, rel):
             raise Refused("%s is a symbolic link: project add writes no file through a link" % path)
 
 
-def gate_site():
+def gate_site() -> str:
     """The site file that the gate and heavy read (site_config.source)."""
     return site_config.source()
 
 
-def local_node():
+def local_node() -> Optional[str]:
     try:
         out = subprocess.run(["node", "--version"], capture_output=True, text=True, timeout=20).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
@@ -325,45 +333,48 @@ def local_node():
     return out.lstrip("v") if re.fullmatch(r"v?\d+\.\d+\.\d+", out) else None
 
 
-def starter(cli, root, name, command, branch, named):
+def starter(cli: ModuleType, root: str, name: str, command: list[str], branch: str, *, named: bool = False) -> tuple[str, dict[str, str]]:
     """(file text, {path: text} of the other new files): the smallest project file that runs command as the gate
     check, with what the engine asks for it: toolchain.install from the lock file, and .node-version from this
-    machine's node when the tree names no Node version. Refused with the engine's problems when it still fails.
-    named: the file carries the project id, for a checkout that no enrollment names."""
+    machine's node when the tree names no Node version. Refused with the engine's problems when it still fails."""
     words = [word for word in command if re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", word)]
     check = {"id": words[-1] if words else "check", "run": command}
-    head = {"version": 2, "project": name} if named else {"version": 2}
-    data, extra = {**head, "type": "direct", "gate": {"checks": [check]}}, {}
-    tree = cli.FolderTree(root)
+    head: dict[str, object] = {"version": 2}
+    if named:
+        head["project"] = name
+    data, extra = {**head, "type": "direct", "gate": {"checks": [check]}}, dict[str, str]()
+    tree = cast("Callable[[str], Tree]", cli.FolderTree)(root)
+    config = cast(ModuleType, cli.config)
+    validate = cast("Callable[..., tuple[object, list[dict[str, str]]]]", config.validate)
 
-    def problems():
+    def problems() -> tuple[str, list[dict[str, str]]]:
         text = json.dumps(data, indent=2) + "\n"
-        return text, cli.config.validate(Planned(tree, extra), name, text=text, branch=branch)[1]
+        return text, validate(Planned(tree, extra), name, text=text, branch=branch)[1]
     text, found = problems()
     toolchain = [p for p in found if p["code"] == "E-TOOLCHAIN"]
     if any(p["message"].endswith("/toolchain/install") for p in toolchain):
         install = next((argv for lock, argv in LOCKFILES if tree.exists(lock)), ["npm", "install"])
         data = {**head, "type": "direct", "toolchain": {"install": install}, "gate": data["gate"]}
-    node = local_node() if any(p["message"].endswith(cli.config.NO_NODE) for p in toolchain) else None
+    node = local_node() if any(p["message"].endswith(cast(str, config.NO_NODE)) for p in toolchain) else None
     if node:
         extra[".node-version"] = node + "\n"
     text, found = problems()
     if found:
         lines = ["%s %s: %s" % (p["code"], p["at"], p["message"]) for p in found]
-        if any(p["message"].endswith(cli.config.NO_NODE) for p in found):
+        if any(p["message"].endswith(cast(str, config.NO_NODE)) for p in found):
             lines.append("fix: write the project's Node version to .node-version (for example 22), or install node")
         raise Refused("no %s written; the engine refuses the starter:\n%s" % (STARTER, "\n".join(lines)))
     return text, extra
 
 
-def load_cli():
-    spec = importlib.util.spec_from_file_location("heavy_pipeline_cli", CLI)
+def load_cli() -> ModuleType:
+    spec = cast(ModuleSpec, importlib.util.spec_from_file_location("heavy_pipeline_cli", CLI))
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    cast(SourceFileLoader, spec.loader).exec_module(module)
     return module
 
 
-def gh_login():
+def gh_login() -> str:
     run = subprocess.run(["gh", "api", "user", "--jq", ".login"], capture_output=True, text=True)
     login = run.stdout.strip()
     if run.returncode != 0 or not login:
@@ -371,15 +382,15 @@ def gh_login():
     return login
 
 
-def write_starter(cli, root, name, args, named=False):
+def write_starter(cli: ModuleType, root: str, name: str, args: argparse.Namespace, *, named: bool = False) -> bool:
     path = os.path.join(root, STARTER)
     for rel in (STARTER, ".node-version"):
         no_links(root, rel)
-    if os.path.exists(path) and not args.replace:
+    if os.path.exists(path) and not cast(bool, args.replace):
         print("kept %s (it exists; --replace writes the starter)" % path)
         return False
-    text, extra = starter(cli, root, name, args.command, git(root, "symbolic-ref", "--short", "HEAD") or "main",
-                          named)
+    text, extra = starter(cli, root, name, cast("list[str]", args.command),
+                          git(root, "symbolic-ref", "--short", "HEAD") or "main", named=named)
     for rel, body in {**extra, STARTER: text}.items():
         os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
         with open(os.path.join(root, rel), "w", encoding="utf-8") as stream:
@@ -388,14 +399,14 @@ def write_starter(cli, root, name, args, named=False):
     return True
 
 
-def starter_only(args, root):
+def starter_only(args: argparse.Namespace, root: str) -> int:
     try:
-        repo = args.repo or origin_repo(root)
+        repo = cast("Optional[str]", args.repo) or origin_repo(root)
     except Refused:
         repo = "local/" + os.path.basename(root)
     write_starter(load_cli(), root, project_name(root, repo), args, named=True)
-    if args.state == no_hosts.FLEET:
-        print("next: `heavy --local %s` runs the check on this machine" % shlex.join(args.command))
+    if cast(str, args.state) == no_hosts.FLEET:
+        print("next: `heavy --local %s` runs the check on this machine" % shlex.join(cast("list[str]", args.command)))
         print("to gate pull requests: `heavy host add`, then `heavy project add` again in this checkout")
     else:
         print("next: `heavy gate` runs the gate of this checkout on this machine, now")
@@ -403,43 +414,50 @@ def starter_only(args, root):
     return 0
 
 
-def project_add(args):
-    if not os.path.isfile(SYSTEM) and not args.command:
-        raise Refused(no_machine(SYSTEM, args.state))
+def project_add(args: argparse.Namespace) -> int:
+    if not os.path.isfile(SYSTEM) and not cast("list[str]", args.command):
+        raise Refused(no_machine(SYSTEM, cast(str, args.state)))
+    if os.path.isfile(SYSTEM):
+        read_system(enrolling=True)
     root = git(os.getcwd(), "rev-parse", "--show-toplevel")
     if root is None:
         raise Refused("run heavy project add in a Git checkout of the project")
     if not os.path.isfile(SYSTEM):
         return starter_only(args, root)
-    read_system()
     site = os.path.join(os.path.dirname(SYSTEM), site_config.NAME)
-    used = system().sibling(gate_site())
+    used = site_config.system().sibling(gate_site())
     if used is None or os.path.realpath(used) != os.path.realpath(SYSTEM):
-        raise Refused("the gate reads its settings from %s, not from %s: remove that file (or unset "
-                      "COMPUTE_SITE_CONFIG), then run this again" % (gate_site(), SYSTEM))
-    repo = args.repo or origin_repo(root)
+        raise Refused(("the gate reads its settings from %s, not from %s: remove that file (or unset "
+                       "COMPUTE_SITE_CONFIG), then run this again") % (gate_site(), SYSTEM))
+    repo = cast("Optional[str]", args.repo) or origin_repo(root)
     name = project_name(root, repo)
     cli = load_cli()
-    if args.command and write_starter(cli, root, name, args):
+    if cast("list[str]", args.command) and write_starter(cli, root, name, args):
         print("commit and push them: the gate reads %s at the tip of the base branch" % STARTER)
-    code = cli.main(["enroll", repo, "--site", site, "--project", name, "--tree", root]
-                    + (["--replace"] if args.replace else []))
+    enroll = cast("Callable[[list[str]], int]", cli.main)
+    code = enroll(["enroll", repo, "--site", site, "--project", name, "--tree", root]
+                  + (["--replace"] if cast(bool, args.replace) else []))
     if code:
         return code
-    data = system().read_json(SYSTEM)
+    data = cast("dict[str, object]", site_config.system().read_json(SYSTEM))
     if not data.get("pushers"):
-        login = gh_login()
-        edits = [(("pushers",), [login])]
-        if "gate_publisher" not in data:
-            edits.append((("gate_publisher",), login))
-        system().write(SYSTEM, edits)
-        print("pushers: [%s] (the gate serves the pushes and PRs of these GitHub logins only)" % json.dumps(login))
-        if len(edits) > 1:
-            print("gate_publisher: %s (only the ci-cd/gate statuses that this login posts count)" % json.dumps(login))
+        add_pushers(data)
     return 0
 
 
-def parser():
+def add_pushers(data: dict[str, object]) -> None:
+    """A system file with no pushers: the gh login becomes the pusher, and the gate publisher when none is set."""
+    login = gh_login()
+    edits: list[tuple[tuple[str, ...], object]] = [(("pushers",), [login])]
+    if "gate_publisher" not in data:
+        edits.append((("gate_publisher",), login))
+    site_config.system().write(SYSTEM, edits)
+    print("pushers: [%s] (the gate serves the pushes and PRs of these GitHub logins only)" % json.dumps(login))
+    if len(edits) > 1:
+        print("gate_publisher: %s (only the ci-cd/gate statuses that this login posts count)" % json.dumps(login))
+
+
+def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog="heavy", description="Add a job host or a project to the system file %s."
                                   % SYSTEM)
     sub = top.add_subparsers(dest="noun", required=True)
@@ -458,16 +476,16 @@ def parser():
     return top
 
 
-def main(argv, state):
+def main(argv: list[str], state: str) -> int:
     argv, command = (argv[:argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     args = parser().parse_args(argv)
     args.command, args.state = command, state
     try:
-        if command and args.noun != "project":
+        if command and cast(str, args.noun) != "project":
             raise Refused("only heavy project add takes -- CMD")
-        return args.func(args)
-    except system().Invalid as error:
-        return system().cli_error(error)
+        return cast("Callable[[argparse.Namespace], int]", args.func)(args)
+    except site_config.system().Invalid as error:
+        return site_config.system().cli_error(error)
     except (Refused, ValueError, OSError, RuntimeError, TypeError, AttributeError) as error:
         sys.stdout.flush()
         print(tagged(error), file=sys.stderr)

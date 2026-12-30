@@ -7,7 +7,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -332,9 +331,8 @@ class LocalOnlyHost(Onboard):
         self.assertFalse(self.local_only())
 
     def test_with_no_fleet_heavy_runs_a_command_here_but_never_one_of_its_own_words(self):
-        with open(os.path.join(ROOT, "router", "heavy.py"), encoding="utf-8") as stream:
-            found = set(re.findall(r'args\[:[12]\] (?:==|in) \(?\["([a-z][a-z-]*)"', stream.read()))
-        own = found - set(onboard.no_hosts.HEAVY_WORDS)
+        import heavy_cli
+        own = {words[0] for words in heavy_cli.TOOLS} | {"where"}
         self.assertGreaterEqual(own, {"log", "config", "status", "where", "long-report"})
         local_only, nothing = onboard.no_hosts.LOCAL_ONLY, onboard.no_hosts.NOTHING
 

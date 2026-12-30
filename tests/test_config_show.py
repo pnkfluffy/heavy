@@ -76,6 +76,15 @@ class ConfigShow(unittest.TestCase):
         self.assertEqual(rows["local_lane.enabled"], (True, self.installed) if heavy.is_mac() else (False, "platform"))
         self.assertTrue(any(source == "project stages" for _, source in rows.values()))
 
+    def test_miss_suggests_a_key_without_dumping_settings(self):
+        for command in ("show", "sources"):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = config_show.main(heavy, [command, "probe_cahce_s"])
+            self.assertEqual((code, out.getvalue()), (1, ""))
+            self.assertIn("heavy config " + command + " probe_cache_s", err.getvalue())
+            self.assertNotIn(" = ", err.getvalue())
+
     def test_key_keeps_one_path_and_the_exit_code_says_if_it_matched(self):
         code, lines = self.show("show", "sync")
         self.assertEqual(code, 0)

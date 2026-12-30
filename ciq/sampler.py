@@ -5,8 +5,8 @@ The queue holds one ssh session to each mini in `policy.minis`. The session wrap
 cached verdict per capability name. On CI Macs it also runs a passive disk and Mach VM reader. The existing
 cost counter includes that work and its subprocesses. Fast host frames reuse the process snapshot for 15 s
 or until the running-job list changes. Read the snapshot time in `process_sample_at`. Intermediate frames use
-the current Mach CPU reading for `cpu_busy`. When a session ends, the next one starts `sampler_restart_s` (5 s) later.
-The runner leaves storage maintenance to a healthy local watcher and reports the owner in
+the current Mach CPU reading for `cpu_busy`. When a session ends, the next one starts `Sampler.restart_s` (5 s) later.
+The runner leaves storage maintenance to a healthy local watcher and reports the active maintenance process in
 `storage_pressure_owner`. It runs its normal maintenance fallback if the watcher stops reporting.
 
 The remote loop ends when its reader is gone, so a restart of this service leaves no old loop on a mini:
@@ -17,7 +17,7 @@ The remote loop ends when its reader is gone, so a restart of this service leave
   runs the new version.
 Turning `sampler` off, removing a mini from `policy.minis`, or stopping the service kills the ssh children.
 
-Limits for a mini that is not ours (mini1): `policy.sampler_limits.<mini>` =
+Limits for a shared mini (mini1): `policy.sampler_limits.<mini>` =
 `{"max_self_pct": 2.0, "max_other_cpu": 4.0, "pause_s": 600, "every_s": 5}`. A mini with no entry has no limit.
 A missing or bad value (not a finite number >= 0) takes its default; pause_s is at least 15 s and every_s at least 1 s.
 A session ends at its next line when its entry changes, so the next one runs with the new limits.
@@ -25,11 +25,15 @@ A session ends at its next line when its entry changes, so the next one runs wit
 - Cost cap: each line carries the loop's own CPU (`self_cpu_s`) and age (`self_s`). When the loop is at least
   COST_MIN_AGE_S old and 100 x self_cpu_s / self_s is above max_self_pct, switch to lightweight frames every 15 s.
   These frames use host counters only. Retry the full sampler after pause_s.
-- Owner load: other = the line's `other_cpu` (CPU of processes of no job of heavy and not of the loop, all by ps).
+- Other CPU load: other = the line's `other_cpu` (CPU of processes of no job of heavy and not of the loop, all by ps).
   An older remote script has no `other_cpu`: then other = cpu_busy - the CPU of heavy's jobs in the sample (this
-  overstates the owner's load: cpu_busy counts kernel work and short processes that ps does not show). When other
+  overstates interactive load: cpu_busy counts kernel work and short processes that ps does not show). When other
   is above max_other_cpu in OTHER_STREAK samples in a row, the session ends and the next one starts after pause_s.
 A pause is logged as `sampler_backoff` and shown in status.json (session.paused, why, value, paused_until).
+
+Host reservation: `policy.placement.reserve_by_host.<mini>.hold_file` is the path of the hold file on
+the mini. Each line of that mini then carries `hold`: true while the file's mtime is less than HOLD_FRESH_S from the
+mini's clock (one lstat a line; the file is never opened). A session ends at its next line when the path changes.
 
 The queue does not import heavy. It reads `machines.<mini>` of heavy's routing.json for `runtime_dir` and `ssh_opts`, and
 `hosts.<mini>` of the system.json beside it for `base_dir` (default `compute-router.noindex` in the mini user's home
@@ -42,13 +46,14 @@ present, `civol`. Each device has a whole-disk `bsd` name, a 60-second `busy_pct
 `mean_ms`, `state`, `baseline_ms`, `busy_ms`, and `waiting_ms`. The direction states are `ok`, `busy`,
 `waiting`, `idle`, and `insufficient_data`.
 
-Python 3.10 or later, standard library only.
+Python 3.9, standard library only.
 """
 import asyncio
 import collections
 import json
 import math
 import os
+import ciq_site
 import re
 import runpy
 import shlex
@@ -60,15 +65,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-from heavy_home import heavy_home
-
-REAL_HOME = heavy_home()
+REAL_HOME = ciq_site.REAL_HOME
 ROUTING = os.environ.get("CIQ_ROUTING") or os.path.join(REAL_HOME, ".config", "compute", "routing.json")
 SSH = os.environ.get("CIQ_SAMPLER_SSH") or "/usr/bin/ssh"
 SSH_CONFIG = os.path.join(REAL_HOME, ".ssh", "config")
 SSH_G = os.environ.get("CIQ_SSH_G") or "/usr/bin/ssh"      # reads the config (ssh -G): it connects nowhere
 DEFAULT_BASE = "compute-router.noindex"
 HEARTBEAT_S = 5.0
+ALREADY_FINISHED = 42
 LINE_LIMIT = 1 << 20
 LOG_GAP_S = 60.0
 COST_MIN_AGE_S = 60.0
@@ -108,7 +112,6 @@ def limit_entry(entry):
 
 def routing(path=ROUTING):
     """heavy's routing.json ({} when unreadable) with ssh_host, cores and base_dir of each host of the system file."""
-    import ciq_site
     try:
         with open(path) as stream:
             data = json.load(stream)
@@ -164,7 +167,7 @@ def own_connection(host, ssh=None, config=SSH_CONFIG):
     return opts
 
 
-# Operation-weighted means from the Nov 24 CI disk audit, by the site role of the host:
+# Disk latency baselines by host role:
 # (site key, index in a host list or None, device baselines, extra mounts of the civol role).
 DISK_AUDIT = (
     ("hosts.legacy_caller", None, {"internal": (0.267, 0.026)}, ()),
@@ -176,7 +179,6 @@ DISK_AUDIT = (
 
 def site_disk_audit():
     """({host: baselines}, {host: extra mounts}) of DISK_AUDIT with the host names of the site file."""
-    import ciq_site
     devices, extra = {}, {}
     for key, index, baselines, mounts in DISK_AUDIT:
         value = ciq_site.get(key)
@@ -200,8 +202,8 @@ def mac_sampler_source():
             "from typing import NamedTuple, Optional\n" + body)
 
 
-def command(mini, every=2, path=ROUTING, ssh=None, *, lightweight=False):
-    """The ssh argv for one mini, or None when routing.json forbids the host."""
+def command(mini, every=2, path=ROUTING, ssh=None, *, lightweight=False, hold=None, cancel=None):
+    """The ssh argv for one mini, or None when routing.json forbids the host. hold is the host hold file path or None."""
     every = period(every, 2)
     config = routing(path)
     machine = (config.get("machines") or {}).get(mini) or {}
@@ -212,13 +214,25 @@ def command(mini, every=2, path=ROUTING, ssh=None, *, lightweight=False):
     runtime = machine.get("runtime_dir") or base
     script = os.path.join(runtime, "bin", "cr_remote.py")
     env = "CR_REMOTE_BASE=%s " % shlex.quote(base) if runtime != base else ""
-    if lightweight:
-        source = mac_sampler_source() + "\nrun_sampler(%r, %r, lightweight=True)\n" % (mini, every)
+    if cancel is not None:
+        if not machine:
+            return None
+        # A paused sampler has no job list. Check the runner's exit and never cancel an absent job.
+        record = os.path.join(base, "running", cancel + ".json")
+        finished = os.path.join(base, "jobs", cancel + ".remote", "exit")
+        remote = "test -f %s && exit %d; test -f %s && %s/usr/bin/python3 -B %s detached" % (
+            shlex.quote(finished), ALREADY_FINISHED, shlex.quote(record), env, shlex.quote(script))
     else:
-        source = mac_sampler_source() + "\nrun_sampler(%r, %r, %r, %r)\n" % (
-            mini, every, CI_DISK_DEVICES.get(mini), EXTRA_MOUNTS.get(mini, ()))
-    remote = "%s/usr/bin/python3 -B -c %s %s sample --every %s" % (
-        env, shlex.quote(source), shlex.quote(script), shlex.quote(str(every)))
+        # The source is a process argument on the mini, and other tools there match process arguments by name: the
+        # path goes as hex, so the process list never shows it.
+        signal = "" if hold is None else ", hold=%r" % hold.encode().hex()
+        if lightweight:
+            source = mac_sampler_source() + "\nrun_sampler(%r, %r, lightweight=True%s)\n" % (mini, every, signal)
+        else:
+            source = mac_sampler_source() + "\nrun_sampler(%r, %r, %r, %r%s)\n" % (
+                mini, every, CI_DISK_DEVICES.get(mini), EXTRA_MOUNTS.get(mini, ()), signal)
+        remote = "%s/usr/bin/python3 -B -c %s %s sample --every %s" % (
+            env, shlex.quote(source), shlex.quote(script), shlex.quote(str(every)))
     return ([ssh or SSH, "-F", SSH_CONFIG] + own_connection(host, ssh) + [str(x) for x in machine.get("ssh_opts", [])] +
             ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5",
              "-o", "ServerAliveCountMax=3", "-T", "--", host, remote])
@@ -227,13 +241,37 @@ def command(mini, every=2, path=ROUTING, ssh=None, *, lightweight=False):
 class Sampler:
     """Starts, reads and stops the ssh sessions. Samples go to queue.samples, session facts to queue.sessions."""
 
+    restart_s = 5                    # pause between two sessions of one mini
+
     def __init__(self, queue, log=None, path=ROUTING, ssh=None, on_sample=None):
         self.queue = queue
         self.log = log or (lambda record: None)
         self.path, self.ssh = path, ssh
         self.on_sample = on_sample or (lambda: None)
+        self.cancellations = set()
         self.tasks = {}              # mini -> the task that runs its sessions
         self.logged = {}             # mini -> (time, text) of the last end record
+
+    def cancel(self, job):
+        def send():
+            argv = command(job.host, path=self.path, ssh=self.ssh, cancel=job.id)
+            if argv:
+                return subprocess.run(argv, timeout=12, text=True, input=json.dumps({"action": "cancel", "job": job.id}),
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+
+        async def request():
+            try:
+                rc = await asyncio.to_thread(send)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                rc = None
+            now = time.time()
+            self.log({"t": now, "ev": "worker_cancel", "host": job.host, "job": job.id, "rc": rc})
+            if rc == ALREADY_FINISHED:
+                self.queue.restored_drop(job, now, "runner exit recorded")
+
+        task = asyncio.create_task(request())
+        self.cancellations.add(task)
+        task.add_done_callback(self.cancellations.discard)
 
     def wanted(self, policy):
         if not policy.get("sampler"):
@@ -259,7 +297,7 @@ class Sampler:
             self.log({"t": time.time(), "ev": "sampler", "minis": sorted(self.tasks)})
 
     async def stop(self):
-        tasks = list(self.tasks.values())
+        tasks = list(self.tasks.values()) + list(self.cancellations)
         self.tasks.clear()
         for task in tasks:
             task.cancel()
@@ -269,8 +307,12 @@ class Sampler:
         limits = self.queue.policy.get("sampler_limits")
         return limit_entry(limits.get(mini) if isinstance(limits, dict) else None)
 
+    def hold_file(self, mini):
+        import ciq_rules
+        return ciq_rules.hold_file(self.queue.policy, mini)
+
     def over_limit(self, mini, limit, data, state):
-        """None, or (why, value) when a host needs a lightweight sampler or an owner-load pause."""
+        """None, or (why, value) when a host needs a lightweight sampler or a pause for other CPU load."""
         cost = None
         try:
             age, used = float(data.get("self_s") or 0), float(data.get("self_cpu_s") or 0)
@@ -315,7 +357,7 @@ class Sampler:
                 info = self.queue.sessions.get(mini) or {}
                 for key in ("paused", "paused_until", "paused_why", "paused_value"):
                     info.pop(key, None)
-            await asyncio.sleep(float(self.queue.policy.get("sampler_restart_s", 5)))
+            await asyncio.sleep(self.restart_s)
 
     def note(self, mini, record):
         """Log the end of a session: at once when its cause is new, else one time in LOG_GAP_S."""
@@ -329,8 +371,9 @@ class Sampler:
             self.log(dict({"t": now, "ev": "sampler_end", "host": mini}, **record))
 
     async def session(self, mini):
-        """One SSH session. Return a mode switch or owner-load pause, or None after a connection ends."""
-        limit = self.limits(mini)
+        """One SSH session. Return a mode switch or a pause for other CPU load, or None after a connection ends."""
+        owner = self.tasks.get(mini)
+        limit, hold = self.limits(mini), self.hold_file(mini)
         info = self.queue.sessions.setdefault(mini, {"starts": 0})
         started = time.time()
         lightweight_until = info.get("lightweight_until", 0)
@@ -341,7 +384,7 @@ class Sampler:
             every = limit["every_s"] if limit else period(self.queue.policy.get("sampler_every_s"), 2)
             for key in ("lightweight_until", "lightweight_value"):
                 info.pop(key, None)
-        argv = command(mini, every, self.path, self.ssh, lightweight=lightweight)
+        argv = command(mini, every, self.path, self.ssh, lightweight=lightweight, hold=hold)
         if argv is None:
             self.note(mini, {"rc": None, "why": "never_use_hosts"})
             return
@@ -376,8 +419,9 @@ class Sampler:
                     now = time.time()
                     self.queue.samples[mini] = (now, data)
                     self.on_sample()
-                    if self.limits(mini) != limit:
-                        why, transition = "limits changed", ("switch", 0)
+                    changed = "limits" if self.limits(mini) != limit else "hold file" if self.hold_file(mini) != hold else None
+                    if changed:
+                        why, transition = changed + " changed", ("switch", 0)
                         break
                     if lightweight:
                         if now >= lightweight_until:
@@ -412,8 +456,13 @@ class Sampler:
             try:
                 await asyncio.wait_for(proc.wait(), 5)
                 await asyncio.wait_for(errors, 1)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
+            except asyncio.TimeoutError:
+                pass
+            finally:
                 errors.cancel()
+        # Older wait_for can return the result of a completed wait despite a concurrent cancellation.
+        if owner is not None and self.tasks.get(mini) is not owner:
+            raise asyncio.CancelledError
         text = b" | ".join(tail).decode("utf-8", "replace")[-400:]
         self.note(mini, {"rc": proc.returncode, "lines": lines, "ran_s": round(time.time() - started, 1),
                          "why": why or text or None})
@@ -830,7 +879,29 @@ def install_capability_sampler(runner):
     runner["sample_caps"] = sample_caps
 
 
-def run_sampler(host, every=2, devices=None, extra_mounts=(), *, lightweight=False):
+HOLD_FRESH_S = 30.0
+
+
+def held(path, now):
+    """The host is reserved when the mtime of the hold file is less than HOLD_FRESH_S from `now`,
+    before or after. One lstat of the path; the file is never opened. A path that cannot be read is not held."""
+    try:
+        return abs(now - os.lstat(path).st_mtime) < HOLD_FRESH_S
+    except (OSError, ValueError):
+        return False
+
+
+def hold_sample(sample, path):
+    """The host_sample `sample` with `hold` in each line: held(path)."""
+    def host_sample(counters, state):
+        line = sample(counters, state)
+        line["hold"] = held(path, time.time())
+        return line
+
+    return host_sample
+
+
+def run_sampler(host, every=2, devices=None, extra_mounts=(), *, lightweight=False, hold=None):
     if devices is not None:
         CI_DISK_DEVICES[host] = devices
     if extra_mounts:
@@ -844,16 +915,23 @@ def run_sampler(host, every=2, devices=None, extra_mounts=(), *, lightweight=Fal
     original = runner.get("host_sample")
     if not callable(cmd_sample) or not callable(original):
         os.execv(sys.executable, original_command)
+
+    def loop():
+        if hold is not None:
+            scope = cmd_sample.__globals__
+            scope["host_sample"] = hold_sample(scope["host_sample"], bytes.fromhex(hold).decode())
+        cmd_sample()
+
     if lightweight:
         def host_sample(counters, state):
             return lightweight_host_sample(counters, state, runner)
 
         cmd_sample.__globals__["host_sample"] = host_sample
-        cmd_sample()
+        loop()
         return
     install_capability_sampler(cmd_sample.__globals__)
     if sys.platform != "darwin" or host not in CI_DISK_DEVICES:
-        cmd_sample()
+        loop()
         return
     prefer_pressure_watcher(cmd_sample.__globals__)
     snapshot = share_process_snapshot(cmd_sample.__globals__) if float(every) < PROCESS_PERIOD_S else None
@@ -885,7 +963,7 @@ def run_sampler(host, every=2, devices=None, extra_mounts=(), *, lightweight=Fal
     read_vm = getattr(counters, "vm_statistics", lambda: None)
     cmd_sample.__globals__["host_sample"] = host_sample
     threading.Thread(target=collect, args=(host, read_vm, publish), daemon=True).start()
-    cmd_sample()
+    loop()
 
 
 if __name__ != "__main__":       # the queue (the SSH payload runs as __main__ and gets its host's entries)

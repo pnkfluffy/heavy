@@ -37,7 +37,8 @@ class MemoryAsk(unittest.TestCase):
         self.addCleanup(heavy.peak_admission.LEASE_HOSTS.discard, "fake")
         rows = [row(9.0, host="fake"), row(9.0, host=heavy.LOCAL_HOST), row(9.0, cpu=None), row(None), row(0.0)] * 3
         rows += [row(2.0) for _ in range(5)]
-        self.assertEqual(heavy.memory_ask(rows, SIG, "compute")[:2], (2.0, "fine"))
+        rows.append(row(2.0, cpu=0.0))
+        self.assertEqual(heavy.memory_ask(rows, SIG, "compute"), (2.0, "fine", 6))
 
     def test_another_family_does_not_count(self):
         rows = [dict(row(6.0, family="vitest"), signature_task_shape="other-*") for _ in range(6)]
@@ -64,7 +65,7 @@ class MemoryAsk(unittest.TestCase):
     def test_main_writes_the_ask_next_to_the_peak(self):
         with open(heavy.__file__) as stream:
             text = stream.read()
-        self.assertRegex(text, r'_GATE_JOB\["peak"\] = [^\n]+\n    _GATE_JOB\["mem_gb"\] = mem_ask_gb')
+        self.assertRegex(text, r'_GATE_JOB\.update\(peak=[^\n]+\n +mem_gb=mem_ask_gb,')
 
 
 if __name__ == "__main__":

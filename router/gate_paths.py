@@ -1,10 +1,13 @@
 """Gate storage paths and caller-side reservation failures."""
-import fcntl
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import suppress
 import hashlib
 import json
+import locks
 import math
 import os
 import time
+from typing import Optional, cast
 
 
 RESERVATION_FAILED = "storage_reservation_failed"
@@ -13,13 +16,13 @@ RESERVE_HOST_REASON = "storage reservation: this job exhausted its attempts"
 
 class ReserveError(RuntimeError):
     """A failed storage request and its stable retry fingerprint."""
-    def __init__(self, message, fingerprint):
+    def __init__(self, message: str, fingerprint: str) -> None:
         super().__init__(message)
-        self.fingerprint = fingerprint
+        self.fingerprint: str = fingerprint
 
 
-def rule(machine, lane):
-    value = machine.get('gate_storage')
+def rule(machine: Mapping[str, object], lane: str) -> Optional[dict[str, object]]:
+    value = cast("Optional[dict[str, object]]", machine.get('gate_storage'))
     if lane != 'gate' or not isinstance(value, dict):
         return None
     base = value.get('base_dir')
@@ -32,13 +35,13 @@ def rule(machine, lane):
     return value
 
 
-def allowed(machine, base):
+def allowed(machine: Mapping[str, object], base: object) -> bool:
     setting = rule(machine, 'gate')
     return isinstance(base, str) and base in (machine.get('base_dir', 'compute-router.noindex'),
                     setting['base_dir'] if setting else None)
 
 
-def reserve_diagnostic(output, wt_name, redact):
+def reserve_diagnostic(output: str, wt_name: object, redact: Callable[[str], str]) -> tuple[str, str]:
     """Return a safe log line and stable fingerprint for a runner refusal."""
     busy = "HEAVY_COPY_BUSY: %s: " % wt_name
     lines = [line.strip() for line in output.splitlines() if line.strip()]
@@ -57,11 +60,10 @@ def reserve_diagnostic(output, wt_name, redact):
                 return message, reason
             if reason.startswith("a process still uses the copy: "):
                 return busy + "a process still uses the copy", "a process still uses the copy"
-    last_line = lines[-1] if lines else ""
-    return redact(output), hashlib.sha256(last_line.encode("utf-8", "replace")).hexdigest()
+    return redact(output), hashlib.sha256((lines[-1] if lines else "").encode("utf-8", "replace")).hexdigest()
 
 
-def reserve_fingerprint(error):
+def reserve_fingerprint(error: BaseException) -> str:
     if isinstance(error, ReserveError):
         return error.fingerprint
     if isinstance(error, RuntimeError):
@@ -69,41 +71,35 @@ def reserve_fingerprint(error):
     return "%s: %s %s" % (type(error).__name__, getattr(error, "errno", None), getattr(error, "returncode", None))
 
 
-def reserve_failure_reason(eligible, excluded, attempts):
-    failed = sorted(name for name in eligible if excluded.get(name) == RESERVE_HOST_REASON)
-    if failed:
+def reserve_failure_reason(eligible: Iterable[str], excluded: Mapping[str, object], attempts: int) -> Optional[str]:
+    if failed := sorted(name for name in eligible if excluded.get(name) == RESERVE_HOST_REASON):
         return "%s: %d attempts on %s" % (RESERVATION_FAILED, attempts, ", ".join(failed))
 
 
-def finish_failed_reservation(why, rec, registration):
+def finish_failed_reservation(why: str, rec: dict[str, object], registration: str) -> bool:
     if not why.startswith(RESERVATION_FAILED + ":"):
         return False
-    try:
+    with suppress(OSError):
         os.unlink(registration)
-    except OSError:
-        pass
     rec.update(host=None, exit=98, attempt_class="infra", attempt_reason=RESERVATION_FAILED,
                proof_reason=RESERVATION_FAILED, command_ended=False, warning=why)
     return True
 
 
-def claim_wt(base, registry, host, lr, info, write_json_atomic, avoid=(), fixed=None):
+def claim_wt(base: str, registry: str, host: str, lr: str, info: Mapping[str, object], write_json_atomic: Callable[[str, object], None], avoid: Iterable[str] = (), fixed: Optional[str] = None) -> str:
     """Copy name for this job on host. A copy that another live job on the same host is using gets a sibling copy
     (<name>-s2, -s3 ...) so a second sync never rewrites files under a running job (e.g. two e2e shards)."""
     os.makedirs(registry, exist_ok=True)
-    with open(os.path.join(registry, ".lock"), "w") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        busy = set(avoid)
+    with locks.held(os.path.join(registry, ".lock"), opener=lambda path: open(path, "w")):
+        busy: set[object] = set(avoid)
         for f in os.listdir(registry):
             if not f.endswith(".json") or os.path.join(registry, f) == lr:
                 continue
-            try:
-                j = json.load(open(os.path.join(registry, f)))
-                os.kill(j["pid"], 0)
+            with suppress(ProcessLookupError, ValueError, KeyError, OSError):
+                j = cast("dict[str, object]", json.load(open(os.path.join(registry, f))))
+                os.kill(cast(int, j["pid"]), 0)
                 if j.get("host") == host and j["pid"] != os.getpid():
                     busy.add(j.get("wt_name"))
-            except (ProcessLookupError, ValueError, KeyError, OSError):
-                pass
         name, n = base, 1
         while name in busy:
             n += 1
@@ -111,16 +107,12 @@ def claim_wt(base, registry, host, lr, info, write_json_atomic, avoid=(), fixed=
         if fixed:
             name = fixed                    # a per-job overlay copy is this job's alone
         info = dict(info, host=host, wt_name=name)
-        try:
+        with suppress(OSError, ValueError):
             with open(lr) as stream:
-                previous = json.load(stream)
+                previous = cast("dict[str, object]", json.load(stream))
             if previous.get("host") == host and previous.get("placed_at"):
                 # Copy claims must keep the admitted job's memory facts until execution starts.
-                for key in ("placed_at", "mem_peak_s", "mem_fp_gb", "mem_ask_gb"):
-                    if key in previous:
-                        info[key] = previous[key]
-        except (OSError, ValueError):
-            pass
+                info.update({key: previous[key] for key in ("placed_at", "mem_peak_s", "mem_fp_gb", "mem_ask_gb") if key in previous})
         info.setdefault("placed_at", info.get("start", time.time()))
         write_json_atomic(lr, info)
     return name

@@ -1,5 +1,5 @@
 """lanes.<lane>.max_run_s limits a lane's command time. The live config limits only the release lane; the
-work-lane warning (R020) is gone, and work jobs still record their command and setup time.
+work-lane warning is gone, and work jobs still record their command and setup time.
 
 Warn mode reports the overrun and lets the job continue. Enforce mode cancels
 the job and returns exit 80. The --long option records a reason for an exemption.

@@ -1,25 +1,27 @@
-"""History records of the pipeline: their shape, redaction, caps and the append-only day files.
+"""Build bounded, redacted history records and merge them into append-only day files."""
 
-Pure: callers read the stores and pass the data in. pipeline/history_sync.py writes the result to a private Git
-repository once a day, so CI history outlives the local retention of the stores.
+from __future__ import annotations
 
-Record (one JSON object per line, canonical JSON): schema, kind (landing | batch | deploy), id
-("<kind>:<project>:<key>"), project, at (UTC ISO time; it picks the day file), source (the store).
-Day file: history/<project>/<UTC day of at>.jsonl. State file copies: state/<path relative to the home>.
-
-The export contains structured facts and bounded text fields. Run logs stay on the host.
-"""
 import hashlib
 import ipaddress
 import json
 import math
 import re
 import unicodedata
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from datetime import datetime, timezone
+from typing import Literal, Optional, Union, cast
 from urllib.parse import unquote, unquote_plus
 
-from .history_scan import scan, scan_file, scan_value
+from . import object_map
+from .history_scan import scan as scan, scan_file as scan_file, scan_value as scan_value
 from .verdict import infra_patterns
+
+Record = dict[str, object]
+DateValue = Union[str, datetime]
+RecordKind = Literal['landing', 'batch', 'deploy']
+Counts = MutableMapping[str, int]
+LogReference = Callable[[object], object]
 
 SCHEMA = 2
 TESTS_PER_RUN = 50
@@ -32,16 +34,19 @@ REDACTED = '[redacted]'
 HOST = '[host]'
 HOME_PATH = '[home]'
 _SECRET_FIELDS = (r'authorization|auth|cookie|password|passwd|secret|token|api[_-]?key|'
-                  r'access[_-]key|private[_-]key|credential')
+                  + r'access[_-]key|private[_-]key|credential')
 _KEY_SUFFIX = r'[_-]key|(?-i:(?<=[A-Za-z0-9])Key)'
 SECRET_NAME = re.compile(_SECRET_FIELDS + r'|(?:^|[_.-])(?:session|passphrase)$|(?:' + _KEY_SUFFIX + r')$', re.I)
 _CHAT_ID = re.compile(r'-100\d{7,}(?::\d+)?')
 _CHAT_NAME = r'(?:[A-Za-z0-9_.-]*[_.-])?chat[_-]?id'
 _NAME = (r'(?:[A-Za-z0-9_.-]*(?:' + _SECRET_FIELDS + r'|[_-]key)[A-Za-z0-9_.-]*|'
-         r'[A-Za-z0-9_.-]+(?-i:(?<=[A-Za-z0-9])Key)|(?:[A-Za-z0-9_.-]*[_.-])?(?:session|passphrase))')
+         + r'[A-Za-z0-9_.-]+(?-i:(?<=[A-Za-z0-9])Key)|(?:[A-Za-z0-9_.-]*[_.-])?(?:session|passphrase))')
 _BRACKET_ASSIGNMENT = re.compile(r'''(?<![\w.-])([A-Za-z0-9_.-]+)['"]?[ \t]*[:=][ \t]*(?=[\[{(])''')
 _CLOSER = {'[': ']', '{': '}', '(': ')'}
 _LINE_END = re.compile(r'[\r\n]')
+_STRUCTURE_TOKEN = re.compile(
+    r'''"(?:[^"\\\r\n]|\\[^\r\n])*(?:"|\\?$)|'(?:[^'\\\r\n]|\\[^\r\n])*(?:'|\\?$)|[\[\]{}()]'''
+)
 _JSON_STRING = re.compile(r'"(?:\\[^\r\n]|[^"\\\r\n])*"')
 _VALUE = r"""(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\s"',;&\]}]+)"""
 _OCTET = r'(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)'
@@ -49,7 +54,7 @@ _URL = re.compile(r"""(?i)(?<![a-z0-9])(https?://[^/\s<>'"\[\]?#]+)((?:\[redacte
 _WEBHOOK_PATH = re.compile(r'(?i)/(?:hooks/|webhooks?(?:b2)?(?:/|$))')
 _WEBHOOK_HOST = re.compile(r'(?:^|\.)(?:hooks|webhooks?)\.')
 _RELATIVE_WEBHOOK = re.compile(r'''(?i)(?<![\w/.-])(/?(?:[\w.%-]+/)*(?:hooks|webhooks?)/)'''
-                               r'''(?!\[redacted\])[^\s"'<>[\]]+''')
+                               + r'''(?!\[redacted\])[^\s"'<>[\]]+''')
 _SIGNED_PARAMS = frozenset(('sig', 'signature', 'token', 'access_token', 'auth_token', 'oauth_token', 'id_token',
                             'x-amz-signature', 'x-amz-credential', 'x-amz-security-token', 'x-goog-signature',
                             'x-goog-credential', 'key', 'code', 'chatid', 'chat_id', 'chat-id'))
@@ -71,7 +76,7 @@ SECRETS = [
     (re.compile(r'(?im)(\b(?:set-)?cookie[ \t]*:[ \t]*)(?!\[redacted\])[^\r\n]+'), r'\1' + REDACTED),
     (re.compile(r'(?i)((?<![a-z0-9])machine\s+\S+[^\r\n]*?\bpassword[ \t]+)(?!\[redacted\])' + _VALUE), r'\1' + REDACTED),
     (re.compile(r'''(?i)(?<![\w.-])(''' + _NAME + r'''['"]?[ \t]*[:=][ \t]*)'''
-                r'(?![\[{(])(?:(?:bearer|basic)[ \t]+)?' + _VALUE), r'\1' + REDACTED),
+                + r'(?![\[{(])(?:(?:bearer|basic)[ \t]+)?' + _VALUE), r'\1' + REDACTED),
     (re.compile(r'''(?i)(?<![\w.-])(key['"]?[ \t]*[:=][ \t]*)['"]?[A-Za-z0-9_-]{32,}'''), r'\1' + REDACTED),
     (re.compile(r'(?i)(?<![a-z0-9-])(--' + _NAME + r'[ \t]+)(?!\[redacted\])' + _VALUE), r'\1' + REDACTED),
     (re.compile(r'(?i)((?<![a-z0-9])(?:bearer|basic)\s+)(?!\[redacted\])' + _VALUE), r'\1' + REDACTED),
@@ -85,18 +90,17 @@ HOMES = [
 HOSTS = [
     ('ipv4', re.compile(r'(?<![\d.])(?:' + _OCTET + r'\.){3}' + _OCTET + r'(?!\d|\.\d)'), HOST),
     ('user-at-host', re.compile(r'(?<![A-Za-z0-9_.%+-])[A-Za-z_][A-Za-z0-9_.-]*@(?!v\d)[A-Za-z][A-Za-z0-9-]*'
-                                r'(?:\.[A-Za-z0-9-]+)*'), HOST),
+                                + r'(?:\.[A-Za-z0-9-]+)*'), HOST),
     ('private-host-name', re.compile(r'(?<![A-Za-z0-9_.-])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:ts\.net|local|lan|internal)'
-                                     r'(?![A-Za-z0-9_.-])'), HOST),
+                                     + r'(?![A-Za-z0-9_.-])'), HOST),
 ]
 IPV6_CANDIDATE = re.compile(r'(?<![A-Za-z0-9_:.])[0-9A-Fa-f:]{2,39}(?![A-Za-z0-9_:])')
 
 
-def _ipv6(text):
+def _ipv6(text: str) -> bool:
     """True for a full or compressed IPv6 address with at least two groups (not a time, a key or a bare `::`)."""
-    if text.count(':') < 2 or sum(1 for group in text.split(':') if group) < 2:
-        return False
-    if '::' not in text and text.count(':') != 7:
+    groups = text.split(':')
+    if len(groups) < 3 or sum(map(bool, groups)) < 2 or ('::' not in text and len(groups) != 8):
         return False
     try:
         ipaddress.IPv6Address(text)
@@ -105,8 +109,8 @@ def _ipv6(text):
     return True
 
 
-def _redact_url(match):
-    origin, rest = match.groups()
+def _redact_url(match: re.Match[str]) -> str:
+    origin, rest = match[1], match[2]
     host = origin.rsplit('@', 1)[-1].split('://', 1)[-1].split(':', 1)[0].lower()
     path, separator, query = rest.partition('?')
     if _WEBHOOK_PATH.search(unquote(path)) or _WEBHOOK_HOST.search(host):
@@ -117,33 +121,25 @@ def _redact_url(match):
     return match.group(0)
 
 
-def _structure_end(text, start):
+def _structure_end(text: str, start: int) -> int:
     newline = _LINE_END.search(text, start)
     line_end = newline.start() if newline else len(text)
-    pending, quote, escaped = [], None, False
-    for i in range(start, line_end):
-        char = text[i]
-        if quote:
-            if escaped:
-                escaped = False
-            elif char == '\\':
-                escaped = True
-            elif char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-        elif char in _CLOSER:
+    pending: list[str] = []
+    for token in _STRUCTURE_TOKEN.finditer(text, start, line_end):
+        char = token[0]
+        if char in _CLOSER:
             pending.append(_CLOSER[char])
         elif char in ']})':
             if char != pending.pop():
                 break
             if not pending:
-                return i + 1
+                return token.end()
     return line_end
 
 
-def _redact_structures(text):
-    output, end = [], 0
+def _redact_structures(text: str) -> str:
+    output: list[str] = []
+    end = 0
     for match in _BRACKET_ASSIGNMENT.finditer(text):
         start = match.end()
         if match.start() < end or not SECRET_NAME.search(match[1]) or text.startswith(REDACTED, start):
@@ -153,82 +149,76 @@ def _redact_structures(text):
     return ''.join(output) + text[end:] if output else text
 
 
-def _redact_embedded_string(match, roots):
+def _redact_embedded_string(match: re.Match[str], roots: Iterable[str]) -> str:
     literal = match[0]
     if '\\"' not in literal:
         return literal
     try:
-        decoded = json.loads(literal)
+        decoded = cast(str, json.loads(literal))
     except ValueError:
         return literal
     clean = _redact_text(decoded, roots)
     return json.dumps(clean, ensure_ascii=False) if clean != decoded else literal
 
 
-def _redact_text(text, roots):
+def _redact_text(text: str, roots: Iterable[str]) -> str:
     if '\\"' in text:
         text = _JSON_STRING.sub(lambda match: _redact_embedded_string(match, roots), text)
     text = _redact_structures(text)
     for root in roots:
         text = re.sub(re.escape(root) + r'(?:/|(?![A-Za-z0-9_.-]))', lambda m: '' if m.group(0).endswith('/') else '.',
                       text)
-    text = _URL.sub(_redact_url, text)
-    text = _RELATIVE_WEBHOOK.sub(r'\1' + REDACTED, text)
-    for pattern, replacement in SECRETS + HOMES:
-        text = pattern.sub(replacement, text)
-    for _, pattern, replacement in HOSTS:
+    text = _RELATIVE_WEBHOOK.sub(r'\1' + REDACTED, _URL.sub(_redact_url, text))
+    for pattern, replacement in (*SECRETS, *HOMES, *((pattern, replacement) for _, pattern, replacement in HOSTS)):
         text = pattern.sub(replacement, text)
     return IPV6_CANDIDATE.sub(lambda m: HOST if _ipv6(m.group(0)) else m.group(0), text)
 
 
-def redact(value, roots=()):
+def redact(value: object, roots: Iterable[str] = ()) -> object:
     """Scrub a JSON value. Replace the whole value of each secret field. Render checkout paths relative."""
-    roots = sorted({root.rstrip('/') for root in roots if root and root.rstrip('/')}, key=len, reverse=True)
-    return _redact(value, roots)
+    return _redact(value, _roots(roots))
 
 
-def _secret_field(key):
-    return isinstance(key, str) and (SECRET_NAME.search(key) or
-                                     re.fullmatch(_CHAT_NAME, key, re.I))
+def _roots(roots: Iterable[str]) -> list[str]:
+    return sorted({path for root in roots if root and (path := root.rstrip('/'))}, key=len, reverse=True)
 
 
-def _redact(value, roots):
+def _redact(value: object, roots: Sequence[str]) -> object:
     if isinstance(value, str):
         return _redact_text(value, roots)
     if isinstance(value, list):
-        return [_redact(item, roots) for item in value]
+        return [_redact(item, roots) for item in cast(list[object], value)]
     if isinstance(value, dict):
-        return {_redact_text(key, roots) if isinstance(key, str) else key:
-                REDACTED if _secret_field(key) else _redact(item, roots)
-                for key, item in value.items()}
+        return {
+            _redact_text(key, roots) if isinstance(key, str) else key:
+            REDACTED if isinstance(key, str) and (SECRET_NAME.search(key) or re.fullmatch(_CHAT_NAME, key, re.I))
+            else _redact(item, roots)
+            for key, item in cast(dict[object, object], value).items()
+        }
     if isinstance(value, (int, float)) and _CHAT_ID.search(str(value)):
         return REDACTED
     return value
 
 
-_TEXT_TYPE = {dict: 'object', list: 'array', tuple: 'array', bool: 'boolean',
+_TEXT_TYPE: dict[type, str] = {dict: 'object', list: 'array', tuple: 'array', bool: 'boolean',
               int: 'number', float: 'number', type(None): 'null'}
 _TEXT_NEWLINE = re.compile(r'[\r\n\N{NEXT LINE}\N{LINE SEPARATOR}\N{PARAGRAPH SEPARATOR}]')
 
 
-def text(value, roots=()):
+def text(value: object, roots: Iterable[str] = ()) -> str:
     if type(value) is not str:
-        if isinstance(value, str):
-            return 'string'
-        return _TEXT_TYPE.get(type(value), 'object')
+        return 'string' if isinstance(value, str) else _TEXT_TYPE.get(type(value), 'object')
     line = _TEXT_NEWLINE.split(value, maxsplit=1)[0]
     line = ''.join(char for char in line if unicodedata.category(char) not in ('Cc', 'Cf', 'Cs'))
     bounded = line[:TEXT_CHARS]
     if len(line) > TEXT_CHARS and not line[TEXT_CHARS].isspace() and ' ' in bounded:
         # A credential split at the cap may lose the suffix that identifies it.
         bounded = bounded.rsplit(' ', 1)[0]
-    clean = redact(bounded, roots)
-    clipped = clean[:TEXT_CHARS]
-    if len(clean) > TEXT_CHARS:
-        mark = clipped.rfind('[')
-        if mark >= 0 and clean[mark:].startswith(REDACTED) and TEXT_CHARS - mark < len(REDACTED):
-            return clipped[:mark]
-    return clipped
+    clean = cast(str, redact(bounded, roots))
+    if len(clean) > TEXT_CHARS and (mark := clean.rfind('[', 0, TEXT_CHARS)) >= 0:
+        if TEXT_CHARS - mark < len(REDACTED) and clean.startswith(REDACTED, mark):
+            return clean[:mark]
+    return clean[:TEXT_CHARS]
 
 
 _TEST_SHAPE = re.compile(r'[A-Za-z0-9_./:@#\[\](),-]+(?: [A-Za-z0-9_./:@#\[\](),-]+)*')
@@ -236,22 +226,20 @@ _TEST_SCOPED_LINE = re.compile(r'[A-Za-z0-9_-]+\([A-Za-z0-9_,-]+\):[0-9]+')
 _TEST_DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 
 
-def valid_test_id(value):
+def valid_test_id(value: object) -> bool:
     if not isinstance(value, str) or len(value) > TEST_ID_CHARS or not _TEST_SHAPE.fullmatch(value):
         return False
     name = value.removeprefix('node:')
     if value.startswith('sha256:'):
         return _TEST_DIGEST.fullmatch(value) is not None
-    if not name or '://' in name or not re.match(r'\(?[A-Za-z0-9_./]', name):
+    if '://' in name or not re.match(r'\(?[A-Za-z0-9_./]', name):
         return False
-    head = name.split(' ', 1)[0]
-    if ' ' not in name:
-        return True
+    head, space, _ = name.partition(' ')
     qualified = any(separator in head for separator in ('/', '.', '::')) or _TEST_SCOPED_LINE.fullmatch(head)
-    return bool(qualified and re.search(r'(?<!:):(?!:) ', name) is None)
+    return not space or bool(qualified and re.search(r'(?<!:):(?!:) ', name) is None)
 
 
-def test_id(value, roots=(), counts=None):
+def test_id(value: object, roots: Iterable[str] = (), counts: Counts | None = None) -> str | None:
     if type(value) is not str:
         if counts is not None:
             counts['wrong type'] += 1
@@ -260,161 +248,156 @@ def test_id(value, roots=(), counts=None):
         return value
     if counts is not None:
         counts['test names hashed'] += 1
-    raw = value.removeprefix('node:')
-    return 'sha256:' + hashlib.sha256(raw.encode('utf-8', errors='surrogatepass')).hexdigest()
+    return 'sha256:' + hashlib.sha256(value.removeprefix('node:').encode('utf-8', errors='surrogatepass')).hexdigest()
 
 
-def test_ids(values, roots, counts, limit=None):
-    if not isinstance(values, list):
-        return []
-    names = (test_id(value, roots, counts) for value in values)
-    return sorted({name for name in names if name is not None})[:limit]
+def test_ids(values: object, roots: Iterable[str], counts: Counts | None, limit: int | None = None) -> list[str]:
+    items = cast(list[object], values) if isinstance(values, list) else []
+    return sorted({name for value in items if (name := test_id(value, roots, counts)) is not None})[:limit]
 
 
-def number(value):
+def number(value: object) -> int | float | None:
     return value if type(value) is int or (type(value) is float and math.isfinite(value)) else None
 
 
-def integer(value):
+def integer(value: object) -> int | None:
     return value if type(value) is int else None
 
 
-def host_class(value):
-    return value if value in ('linux', 'darwin', 'macos', 'windows') else None
+def host_class(value: object) -> str | None:
+    return cast(str, value) if value in ('linux', 'darwin', 'macos', 'windows') else None
 
 
-def parse(text):
-    """An ISO time; Python 3.9 (the Mac hosts) does not read a trailing Z."""
+def parse(text: str) -> datetime:
+    """Read ISO text with a trailing Z on Python 3.9."""
     return datetime.fromisoformat(text[:-1] + '+00:00' if text.endswith('Z') else text)
 
 
-def iso(value):
-    """A time (ISO text or an aware datetime) as UTC `YYYY-MM-DDTHH:MM:SSZ`."""
+def iso(value: DateValue) -> str:
+    """Format as UTC `YYYY-MM-DDTHH:MM:SSZ`."""
     moment = parse(value) if isinstance(value, str) else value
     return moment.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def record(kind, project, key, at, source, **fields):
+MERGE_PR = re.compile(r'^Merge pull request #(\d+)')
+SQUASH_PR = re.compile(r'\s*\(#(\d+)\)$')
+
+
+def pr_and_title(subject: str, body: str = '') -> tuple[int | None, str]:
+    if merge := MERGE_PR.match(subject):
+        first = next((line.strip() for line in body.splitlines() if line.strip()), subject)
+        return int(merge.group(1)), first
+    if squash := SQUASH_PR.search(subject):
+        return int(squash[1]), subject[:squash.start()]
+    return None, subject
+
+
+def record(kind: RecordKind, project: str, key: str, at: DateValue, source: str, **fields: object) -> Record:
     return {'schema': SCHEMA, 'kind': kind, 'id': '%s:%s:%s' % (kind, project, key), 'project': project,
             'at': iso(at), 'source': source, **fields}
 
 
-def landing(project, commit, at, pr, title, gate=None, batch=None, roots=(), *, merged_at=None):
+def landing(project: str, commit: str, at: DateValue, pr: int | None, title: str, gate: Record | None = None,
+            batch: Record | None = None, roots: Iterable[str] = (), *, merged_at: DateValue | None = None) -> Record:
     return record('landing', text(project, roots), commit, at, 'git', pr=pr, title=text(title, roots),
                   commit=commit, merged_at=iso(merged_at or at), gate=gate, batch=batch)
 
 
-def _batch_context(stored, roots):
-    fields = {'mode': text(stored['mode'], roots)} if 'mode' in stored else {}
-    if stored.get('startedAt'):
-        fields['started_at'] = iso(stored['startedAt'])
+def _batch_context(stored: Record, roots: Iterable[str], counts: Counts | None) -> Record:
+    recovery = cast(Record, stored.get('recovery') or {})
+    culprits = cast(Sequence[Record], recovery.get('culprits') or ())
+    fields: Record = {'verdict': text(stored['verdict'], roots), 'culprit': text(culprits[0]['sha'], roots) if culprits else None,
+              'revert_pr': integer(cast(Record, recovery.get('revert') or {}).get('pr')),
+              'flaky': test_ids(stored.get('flaky'), roots, counts)}
+    if 'mode' in stored:
+        fields['mode'] = text(stored['mode'], roots)
+    if started := cast(Optional[DateValue], stored.get('startedAt')):
+        fields['started_at'] = iso(started)
     return fields
 
 
-def batch_summary(stored, merged_at, roots=(), counts=None):
-    seconds = (parse(stored['completedAt']) - parse(merged_at)).total_seconds()
-    recovery = stored.get('recovery') or {}
-    return {'id': text(stored['id'], roots), 'verdict': text(stored['verdict'], roots), **culprit_fields(recovery, roots),
-            'revert_pr': integer((recovery.get('revert') or {}).get('pr')),
-            'flaky': test_ids(stored.get('flaky'), roots, counts),
-            'seconds_from_merge': int(seconds), **_batch_context(stored, roots)}
+def batch_summary(stored: Record, merged_at: str, roots: Iterable[str] = (), counts: Counts | None = None) -> Record:
+    seconds = (parse(cast(str, stored['completedAt'])) - parse(merged_at)).total_seconds()
+    return {'id': text(stored['id'], roots), 'seconds_from_merge': int(seconds), **_batch_context(stored, roots, counts)}
 
 
-def culprit_fields(recovery, roots):
-    culprits = recovery.get('culprits') or []
-    return {'culprit': text(culprits[0]['sha'], roots) if culprits else None}
-
-
-def infra_codes():
+def infra_codes() -> frozenset[str]:
     return frozenset(code for code, _ in infra_patterns()) | {'unclassified'}
 
 
-def reason_codes():
+def reason_codes() -> frozenset[str]:
     return infra_codes() | {'no-host', 'tree-copy'}
 
 
-def run_facts(source, roots, counts):
-    facts = {}
-    for key, value in (('exit', integer(source.get('exit'))), ('seconds', number(source.get('seconds'))),
-                       ('run_seconds', number(source.get('run_s'))), ('host_class', host_class(source.get('host_class'))),
-                       ('attempts', integer(source.get('attempts')))):
-        if value is not None:
-            facts[key] = value
-    if isinstance(source.get('tests'), list):
-        facts['tests'] = test_ids(source['tests'], roots, counts, TESTS_PER_RUN)
-    reason = source.get('reason_code')
-    if isinstance(reason, str) and reason in reason_codes():
+def run_facts(source: Record, roots: Iterable[str], counts: Counts | None) -> Record:
+    parsers = (('exit', 'exit', integer), ('seconds', 'seconds', number), ('run_seconds', 'run_s', number),
+               ('host_class', 'host_class', host_class), ('attempts', 'attempts', integer))
+    facts: Record = {key: value for key, field, parse_field in parsers
+                     if (value := parse_field(source.get(field))) is not None}
+    if isinstance(tests := source.get('tests'), list):
+        facts['tests'] = test_ids(cast(list[object], tests), roots, counts, TESTS_PER_RUN)
+    if isinstance(reason := source.get('reason_code'), str) and reason in reason_codes():
         facts['reason'] = reason
     return facts
 
 
-def batch(project, stored, log_ref, roots=(), counts=None):
-    runs = []
-    for row in stored.get('rows', []):
+def batch(project: str, stored: Record, log_ref: LogReference, roots: Iterable[str] = (), counts: Counts | None = None) -> Record:
+    runs: list[Record] = []
+    for row in cast(Iterable[Record], stored.get('rows', ())):
         result = row['result']
-        run = {'spec': text(row['spec'], roots), 'result': text(result, roots), **run_facts(row, roots, counts)}
+        run: Record = {'spec': text(row['spec'], roots), 'result': text(result, roots), **run_facts(row, roots, counts)}
         if result in ('failed', 'infra', 'flaky'):
             failure = row.get('failure_class')
             run['failure_class'] = (failure if failure in ('red', 'infra', 'timeout', 'budget')
                                     else 'infra' if result == 'infra' else 'red')
-            paths = row.get('logs') or []
-            if result == 'flaky':
-                paths = paths[:1]
-            ref = next((ref for path in reversed(paths) if (ref := log_ref(path))), None)
-            if ref is not None:
+            paths = cast(Sequence[object], row.get('logs') or ())
+            log_paths = reversed(paths[:1] if result == 'flaky' else paths)
+            if ref := next(filter(None, map(log_ref, log_paths)), None):
                 run['log_ref'] = ref
         runs.append(run)
-    recovery = stored.get('recovery') or {}
     infra = stored.get('infraClasses')
     codes = infra_codes()
-    classes = ({'infraClasses': sorted({code for code in infra if isinstance(code, str) and code in codes})}
+    classes = ({'infraClasses': sorted({code for code in cast(list[object], infra) if isinstance(code, str) and code in codes})}
                if isinstance(infra, list) else {})
-    landings = stored['landings']
-    if isinstance(landings, list):
-        landings = [text(sha, roots) for sha in landings]
-    else:
-        landings = integer(landings)
-    return record('batch', text(project, roots), text(stored['id'], roots), stored['completedAt'], 'merge-batch',
+    landed = stored['landings']
+    landings = [text(sha, roots) for sha in cast(list[object], landed)] if isinstance(landed, list) else integer(landed)
+    completed = cast(DateValue, stored['completedAt'])
+    return record('batch', text(project, roots), text(stored['id'], roots), completed, 'merge-batch',
                   tip=text(stored['tip'], roots), base=text(stored['base'], roots), landings=landings,
-                  verdict=text(stored['verdict'], roots), completed_at=iso(stored['completedAt']),
-                  flaky=test_ids(stored.get('flaky'), roots, counts), **culprit_fields(recovery, roots),
-                  revert_pr=integer((recovery.get('revert') or {}).get('pr')), runs=runs,
-                  **_batch_context(stored, roots), **classes)
+                  completed_at=iso(completed), runs=runs, **_batch_context(stored, roots, counts), **classes)
 
 
-def gate(posted, suites, log_ref, roots=(), counts=None):
+def gate(posted: Record, suites: Mapping[str, Record], log_ref: LogReference,
+         roots: Iterable[str] = (), counts: Counts | None = None) -> Record:
     key = posted.get('key')
-    keys, _, _ = (key if isinstance(key, str) else '').partition(' selection:')
+    keys = key.partition(' selection:')[0].split() if isinstance(key, str) else []
     # A suite key ends in '#' and the digest of its command (gh-tools/pr_gate.py suite_key); the newest run counts.
-    by_trees = {}
-    for name, result in sorted(suites.items(), key=lambda item: number(item[1].get('epoch')) or 0):
-        by_trees[name.partition('#')[0]] = result
-    rows = []
-    for token in keys.split():
-        result = suites.get(token) or by_trees.get(token)
-        if result is None:
+    by_trees = {name.partition('#')[0]: result
+                for name, result in sorted(suites.items(), key=lambda item: number(item[1].get('epoch')) or 0)}
+    rows: list[Record] = []
+    for token in keys:
+        if (result := suites.get(token) or by_trees.get(token)) is None:
             continue
         verdict = text(result.get('verdict'), roots)
-        row = {'suite': text(token.split(':', 1)[0], roots), 'verdict': verdict,
+        row: Record = {'suite': text(token.split(':', 1)[0], roots), 'verdict': verdict,
                'seconds': None, 'attempts': integer(result.get('attempts')), **run_facts(result, roots, counts)}
         if verdict != 'pass' or result.get('failed_first'):
             if verdict == 'pass':
                 row['failure_class'] = 'red'
-                source = result['failed_first'][-1]
+                source = cast(Sequence[object], result['failed_first'])[-1]
             else:
                 row['failure_class'] = ('budget' if 'time_limit' in result or verdict == 'budget'
                                         else {'fail': 'red', 'timeout': 'timeout'}.get(verdict, 'infra'))
                 source = result.get('log')
-            ref = log_ref(source)
-            if ref is not None:
+            if (ref := log_ref(source)) is not None:
                 row['log_ref'] = ref
         rows.append(row)
-    seconds = [row['seconds'] for row in rows if row['seconds'] is not None]
-    return {'verdict': text(posted.get('state'), roots), 'seconds': max(seconds) if seconds else None, 'suites': rows}
+    seconds = max((elapsed for row in rows if (elapsed := number(row['seconds'])) is not None), default=None)
+    return {'verdict': text(posted.get('state'), roots), 'seconds': seconds, 'suites': rows}
 
 
-DEPLOY_OFFSET_TIME = re.compile(r'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:?\d\d)(?!\d)')
-DEPLOY_NAMED_ZONE_TIME = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ([A-Z]{1,5})\b')
+_DEPLOY_STAMP = re.compile(r'^(\d{4}-\d\d-\d\d)(?:(T\d\d:\d\d:\d\d[+-]\d\d:?\d\d)(?!\d)|'
+                           + r'( \d\d:\d\d:\d\d) ([A-Z]{1,5})\b)')
 _RELEASE = r'[0-9a-f]{7,40}'
 _RELEASE_ACTION = re.compile(r'^(deploy|rollback)(?: release)?(?: (' + _RELEASE + r'))?(?=\s|$)')
 _PREVIOUS = re.compile(r'\s+\(previous: (?:releases/)?(' + _RELEASE + r'|none)\)')
@@ -423,196 +406,175 @@ _PHASE = re.compile(r'^(?:(?:[\w.-]+) )?(START|END|live)(?=[:\s]|$)')
 _OUTCOME = re.compile(r'^(?:result[=: ]+)?(success|failure|failed|aborted|passed|skipped)(?=[:;,\s]|$)', re.I)
 
 
-def deploy_time(line, local_zones=()):
-    """The UTC time at the start of a deploy log line, else None. A named zone counts when it is UTC, GMT or Z,
-    or one of `local_zones` (the host's own zone names; the deploy log writes local time)."""
-    found = DEPLOY_OFFSET_TIME.match(line)
-    if found:
-        return datetime.strptime(found.group(1), '%Y-%m-%dT%H:%M:%S%z').astimezone(timezone.utc)
-    found = DEPLOY_NAMED_ZONE_TIME.match(line)
-    if not found:
+def deploy_time(line: str, local_zones: Collection[str] = ()) -> datetime | None:
+    """Read the log prefix as UTC. Accept offsets and named zones in UTC, GMT, Z, or `local_zones`."""
+    if not (stamp := _DEPLOY_STAMP.match(line)):
         return None
-    naive = datetime.strptime(found.group(1), '%Y-%m-%d %H:%M:%S')
-    if found.group(2) in ('UTC', 'GMT', 'Z'):
+    if offset := stamp[2]:
+        return datetime.strptime(stamp[1] + offset, '%Y-%m-%dT%H:%M:%S%z').astimezone(timezone.utc)
+    naive = datetime.strptime(stamp[1] + stamp[3], '%Y-%m-%d %H:%M:%S')
+    if stamp[4] in ('UTC', 'GMT', 'Z'):
         return naive.replace(tzinfo=timezone.utc)
-    if found.group(2) in local_zones:
-        return naive.astimezone(timezone.utc)
-    return None
+    return naive.astimezone(timezone.utc) if stamp[4] in local_zones else None
 
 
-def deploy(line, at, roots=()):
-    stamp = DEPLOY_OFFSET_TIME.match(line) or DEPLOY_NAMED_ZONE_TIME.match(line)
-    body = line[stamp.end():].lstrip()
-    fields = {'event': 'note'}
-    action = _RELEASE_ACTION.match(body)
-    if action:
+def deploy(line: str, at: DateValue, roots: Iterable[str] = ()) -> Record:
+    body = line[cast(re.Match[str], _DEPLOY_STAMP.match(line)).end():].lstrip()
+    fields: Record = {'event': 'note'}
+    if action := _RELEASE_ACTION.match(body):
         fields['event'] = action[1]
-        if action[2]:
-            fields['release'] = action[2]
-            previous = _PREVIOUS.match(body, action.end())
-            if previous:
-                fields['previous_release'] = None if previous[1] == 'none' else previous[1]
-                fields['result'] = 'applied'
+        if release := action[2]:
+            fields['release'] = release
+            if previous := _PREVIOUS.match(body, action.end()):
+                fields.update(previous_release=None if previous[1] == 'none' else previous[1], result='applied')
     elif window := _WINDOW.match(body):
-        fields['event'] = 'window'
-        if window[1] in ('START', 'END', 'live'):
-            rest = body[window.start(1):]
-        else:
-            fields['window'] = text(window[1], roots)
-            rest = body[window.end():].lstrip()
+        named = window[1] not in ('START', 'END', 'live')
+        rest = body[window.end():].lstrip() if named else body[window.start(1):]
         phase = _PHASE.match(rest)
-        if phase:
-            fields['event'] = 'window-' + phase[1].lower()
-            outcome = _OUTCOME.match(rest[phase.end():].lstrip(': '))
-            if outcome:
-                fields['result'] = outcome[1].lower()
-    key = hashlib.sha256(line.encode('utf-8')).hexdigest()[:16]
-    return record('deploy', 'deploys', key, at, 'deploy-log', **fields)
+        fields['event'] = 'window-' + phase[1].lower() if phase else 'window'
+        if named:
+            fields['window'] = text(window[1], roots)
+        if phase and (outcome := _OUTCOME.match(rest[phase.end():].lstrip(': '))):
+            fields['result'] = outcome[1].lower()
+    return record('deploy', 'deploys', hashlib.sha256(line.encode('utf-8')).hexdigest()[:16], at, 'deploy-log', **fields)
 
 
-def canonical(value):
+def canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
 
 
-def day_path(item):
-    project = item['project']
+def day_path(item: Record) -> str:
+    project = cast(str, item['project'])
     if not project or project in ('.', '..') or '/' in project or '\\' in project:
         raise ValueError('invalid history project')
-    return 'history/%s/%s.jsonl' % (item['project'], item['at'][:10])
+    return 'history/%s/%s.jsonl' % (project, cast(str, item['at'])[:10])
 
 
-def _prefer_known(saved, current):
+def _prefer_known(saved: Record, current: Record) -> Record:
     return {**saved, **{key: value for key, value in current.items() if value is not None or key not in saved}}
 
 
-def _keep_rows(saved, current, key):
+def _keep_rows(saved: Sequence[Record], current: Sequence[Record], key: str) -> list[Record]:
     by_name = {row[key]: row for row in saved}
-    rows = []
+    rows: list[Record] = []
     for row in current:
         previous = by_name.pop(row[key], {})
         latest = _prefer_known(previous, row)
         if previous.get('tests') and 'tests' in row:
-            tests = dict.fromkeys([*(row['tests'] or []), *previous['tests']])
-            latest['tests'] = list(tests)[:TESTS_PER_RUN]
+            tests = (*cast(Iterable[object], row['tests'] or ()), *cast(Iterable[object], previous['tests']))
+            latest['tests'] = list(dict.fromkeys(tests))[:TESTS_PER_RUN]
         rows.append(latest)
     return rows + list(by_name.values())
 
 
-def _keep_details(saved, current):
+def _keep_details(saved: Record, current: Record) -> Record:
     merged = _prefer_known(saved, current)
     if 'runs' in saved and 'runs' in current:
-        merged['runs'] = _keep_rows(saved['runs'], current['runs'], 'spec')
-    old_gate, gate = saved.get('gate'), current.get('gate')
-    if old_gate and gate:
-        merged['gate'] = _prefer_known(old_gate, gate)
-        merged['gate']['suites'] = _keep_rows(old_gate['suites'], gate['suites'], 'suite')
-    elif old_gate:
+        merged['runs'] = _keep_rows(cast(Sequence[Record], saved['runs']), cast(Sequence[Record], current['runs']), 'spec')
+    old_gate, gate = (cast(Optional[Record], item.get('gate')) for item in (saved, current))
+    if old_gate:
         merged['gate'] = old_gate
-    old_batch, batch = saved.get('batch'), current.get('batch')
-    if old_batch and batch and old_batch['id'] == batch['id']:
-        merged['batch'] = _prefer_known(old_batch, batch)
-    elif old_batch and not batch:
-        merged['batch'] = old_batch
+        if gate:
+            suites = _keep_rows(cast(Sequence[Record], old_gate['suites']), cast(Sequence[Record], gate['suites']), 'suite')
+            merged['gate'] = dict(_prefer_known(old_gate, gate), suites=suites)
+    if old_batch := cast(Optional[Record], saved.get('batch')):
+        batch = cast(Optional[Record], current.get('batch'))
+        merged['batch'] = _prefer_known(old_batch, batch) if batch and old_batch['id'] == batch['id'] else batch or old_batch
     return merged
 
 
-_COMMON_FIELDS = frozenset(('schema', 'kind', 'id', 'project', 'at', 'source'))
-_BATCH_CONTEXT = frozenset(('verdict', 'mode', 'started_at', 'culprit', 'revert_pr', 'flaky'))
-_RUN_FIELDS = frozenset(('tests', 'reason', 'failure_class', 'exit', 'seconds', 'run_seconds', 'attempts',
-                         'host_class', 'log_ref'))
-_RECORD_FIELDS = {
-    'landing': frozenset(('commit', 'merged_at', 'pr', 'title', 'gate', 'batch')),
-    'batch': _BATCH_CONTEXT | {'tip', 'base', 'landings', 'completed_at', 'infraClasses', 'runs'},
-    'deploy': frozenset(('event', 'release', 'previous_release', 'window', 'result')),
-}
-
-
-def valid_text(value, cap=TEXT_CHARS):
+def valid_text(value: object, cap: int = TEXT_CHARS) -> bool:
     return (isinstance(value, str) and len(value) <= cap and not _TEXT_NEWLINE.search(value)
             and all(unicodedata.category(char) not in ('Cc', 'Cf', 'Cs') for char in value))
 
 
-def valid_values(fields, nested=(), lists=()):
-    for key, value in fields.items():
-        if key in nested or value is None or number(value) is not None or valid_text(value):
-            continue
-        if key not in lists or not isinstance(value, list) or not all(valid_text(item) for item in value):
-            return False
-    return True
+Validator = Callable[[object], bool]
 
 
-def valid_log_ref(ref):
-    return (isinstance(ref, dict) and ref.keys() == {'file', 'sha256'}
-            and valid_text(ref['file']) and '/' not in ref['file']
-            and isinstance(ref['sha256'], str) and re.fullmatch(r'[0-9a-f]{64}', ref['sha256']) is not None)
+def scalar(value: object) -> bool:
+    return value is None or number(value) is not None or valid_text(value)
 
 
-def valid_test_list(fields, key):
-    return key not in fields or (isinstance(fields[key], list) and all(map(valid_test_id, fields[key])))
+def sequence_of(test: Validator) -> Validator:
+    return lambda value: isinstance(value, list) and all(map(test, cast(list[object], value)))
 
 
-def valid_runs(rows, fields):
-    codes = reason_codes()
-    return isinstance(rows, list) and all(
-        isinstance(row, dict) and row.keys() <= fields
-        and valid_values(row, nested=('log_ref',), lists=('tests',))
-        and valid_test_list(row, 'tests')
-        and ('reason' not in row or row['reason'] in codes)
-        and ('log_ref' not in row or valid_log_ref(row['log_ref']))
-        for row in rows)
+def fields(keys: str, **rules: Validator) -> dict[str, Validator]:
+    return dict.fromkeys(keys.split(), scalar) | rules
 
 
-def safe_record_fields(item):
-    kind = item['kind']
-    if not item.keys() <= _COMMON_FIELDS | _RECORD_FIELDS[kind]:
+def record_accepts(value: object, shape: Mapping[str, Validator], required: tuple[str, ...] = ()) -> bool:
+    if not isinstance(value, dict) or not (row := cast(Record, value)).keys() <= shape.keys():
         return False
-    if not valid_text(item['id'], 2 * TEXT_CHARS + len('landing::')):
-        return False
-    if kind == 'batch':
-        return (valid_values(item, nested=('id', 'runs'), lists=('landings', 'flaky', 'infraClasses'))
-                and valid_test_list(item, 'flaky')
-                and ('infraClasses' not in item or (isinstance(item['infraClasses'], list)
-                                                    and set(item['infraClasses']) <= infra_codes()))
-                and valid_runs(item.get('runs'), _RUN_FIELDS | {'spec', 'result'}))
-    if kind == 'landing':
-        if not valid_values(item, nested=('id', 'gate', 'batch')):
-            return False
-        gate, batch = item.get('gate'), item.get('batch')
-        if gate is not None and (not isinstance(gate, dict) or not gate.keys() <= {'verdict', 'seconds', 'suites'}
-                                 or not valid_values(gate, nested=('suites',))
-                                 or not valid_runs(gate.get('suites'), _RUN_FIELDS | {'suite', 'verdict'})):
-            return False
-        if batch is not None and (not isinstance(batch, dict)
-                                  or not batch.keys() <= _BATCH_CONTEXT | {'id', 'seconds_from_merge'}
-                                  or not valid_values(batch, lists=('flaky',))
-                                  or not valid_test_list(batch, 'flaky')):
-            return False
-        return True
-    return valid_values(item, nested=('id',))
+    return all(field in row for field in required) and all(shape[key](item) for key, item in row.items())
 
 
-def day_records(contents):
-    for line in contents.split('\n'):
-        if not line:
-            continue
-        item = json.loads(line)
-        if (not isinstance(item, dict) or item.get('schema') != SCHEMA or not isinstance(item.get('id'), str)
-                or type(item.get('kind')) is not str or item['kind'] not in _RECORD_FIELDS):
+_LOG_REF: dict[str, Validator] = {
+    'file': lambda value: isinstance(value, str) and '/' not in value and valid_text(value),
+    'sha256': lambda value: isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None,
+}
+_TEST_IDS = sequence_of(valid_test_id)
+
+
+def run_list(name: str, result: str) -> Validator:
+    def validate(value: object) -> bool:
+        shape = fields(name + ' ' + result + ' failure_class exit seconds run_seconds attempts host_class',
+                       tests=_TEST_IDS, reason=reason_codes().__contains__,
+                       log_ref=lambda ref: record_accepts(ref, _LOG_REF, ('file', 'sha256')))
+        return sequence_of(lambda row: record_accepts(row, shape))(value)
+    return validate
+
+
+def infra_list(value: object) -> bool:
+    return (isinstance(value, list) and all(map(valid_text, cast(list[object], value)))
+            and set(cast(list[object], value)) <= infra_codes())
+
+
+_BATCH = 'verdict mode started_at culprit revert_pr'
+_GATE = fields('verdict seconds', suites=run_list('suite', 'verdict'))
+_SUMMARY = fields(_BATCH + ' id seconds_from_merge', flaky=_TEST_IDS)
+_COMMON = 'schema kind project at source '
+
+
+def archive_fields(keys: str, **rules: Validator) -> Mapping[str, Validator]:
+    return fields(_COMMON + keys, id=lambda value: valid_text(value, 2 * TEXT_CHARS + len('landing::')), **rules)
+
+
+_RECORD_RULES = {
+    'batch': archive_fields(_BATCH + ' tip base completed_at', flaky=_TEST_IDS,
+                            runs=run_list('spec', 'result'), infraClasses=infra_list,
+                            landings=lambda value: scalar(value) or sequence_of(valid_text)(value)),
+    'landing': archive_fields('commit merged_at pr title',
+                             gate=lambda value: value is None or record_accepts(value, _GATE, ('suites',)),
+                             batch=lambda value: value is None or record_accepts(value, _SUMMARY)),
+    'deploy': archive_fields('event release previous_release window result'),
+}
+
+
+def safe_record_fields(item: Record) -> bool:
+    kind = cast(str, item['kind'])
+    return record_accepts(item, _RECORD_RULES[kind], ('id', 'runs') if kind == 'batch' else ('id',))
+
+
+def day_records(contents: str) -> Iterator[Record]:
+    for line in filter(None, contents.split('\n')):
+        item = object_map(cast(object, json.loads(line)))
+        if (item.get('schema') != SCHEMA or not isinstance(item.get('id'), str)
+                or type(kind := item.get('kind')) is not str or kind not in _RECORD_RULES):
             raise ValueError('unsupported history record schema')
         yield item
 
 
-def merge_day(existing, records, cap=DAY_FILE_BYTES):
+def merge_day(existing: str, records: Iterable[Record], cap: int = DAY_FILE_BYTES) -> tuple[str, int]:
     """Append changed records. The last line per ID keeps details that the current source lacks."""
-    last = {}
+    last: dict[object, tuple[Record, str]] = {}
     for item in day_records(existing):
         line = canonical(item)
-        record_id = item['id']
-        saved, _ = last.get(record_id, ({}, ''))
+        saved, _ = last.get(record_id := item['id'], ({}, ''))
         last[record_id] = _keep_details(saved, item), line
     text = existing if not existing or existing.endswith('\n') else existing + '\n'
     size, skipped = len(text.encode('utf-8')), 0
-    for item in sorted(records, key=lambda r: (r['at'], r['id'])):
+    for item in sorted(records, key=lambda r: (cast(str, r['at']), cast(str, r['id']))):
         record_id = item['id']
         saved, last_line = last.get(record_id, ({}, ''))
         merged = _keep_details(saved, item)

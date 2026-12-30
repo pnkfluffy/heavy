@@ -7,23 +7,27 @@ One red, both projects:
    open, late, late_why, slow, to_culprit_s, to_revert_s}
 Rules (same as the jobs on the page):
   late (red)   = an open red with no bisect started, or with no owner, after max(2 x the usual bisect start, 5 min);
-                 never when every failure signature of the run has an owner (rule R133)
+                 never when every failure signature of the run has an owner
   slow (amber) = a bisect that runs over 2 x its usual run time
-  open         = not closed, and red in the last OPEN_DAYS days, and (Web) its lane
+  open         = not closed, and red in the last OPEN_DAYS days, and (local) its lane
                  still in use: a batch of that lane ran in the last LANE_LIVE_S, or the land tool's lane list names it;
                  a red on a retired lane is closed as "lane retired"
-  closed       = (rule R097) the earliest of: the first qualifying green batch after it,
-                 all its red specs pass again in a later batch, the revert landed (or Web: fixed on top), a
+  closed       = the earliest of: the first qualifying green batch after it,
+                 all its red specs pass again in a later batch, the revert landed (or local: fixed on top), a
                  non-culprit bisect outcome (flaky, pre-existing, ...), or infra (the tool's own result: never a case);
                  closed_at / closed_by name it
-  measure      = a red on a lane that has no bisect by design (Web full runs and manual runs, rule R133):
+  measure      = a red on a lane that has no bisect by design (local full runs and manual runs):
                  never open, never late, never in the bisect-and-revert loop; listed apart with failures and owners
 """
 import json
 import re
-import landings
-import sys as _s, pathlib as _p; _s.path.append(str(next(d / "router" for d in _p.Path(__file__).resolve().parents if (d / "router" / "site_names.py").is_file()))); from site_names import T  # noqa: E402,E702  (real names: the site file's names)
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Optional, cast
 
+from model import Json, Obj, RevertWord, items, must, num, obj, objs, raw, revert_state
+import sys as _s, pathlib as _p; _s.path.append(str(next(d / "router" for d in _p.Path(__file__).resolve().parents if (d / "router" / "site_names.py").is_file()))); import site_names  # noqa: E402,E702  (real names: the site file's names)
+
+T = cast("Callable[[str], str]", site_names.T)
 LATE_FACTOR, LATE_MIN_S, SLOW_FACTOR = 2, 300, 2
 OPEN_DAYS = 3
 # a lane is in use when a batch of it ran in the last 24 h (or the tool's lane list names it)
@@ -33,10 +37,16 @@ LANE_LIVE_S = 86400
 RESOLVED = {"flaky", "pre-existing", "fixed-forward", "stopped"}
 # A done bisect with one of these outcomes found the cause (or closed the red): no "unconfirmed" note.
 CONFIRMED = RESOLVED | {"culprit"}
+Row = dict[str, Json]
+Parse = Callable[[object], Optional[float]]
 
 
-def native_host(h):
-    """App kit host names: CloudVM machines are "cloudvm-app-..."; every other host (app-batch-mini2, ...) is native."""
+Green = tuple[Optional[float], Json]
+Candidate = tuple[float, object, Json, Iterable[object]]
+
+
+def native_host(h: object) -> bool:
+    """A host without the provider prefix counts as native."""
     return not str(h).startswith("cloudvm-")
 
 
@@ -44,201 +54,186 @@ def native_host(h):
 INFRA_WORDS = {"receipt-missing": "a test machine sent no result", "runner-lost": "a test machine went away"}
 
 
-def kit_not_code(k):
+def machine_problem(n: float) -> str:
+    return "test machine problem: %d machine failure%s, no failed test" % (n, "" if n == 1 else "s")
+
+
+def kit_not_code(k: object) -> Optional[str]:
     """kit facts of one batch run -> why its red is not a code fault (the kit's own words), or None.
 
     grey "infra" only when the kit's own result is infra: the verdict is infrastructure, the
     red has no red spec but infrastructure entries (infra counts), or the revert step withheld the revert as
-    fixed-forward-or-flaky and the red ran only on native hosts (run 43778950471), or the revert step says flaky.
+    fixed-forward-or-flaky and the red ran only on native hosts, or the revert step says flaky.
     """
-    v = (k or {}).get("verdict")
+    kit = obj(k)
+    v = kit.get("verdict")
     if v in ("infra", "infrastructure"):
-        cl = [INFRA_WORDS.get(c, c) for c in k.get("infra_classes") or []]
+        cl = [INFRA_WORDS.get(str(c), str(c)) for c in items(kit.get("infra_classes"))]
         return "test machine problem" + (" (%s)" % ", ".join(cl) if cl else "")
     if v != "red":
         return None
-    if k.get("specs") == 0 and (k.get("infra_n") or 0) > 0:
-        return "test machine problem: %d machine failure%s, no failed test" % (k["infra_n"], "" if k["infra_n"] == 1 else "s")
-    outs = (k.get("revert_check") or {}).get("outcomes") or []
-    if not outs:
-        return None
-    hosts = k.get("hosts") or []
+    if kit.get("specs") == 0 and (num(kit.get("infra_n")) or 0) > 0:
+        return machine_problem(must(kit["infra_n"]))
+    hosts = items(kit.get("hosts"))
     native = bool(hosts) and all(native_host(h) for h in hosts)
-    why = []
-    for o in outs:
-        c = str(o.get("code") or "")
-        if c == "flaky":
-            why.append("flaky test")
-        elif c == "fixed-forward-or-flaky" and native:
-            why.append("flaky or fixed later; no revert")
-        else:
-            return None
-    return "; ".join(sorted(set(why)))
+    words = {"flaky": "flaky test", "fixed-forward-or-flaky": "flaky or fixed later; no revert" if native else None}
+    why = {words.get(str(o.get("code") or "")) for o in objs(obj(kit.get("revert_check")).get("outcomes"))}
+    named = sorted(w for w in why if w)
+    return "; ".join(named) if why and len(named) == len(why) else None
 
 
-def web_not_code(red):
-    """Web red batch (web_remote row) -> why it is not a code fault (the land tool's own result), or None.
+def web_not_code(red: object) -> Optional[str]:
+    """Failed local batch (web_remote row) -> why it is not a code fault (the land tool's own result), or None.
 
     only an infra result of the land tool: the batch's counts have infra but no red, or the batch waits on a
     landing art sync with status infra. The bisect outcome (host-mismatch, infra) never makes a red infra.
     """
-    red = red or {}
-    c = red.get("counts") or {}
-    if (c.get("infra") or 0) > 0 and c.get("red") == 0:
-        return "test machine problem: %d machine failure%s, no failed test" % (c["infra"], "" if c["infra"] == 1 else "s")
-    if ((red.get("art_wait") or {}).get("status")) == "infra":
-        return "art sync problem"
-    return None
+    rec = obj(red)
+    c = obj(rec.get("counts"))
+    if (num(c.get("infra")) or 0) > 0 and c.get("red") == 0:
+        return machine_problem(must(c["infra"]))
+    return "art sync problem" if obj(rec.get("art_wait")).get("status") == "infra" else None
 
 
-def unconfirmed(outcome):
+def unconfirmed(outcome: object) -> Optional[str]:
     """A done bisect that could not confirm a culprit (host-mismatch, infra, unclear, ...) -> the short note, or None."""
-    return "unconfirmed: bisect " + outcome if outcome and outcome not in CONFIRMED else None
+    return "unconfirmed: bisect " + outcome if isinstance(outcome, str) and outcome and outcome not in CONFIRMED else None
 
 
-def _i(x):
-    return int(x) if x is not None else None
+def ran_s(now: float, state: object, start: Optional[float], end: Optional[float]) -> Optional[int]:
+    return int(now - start) if start and state == "running" else int(end - start) if start and end else None
 
 
-def close(r, at, why):
+def close(r: Row, at: Json, why: str) -> None:
     """The one way to close an open red after finish(): a close always has its time (prs.red_open reads it)."""
     r["open"], r["late"], r["late_why"], r["slow"] = False, False, None, False
     r["closed_at"], r["closed_by"] = at, why
 
 
-def finish(r, now, usual_start, usual_run, last_green_at):
-    """Add age, open, closed_at, closed_by, late, slow and the two durations to one red.
-    last_green_at: the first qualifying green batch after the red, or None."""
-    b, rv = r["bisect"], r["revert"]
-    r["age_s"] = int(now - r["red_at"])
-    if b.get("started_at") and b["state"] == "running":
-        b["ran_s"] = int(now - b["started_at"])
-    elif b.get("started_at") and b.get("finished_at"):
-        b["ran_s"] = int(b["finished_at"] - b["started_at"])
-    else:
-        b["ran_s"] = None
-    # rule R097: each way a red closes, with its time; the earliest one names the close
-    closes = []
+def _closes(r: Row, b: Obj, rv: Obj, red_at: float, green: Green) -> list[tuple[float, str]]:
+    """each way a red closes, with its time; the earliest one names the close."""
+    end, landed, at, passed = num(b["finished_at"]), num(rv["landed_at"]), num(rv["at"]), num(r.get("passed_at"))
+    closes: list[tuple[float, str]] = []
     if b["state"] == "done" and (b.get("outcome") or "") in RESOLVED:
-        closes.append((b.get("finished_at") or r["red_at"], "bisect: " + {"fixed-forward": "main already green"}.get(b["outcome"], b["outcome"])))
-    if (rv or {}).get("state") == "landed":
-        closes.append((rv.get("landed_at") or r["red_at"], "revert landed"))
-    elif (rv or {}).get("state") == "already green":
-        closes.append((rv.get("landed_at") or rv.get("at") or r["red_at"], "main already green"))
+        closes.append((end or red_at, "bisect: " + {"fixed-forward": "main already green"}.get(str(b["outcome"]), str(b["outcome"]))))
+    if rv["state"] == "landed":
+        closes.append((landed or red_at, "revert landed"))
+    elif rv["state"] == "already green":
+        closes.append((landed or at or red_at, "main already green"))
     if r.get("not_code"):
-        closes.append((r["red_at"], "infra"))
-    if last_green_at is not None and last_green_at > r["red_at"]:
-        closes.append((last_green_at, "green batch"))
-        r["green_at"] = last_green_at
-    if r.get("passed_at") and r["passed_at"] > r["red_at"]:
-        closes.append((r["passed_at"], "red specs pass again"))
+        closes.append((red_at, "infra"))
+    if green[0] is not None and green[0] > red_at:
+        closes.append((green[0], "green batch"))
+    if passed and passed > red_at:
+        closes.append((passed, "red specs pass again"))
     closes.sort(key=lambda x: x[0])
-    if (rv or {}).get("state") == "reverted by hand":   # a pass after a revert by hand: fixed by that revert
-        closes = [(t, "fixed (reverted)" if why in ("green batch", "red specs pass again") and t >= (rv.get("at") or 0) else why)
-                  for t, why in closes]
+    if rv["state"] == "reverted by hand":   # a pass after a revert by hand: fixed by that revert
+        closes = [(t, "fixed (reverted)" if why in PASSES and t >= (at or 0) else why) for t, why in closes]
+    return closes
+
+
+def finish(r: Row, now: float, usual: Obj, green: Green, *, wait: bool) -> Row:
+    """Add age, open, closed_at, closed_by, late, slow, the two durations and the green run to one red.
+    usual: {bisect_start_s, bisect_run_s}; green: (the first qualifying green batch after the red, its run name);
+    wait: an open red waits for a later full run of its kind."""
+    b, rv, red_at, usual_run = obj(r["bisect"]), obj(r["revert"]), must(r["red_at"]), num(usual.get("bisect_run_s"))
+    end, landed, took = num(b["finished_at"]), num(rv["landed_at"]), num(b["ran_s"])
+    r["age_s"] = age_s = int(now - red_at)
+    closes = _closes(r, b, rv, red_at, green)
+    if green[0] is not None and green[0] > red_at:
+        r["green_at"] = green[0]
     r["closed_at"], r["closed_by"] = closes[0] if closes else (None, None)
-    if not closes and r["age_s"] >= OPEN_DAYS * 86400:
-        r["closed_at"], r["closed_by"] = r["red_at"] + OPEN_DAYS * 86400, "older than %d days" % OPEN_DAYS
-    r["open"] = not closes and r["age_s"] < OPEN_DAYS * 86400 and not r.get("measure")
-    r["case_open"] = r["open"]   # the case rule; summary() may close the red row (newer red) but not its case
-    target = max(LATE_FACTOR * (usual_start or 0), LATE_MIN_S)
-    why = []
-    if r["open"] and r["age_s"] > target:
+    if not closes and age_s >= OPEN_DAYS * 86400:
+        r["closed_at"], r["closed_by"] = red_at + OPEN_DAYS * 86400, "older than %d days" % OPEN_DAYS
+    r["open"] = r["case_open"] = is_open = not closes and age_s < OPEN_DAYS * 86400 and not r.get("measure")   # the case rule; summary() may close the red row (newer red) but not its case
+    target, why = max(LATE_FACTOR * (num(usual.get("bisect_start_s")) or 0), LATE_MIN_S), list[str]()
+    if is_open and age_s > target and not r["owners_all"]:   # every failure owned: a person has it
         if b["state"] in ("queued", "none") or (b["state"] is None and r.get("line") == T("{web}")):
             why.append("no bisect after %d m" % (target // 60))
-        if r.get("owner_known") and not r.get("owner") and (rv or {}).get("state") not in ("in gate", "queued"):
+        if r["owner_known"] and not r["owner"] and rv["state"] not in ("in gate", "queued"):
             why.append("no owner")
-    if r.get("owners_all"):      # every failure has an owner: a person has it, so it is not late (rule R133)
-        why = []
     r["late"], r["late_why"] = bool(why), " · ".join(why) or None
-    r["slow"] = bool(b["state"] == "running" and usual_run and b["ran_s"] and b["ran_s"] > SLOW_FACTOR * usual_run)
-    r["usual_bisect_s"] = _i(usual_run)
-    r["to_culprit_s"] = _i(b["finished_at"] - r["red_at"]) if b.get("outcome") == "culprit" and b.get("finished_at") else None
-    r["to_revert_s"] = _i(rv["landed_at"] - r["red_at"]) if rv and rv.get("landed_at") else None
-    if r["to_revert_s"] is not None and r["to_revert_s"] < 0:   # the revert of this culprit landed before this red
+    r["slow"] = bool(b["state"] == "running" and usual_run and took and took > SLOW_FACTOR * usual_run)
+    r["usual_bisect_s"] = int(usual_run) if usual_run is not None else None
+    r["to_culprit_s"] = int(end - red_at) if b["outcome"] == "culprit" and end else None
+    r["to_revert_s"] = to_revert = int(landed - red_at) if landed else None
+    if to_revert is not None and to_revert < 0:   # the revert of this culprit landed before this red
         r["to_revert_s"], r["revert_before_red"] = None, True
+    if green[1]:
+        r["green_run"] = green[1]
+    if wait and is_open:
+        r["coverage_wait"] = COVERAGE_WAIT
     return r
 
 
 NO_BISECT_NAMES = re.compile(r"^(full-run-|full-marker-)")
 
 
-def owner_fields(owners, run):
+def owner_fields(owners: object, run: object) -> Row:
     """Watcher table (latest red run only) -> owner, owner_known, owners_all for one red."""
-    known = bool(owners and str(owners.get("run")) == str(run))
-    if not known:
+    table = obj(owners)
+    if not (table and str(table.get("run")) == str(run)):
         return {"owner": None, "owner_known": False, "owners_all": False, "owner_jobs": None}
-    return {"owner": ", ".join(owners.get("owners") or []) or None, "owner_known": True,
-            "owners_all": bool(owners.get("signatures")) and owners.get("owned") == owners.get("signatures"),
-            "owner_jobs": owners.get("jobs")}
+    return {"owner": ", ".join(str(o) for o in items(table.get("owners"))) or None, "owner_known": True,
+            "owners_all": bool(table.get("signatures")) and table.get("owned") == table.get("signatures"), "owner_jobs": raw(table.get("jobs"))}
 
 
-# ---------------- Web (land tool files, read locally on linuxbox by web_remote.py) ----------------
-def _web_revert(red, hand=None):
+# ---------------- local (land tool files, read locally on the home host by web_remote.py) ----------------
+def _web_revert(red: Obj, hand: object = None) -> Row:
     """revert state from batch-state reverts[] and the auto-revert ledger; no record -> 'none' once the bisect is done.
     hand: a revert by hand on main of a commit in the culprit's landing (server.web_hand_reverts)."""
-    led = sorted(red.get("ledger") or [], key=lambda x: x.get("time") or 0)
-    landed = [x for x in led if x["kind"] == "landed"]
-    if landed:
-        x = landed[-1]
-        return {"state": "landed", "ref": (x.get("revert") or "")[:8] or None, "at": x["time"], "landed_at": x["time"]}
-    if hand:   # rule R105: it does not close the red; its red specs must pass again first
-        return {"state": "reverted by hand", "ref": hand["sha"][:10], "of": hand.get("of"), "at": hand["at"], "landed_at": hand["at"]}
-    outs = [x.get("outcome") for x in red.get("reverts") or []]
-    if any(o in ("fixed-forward",) for o in outs) or any(x["kind"] == "fixed-forward" for x in led):
-        t = max([x["time"] for x in led if x["kind"] == "fixed-forward"] or [None], key=lambda v: v or 0)
-        return {"state": "already green", "ref": None, "at": t, "landed_at": t}   # the land tool stood the revert down
-    if any(o == "fix-on-top" for o in outs):   # the old kind for a revert conflict; revert-only (rule R080/R099)
-        return {"state": "refused", "why": "revert conflict", "ref": None, "at": None, "landed_at": None}
-    prep = [x for x in led if x["kind"] in ("prepared", "revert-attempt")]
-    esc = [x for x in led if x["kind"] == "escalated"]
-    if (prep or any(o in ("prepared", "already prepared") for o in outs)) and not (esc and prep and esc[-1]["time"] > prep[-1]["time"]):
-        return {"state": "opened", "ref": (prep[-1].get("revert") or "")[:8] or None if prep else None,
-                "at": prep[-1]["time"] if prep else None, "landed_at": None}
+    led, by_hand = sorted(objs(red.get("ledger")), key=lambda x: num(x.get("time")) or 0), obj(hand)
+    by = {kind: [x for x in led if x["kind"] == kind] for kind in ("landed", "fixed-forward", "escalated")}
+    outs = [x.get("outcome") for x in objs(red.get("reverts"))]
+    if by["landed"]:
+        return revert_state("landed", str(by["landed"][-1].get("revert") or "")[:8] or None, num(by["landed"][-1]["time"]), num(by["landed"][-1]["time"]))
+    if by_hand:   # it does not close the red; its red specs must pass again first
+        return revert_state("reverted by hand", str(by_hand["sha"])[:10], num(by_hand["at"]), num(by_hand["at"]), of=raw(by_hand.get("of")))
+    if "fixed-forward" in outs or by["fixed-forward"]:
+        t = max([num(x["time"]) for x in by["fixed-forward"]] or [None], key=lambda v: v or 0)
+        return revert_state("already green", None, t, t)   # the land tool stood the revert down
+    if "fix-on-top" in outs:   # the old kind for a revert conflict; revert-only
+        return revert_state("refused", why="revert conflict")
+    prep, esc = [x for x in led if x["kind"] in ("prepared", "revert-attempt")], by["escalated"]
+    if (prep or any(o in ("prepared", "already prepared") for o in outs)) and not (
+            esc and prep and (num(esc[-1]["time"]) or 0) > (num(prep[-1]["time"]) or 0)):
+        return revert_state("opened", str(prep[-1].get("revert") or "")[:8] or None, num(prep[-1]["time"])) if prep else revert_state("opened")
     if esc or any(o in ("escalated", "already escalated") for o in outs):
-        return {"state": "refused", "why": stop_why(esc[-1].get("reason") if esc else None), "reason": esc[-1].get("reason") if esc else None,
-                "ref": None, "at": esc[-1]["time"] if esc else None, "landed_at": None}
-    if any(o == "error" for o in outs):
-        return {"state": "refused", "why": "revert error", "ref": None, "at": None, "landed_at": None}
-    return {"state": "none", "ref": None, "at": None, "landed_at": None}
+        reason = esc[-1].get("reason") if esc else None
+        return revert_state("refused", None, num(esc[-1]["time"]) if esc else None, why=stop_why(reason), reason=raw(reason))
+    return revert_state("refused", why="revert error") if "error" in outs else revert_state("none")
 
 
-def stop_why(reason):
+def stop_why(reason: object) -> str:
     """The land tool's escalation reason -> plain words: "revert conflict in a/b/c.json" -> "conflict in c.json"."""
-    m = re.match(r"revert conflict in (\S+)", reason or "")
+    m = re.match(r"revert conflict in (\S+)", str(reason or ""))
     if m:
         return "conflict in " + m.group(1).rsplit("/", 1)[-1]
     return str(reason)[:80] if reason else "a person decides"
 
 
-def _culprit_web(red):
+def _culprit_web(red: Obj) -> Optional[Row]:
     """The bisect summary "culprit job J SHA S (title) for ...; job J2 SHA S2 (...)" -> the first culprit, its title, and
     how many more it named."""
-    s = red.get("summary") or ""
+    s = str(red.get("summary") or "")
     m = re.search(r"culprit job (\S+) SHA ([0-9a-f]{7,40})(?: \(([^)]*)\))?", s)
     if m:
         return {"sha": m.group(2)[:8], "pr": None, "job": m.group(1), "title": m.group(3),
                 "more": max(0, len(re.findall(r"\bSHA [0-9a-f]{7,40}", s)) - 1)}
-    for x in red.get("reverts") or []:
-        if x.get("culprit"):
-            return {"sha": x["culprit"][:8], "pr": None, "job": None}
-    return None
+    return next(({"sha": str(x["culprit"])[:8], "pr": None, "job": None} for x in objs(red.get("reverts")) if x.get("culprit")), None)
 
 
-def retired_lanes(data, now):
-    """Web lanes no longer in use: no batch of the lane in the last LANE_LIVE_S and not in the tool's lane list.
+def retired_lanes(data: Obj, now: float) -> set[str]:
+    """Local lanes no longer in use: no batch of the lane in the last LANE_LIVE_S and not in the tool's lane list.
     No lane data (older web_remote, read error) -> no lane is retired."""
-    last = data.get("lane_last")
-    if not last:
-        return set()
-    conf = set(data.get("lanes_config") or [])
-    return {ln for ln, t in last.items() if ln not in conf and now - (t or 0) > LANE_LIVE_S}
+    conf = set(items(data.get("lanes_config")))
+    return {ln for ln, t in obj(data.get("lane_last")).items() if ln not in conf and now - (num(t) or 0) > LANE_LIVE_S}
 
 
-def newer_tip(head, previous, parents):
+def newer_tip(head: object, previous: object, parents: Obj) -> bool:
     """A strict descendant on the landing writer's parent chain."""
     seen = {head}
-    while (head := parents.get(head)) and head not in seen:
+    while isinstance(head, str) and (head := parents.get(head)) and head not in seen:
         if head == previous:
             return True
         seen.add(head)
@@ -249,141 +244,100 @@ WEB_FULL_LANES = {"unit", "core", "full"}
 COVERAGE_WAIT = "no later full run of this kind"
 
 
-def web_requires_full(red):
-    lane, sha = red.get("lane"), red.get("sha") or ""
+def web_requires_full(red: Obj) -> bool:
+    lane, sha = red.get("lane"), str(red.get("sha") or "")
     tip_red = lane == "unit" and re.fullmatch(r"[0-9a-f]{40}", sha) and red["name"] == "tip-" + sha
     return lane in WEB_FULL_LANES and not tip_red
 
 
-def covering_green(candidates, after, failed_head, failed_specs, parents):
-    if not failed_specs:
-        return None, None
-    failed = set(failed_specs)
-    return next(((at, name) for at, head, name, passed in candidates
+def covering_green(candidates: Iterable[Candidate], after: float, failed_head: object, failed: set[object], parents: Obj) -> Green:
+    if not failed:
+        return (None, None)
+    return next(((at, run) for at, head, run, passed in candidates
                  if at > after and failed.issubset(passed) and newer_tip(head, failed_head, parents)), (None, None))
 
 
-def web_first_green(data, red):
-    t, lane = red["time"], red.get("lane")
+def web_first_green(data: Obj, red: Obj) -> Green:
+    t, lane = must(red["time"]), red.get("lane")
     if lane in WEB_FULL_LANES:
-        if not web_requires_full(red):
-            return None, None
-        return covering_green((data.get("full_greens") or {}).get(lane, []), t, red.get("sha"),
-                              red.get("failed_specs"), data.get("landing_parents") or {})
-    for o in data.get("greens") or []:
-        if o[0] > t and o[1] in (lane, "full"):
-            return o[0], None
-    for o in data.get("obs") or []:
-        if o[0] > t and o[2] == "green" and o[1] in (lane, "full"):
-            return o[0], None
-    lg = data.get("last_green") or {}
-    later = [x for x in (lg.get(lane), lg.get("full")) if x and x > t]
+        rows = obj(data.get("full_greens")).get(str(lane)) if web_requires_full(red) else None
+        greens = ((num(at) or 0, head, raw(run), items(passed)) for at, head, run, passed in map(items, items(rows)))
+        return covering_green(greens, t, red.get("sha"), set(items(red.get("failed_specs"))), obj(data.get("landing_parents")))
+    for o in [*map(items, items(data.get("greens"))), *(o for o in map(items, items(data.get("obs"))) if o[2] == "green")]:
+        at = num(o[0])
+        if at is not None and at > t and o[1] in (lane, "full"):
+            return at, None
+    lg = obj(data.get("last_green"))
+    later = [x for x in (num(lg.get(lane)) if isinstance(lane, str) else None, num(lg.get("full"))) if x and x > t]
     return (min(later), None) if later else (None, None)
 
 
-def web_passed_at(red):
+def web_passed_at(red: Obj) -> Optional[float]:
     """web_remote spec_pass {spec: first later green time} -> the time all red specs passed again, or None.
     red_specs: the count of red specs (spec_pass lists only those that passed)."""
-    sp, n = red.get("spec_pass"), red.get("red_specs")
-    if not isinstance(sp, dict) or not n or len(sp) < n or not all(sp.values()):
-        return None
-    return max(sp.values())
+    n, times = num(red.get("red_specs")), [num(v) for v in obj(red.get("spec_pass")).values()]
+    passed = [t for t in times if t]
+    return max(passed) if n and len(times) >= n and len(passed) == len(times) else None
 
 
-def app_green_batches(kits, parse):
-    return sorted((parse(k["red_at"]), k["head"], k["run"], set(k["full_passed"]))
-                  for k in kits if k.get("verdict") == "green" and k.get("red_at") and k.get("head")
-                  and k.get("full_passed"))
-
-
-def app_first_green(candidates, red, parse, parents, after=0):
-    failures = {row[0] for row in red.get("failures") or []}
-    at = _ts(red.get("red_at"), parse)
-    if at is None or len(failures) != red.get("specs"):
-        return None, None
-    return covering_green(candidates, max(at, after), red.get("head"), failures, parents or {})
-
-
-def tip_greens(proof, sha):
-    """one tip job's tip-result.json (land.zsh --tip-proof, run by tip_job.py) -> the spec names it shows green,
+def tip_greens(proof: object, sha: object) -> set[str]:
+    """one tip job's tip-result.json -> the spec names it shows green,
     in the batch result names: fault:N (faults.cases status pass), formal:NAME (models status green), boot:boot-smoke.
     A tip gate runs only its selection, so a spec it did not run is not green. Wrong sha -> nothing."""
-    if not isinstance(proof, dict) or proof.get("sha") != sha:
+    tip = obj(proof)
+    if not tip or tip.get("sha") != sha:
         return set()
-    out = set()
-    f = proof.get("faults")
-    if isinstance(f, dict) and f.get("sha") in (None, sha):
-        out |= {"fault:%s" % c["id"] for c in f.get("cases") or [] if isinstance(c, dict) and c.get("status") == "pass" and c.get("id") is not None}
-    m = proof.get("models")
-    if isinstance(m, dict):
-        out |= {"formal:" + k for k, v in m.items() if isinstance(v, dict) and v.get("status") == "green"}
-    if isinstance(proof.get("boot_smoke"), dict) and proof["boot_smoke"].get("passed") is True:
+    f = obj(tip.get("faults"))
+    out: set[str] = {"fault:%s" % (c["id"],) for c in objs(f.get("cases")) if c.get("status") == "pass" and c.get("id") is not None
+                     } if isinstance(tip.get("faults"), dict) and f.get("sha") in (None, sha) else set()
+    out |= {"formal:" + k for k, v in obj(tip.get("models")).items() if obj(v).get("status") == "green"}
+    if obj(tip.get("boot_smoke")).get("passed") is True:
         out.add("boot:boot-smoke")
     return out
 
 
-def merge_tip_passes(data, tips):
+def merge_tip_passes(data: Obj, tips: Iterable[tuple[float, str, set[str]]]) -> None:
     """tips: [(time, sha, {green spec names})] from the tool's tip jobs -> each red's spec_pass gets the first tip after the
     red where a red spec is green (if earlier than its batch pass); spec_src names the record ("tip <sha8>" or "batch")."""
-    tips = sorted(tips)
-    for red in data.get("reds") or []:
-        names = red.get("red_spec_names")
+    ordered = sorted(tips)
+    for red in objs(data.get("reds")):
+        names = items(red.get("red_spec_names"))
         if not names:
             continue
-        sp = red.get("spec_pass") if isinstance(red.get("spec_pass"), dict) else {}
-        src = {s: "batch" for s in sp}
-        for t, sha, greens in tips:
-            if t <= red["time"]:
+        sp: dict[str, Json] = {k: raw(v) for k, v in obj(red.get("spec_pass")).items()}
+        src: dict[str, Json] = {s: "batch" for s in sp}
+        for t, sha, greens in ordered:
+            if t <= must(red["time"]):
                 continue
-            for s in names:
-                if s in greens and (s not in sp or t < sp[s]):
+            for s in map(str, names):
+                if s in greens and (s not in sp or t < (num(sp[s]) or 0)):
                     sp[s], src[s] = t, "tip " + sha[:8]
-        red["spec_pass"], red["spec_src"] = sp, src
+        cast("dict[str, object]", red).update(spec_pass=sp, spec_src=src)
 
 
-def web_reds(data, now):
+def web_reds(data: Obj, now: float) -> list[Row]:
     """web_remote.py answer -> reds (oldest first)."""
-    u = data.get("usual") or {}
-    owners = data.get("owners")
-    out = []
-    blanes = set(data.get("bisect_lanes") or [])
-    retired = retired_lanes(data, now)
-    for red in data.get("reds") or []:
-        st = red.get("bisect")
-        if st == "done" or red.get("finished") or red.get("outcome"):   # an outcome means the bisect ended
-            state = "done"
-        elif st == "running" or red.get("started"):
-            state = "running"
-        elif red.get("queued"):
-            state = "queued"
-        else:
-            state = "none"
-        fails = red.get("failures")
-        measure = bool(NO_BISECT_NAMES.match(red["name"])) or (bool(blanes) and red.get("lane") not in blanes)
-        r = {"line": T("{web}"), "batch": red["name"], "head": (red.get("sha") or "")[:8], "lane": red.get("lane"),
-             "red_at": red["time"], "specs": red.get("specs") if red.get("specs") is not None else (len(fails) if fails else None),
-             "failures": fails, "measure": measure,
-             "bisect": {"state": state, "outcome": red.get("outcome"), "summary": red.get("summary") or None,
-                        "started_at": red.get("started"), "finished_at": red.get("finished"),
-                        "window": red.get("window") or None, "left": None},
-             "culprit": _culprit_web(red),
-             "revert": _web_revert(red, (data.get("hand_reverts") or {}).get(((_culprit_web(red) or {}).get("sha") or "")[:8]))
-             if state == "done" else {"state": "none", "ref": None, "at": None, "landed_at": None},
-             "not_code": web_not_code(red),
-             "unconfirmed": unconfirmed(red.get("outcome")) if state == "done" else None}
-        r.update(owner_fields(owners, red["name"]))
-        if measure:
-            r["bisect"]["state"] = "by design"
-        requires_full = web_requires_full(red)
-        r["passed_at"] = None if requires_full else web_passed_at(red)
-        if r["passed_at"] and red.get("spec_src"):   # which records showed the red specs green
-            r["passed_from"] = sorted(set(red["spec_src"].values()))
-        green_at, green_run = web_first_green(data, red)
-        r = finish(r, now, u.get("bisect_start_s"), u.get("bisect_run_s"), green_at)
-        if green_run:
-            r["green_run"] = green_run
-        if requires_full and r["open"]:
-            r["coverage_wait"] = COVERAGE_WAIT
+    out: list[Row] = []
+    blanes, retired = set(items(data.get("bisect_lanes"))), retired_lanes(data, now)
+    for red in objs(data.get("reds")):
+        st, fails, culprit, specs = red.get("bisect"), red.get("failures"), _culprit_web(red), red.get("specs")
+        state = ("done" if st == "done" or red.get("finished") or red.get("outcome")   # an outcome means the bisect ended
+                 else "running" if st == "running" or red.get("started") else "queued" if red.get("queued") else "none")
+        measure = bool(NO_BISECT_NAMES.match(str(red["name"]))) or (bool(blanes) and red.get("lane") not in blanes)
+        requires_full, shown = web_requires_full(red), "by design" if measure else state
+        passed = None if requires_full else web_passed_at(red)
+        hand = obj(data.get("hand_reverts")).get(str(obj(culprit).get("sha", ""))[:8])
+        r: Row = {"line": T("{web}"), "batch": raw(red["name"]), "head": str(red.get("sha") or "")[:8], "lane": raw(red.get("lane")),
+                  "red_at": raw(red["time"]), "specs": raw(specs if specs is not None else (len(items(fails)) if fails else None)),
+                  "failures": raw(fails), "measure": measure, "passed_at": passed, **owner_fields(data.get("owners"), red["name"]),
+                  "bisect": {"state": shown, "outcome": raw(red.get("outcome")), "summary": raw(red.get("summary") or None),
+                             "started_at": raw(red.get("started")), "finished_at": raw(red.get("finished")), "window": raw(red.get("window") or None),
+                             "left": None, "ran_s": ran_s(now, shown, num(red.get("started")), num(red.get("finished")))},
+                  "culprit": culprit, "revert": _web_revert(red, hand) if state == "done" else revert_state("none"),
+                  "not_code": web_not_code(red), "unconfirmed": unconfirmed(red.get("outcome")) if state == "done" else None}
+        if passed and red.get("spec_src"):   # which records showed the red specs green
+            r["passed_from"] = [*sorted({str(v) for v in obj(red["spec_src"]).values()})]
+        r = finish(r, now, obj(data.get("usual")), web_first_green(data, red), wait=requires_full)
         if r["lane"] in retired:
             r["lane_retired"] = True
             if r["open"]:
@@ -393,199 +347,169 @@ def web_reds(data, now):
     return out
 
 
-# ---------------- App (ci-kit check runs on the batch run, revert PR, land ledger) ----------------
-def _json(s):
+# ---------------- ledger (external check runs on the batch run, revert PR, land ledger) ----------------
+def _json(s: object) -> object:
     try:
-        return json.loads(s or "")
+        return cast(object, json.loads(s if isinstance(s, str) else ""))
     except ValueError:
         return None
 
 
-def kit_from_checks(run_id, checks):
-    """GitHub check runs of one batch run (jobs and ci-kit/* checks) -> kit facts for that run.
+def _strs(value: object, width: int, keep: int) -> list[Json]:
+    return list[Json](str(x)[:width] for x in items(value))[:keep]
+
+
+def _verdict(rid: str, mine: list[Obj], v: Optional[Obj], b: Optional[Obj], k: Row) -> Obj:
+    """The verdict, its time and (a full green) the passed specs of one batch run into k -> the verdict text."""
+    if v and v.get("status") == "completed":
+        summary = obj(_json(v.get("summary")) if str(v.get("summary") or "").startswith("{") else None)
+        k["verdict"] = raw(summary.get("verdict") or {"success": "green", "failure": "red", "neutral": "flaky"}.get(str(v.get("conclusion"))))
+        k["red_at"], t = raw(v.get("completed_at")), _json(v.get("text"))     # the time of the verdict (red or not)
+        text_ = obj(t)
+        if k["verdict"] == "green":
+            full = summary.get("kind") == "full" and summary.get("lane") == "batch" and str(text_.get("run")) == rid and isinstance(t, dict)
+            k["full_passed"] = [*kit_passed_specs(rid, mine)] if full else []
+        return text_
+    # a later batch run on the same head replaces the verdict check; the bisect check of this run keeps a
+    # copy of this run's verdict (its text "verdict"). The time is then the bisect check's start (seconds later).
+    bv = obj(_json(b.get("text"))).get("verdict") if b else None
+    copy = obj(bv)
+    if b and isinstance(bv, dict) and str(copy.get("run")) == rid and copy.get("verdict"):
+        k["verdict"], k["red_at"], k["verdict_from"] = raw(copy["verdict"]), raw(b.get("started_at")), "ci-kit/bisect/batch"
+        return copy
+    return obj(None)
+
+
+def _for_run(text: object, rid: str) -> bool:
+    run = obj(payload := _json(text)).get("run")
+    return not isinstance(payload, dict) or run is None or str(run) == rid
+
+
+def kit_from_checks(run_id: object, checks: Sequence[Obj]) -> Row:
+    """GitHub check runs of one batch run (jobs and external checks) -> kit facts for that run.
 
     checks: [{name, status, conclusion, started_at, completed_at, summary, text, details_url}] (output fields flat).
     """
     rid = str(run_id)
-    mine = [c for c in checks if rid in (c.get("details_url") or "") or rid in (c.get("summary") or "")
-            or rid in (c.get("text") or "")]
-    by = {}
+    mine = [c for c in checks if any(rid in str(c.get(f) or "") for f in ("details_url", "summary", "text"))]
+    by: dict[object, Obj] = {}
     for c in mine:
         by.setdefault(c["name"], c)
-    k = {"run": rid, "verdict": None, "red_at": None, "specs": None, "reason": None,
-         "bisect_job": None, "bisect": None, "revert_job": None}
-    verdicts = (c for c in mine if c["name"] == "ci-kit/verdict/batch")
-    v = next((c for c in verdicts if not isinstance(payload := _json(c.get("text")), dict)
-              or payload.get("run") is None or str(payload["run"]) == rid), None)
-    t = None
-    if not (v and v.get("status") == "completed"):
-        # a later batch run on the same head replaces the verdict check; the bisect check of this run keeps a
-        # copy of this run's verdict (its text "verdict"). The time is then the bisect check's start (seconds later).
-        b0 = by.get("ci-kit/bisect/batch")
-        bv = (_json((b0 or {}).get("text")) or {}).get("verdict") if b0 else None
-        if isinstance(bv, dict) and str(bv.get("run")) == rid and bv.get("verdict"):
-            k["verdict"], k["red_at"], k["verdict_from"] = bv["verdict"], b0.get("started_at"), "ci-kit/bisect/batch"
-            t = bv
-    if v and v.get("status") == "completed":
-        summary = (_json(v.get("summary")) or {}) if (v.get("summary") or "").startswith("{") else {}
-        k["verdict"] = summary.get("verdict") or {"success": "green", "failure": "red", "neutral": "flaky"}.get(v.get("conclusion"))
-        k["red_at"] = v.get("completed_at")      # the time of the verdict (red or not)
-        t = _json(v.get("text"))
-        if k["verdict"] == "green":
-            k["full_passed"] = []
-            if (summary.get("kind") == "full" and summary.get("lane") == "batch"
-                    and isinstance(t, dict) and str(t.get("run")) == rid):
-                k["full_passed"] = kit_passed_specs(rid, mine)
-    if k["verdict"]:
-        if isinstance(t, dict) and isinstance(t.get("redSpecs"), list):
-            k["specs"], k["reason"] = len(t["redSpecs"]), t.get("reason")
-            fl = t.get("failures") if isinstance(t.get("failures"), dict) else {}
-            k["failures"] = [[sp, [str(x)[:140] for x in ((fl.get(sp) or {}).get("tests") or [])][:3],
-                              len((fl.get(sp) or {}).get("tests") or [])] for sp in t["redSpecs"][:8]]
-            k["flaky_specs"] = [str(x)[:100] for x in (t.get("flakySpecs") or [])][:8]
-            k["infra_classes"] = [str(x)[:40] for x in (t.get("infraClasses") or [])][:4]
-            k["infra_n"] = len(t.get("infrastructure") or []) if isinstance(t.get("infrastructure"), list) else 0
-            k["hosts"] = [str(x)[:60] for x in (t.get("hosts") or [])][:12]   # native-only reds
-        elif v:
-            m = re.search(r'"redSpecs":\[(.*?)\]', v.get("text") or "")
-            if m:
-                k["specs"] = len(re.findall(r'"[^"]+"', m.group(1)))
+    k: Row = {"run": rid, "verdict": None, "red_at": None, "specs": None, "reason": None, "bisect_job": None, "bisect": None, "revert_job": None}
+    v = next((c for c in mine if c["name"] == "ci-kit/verdict/batch" and _for_run(c.get("text"), rid)), None)
+    b, rv = by.get("ci-kit/bisect/batch"), by.get("ci-kit/revert/batch")
+    t = _verdict(rid, mine, v, b, k)
+    specs, fl, infra = items(t.get("redSpecs")), obj(t.get("failures")), t.get("infrastructure")
+    n = len(items(infra))
+    if k["verdict"] and isinstance(t.get("redSpecs"), list):
+        failures: list[Json] = [[raw(sp), _strs(ts, 140, 3), len(ts)] for sp in specs[:8]
+                                for ts in [items(obj(fl.get(sp)).get("tests")) if isinstance(sp, str) else []]]
+        k.update(specs=len(specs), reason=raw(t.get("reason")), failures=failures, flaky_specs=_strs(t.get("flakySpecs"), 100, 8),
+                 infra_classes=_strs(t.get("infraClasses"), 40, 4), infra_n=n if isinstance(infra, list) else 0, hosts=_strs(t.get("hosts"), 60, 12))   # native-only reds
+    elif k["verdict"] and v and (m := re.search(r'"redSpecs":\[(.*?)\]', str(v.get("text") or ""))):
+        k["specs"] = len(re.findall(r'"[^"]+"', m.group(1)))
     for name, key in (("bisect", "bisect_job"), ("revert", "revert_job")):
-        j = by.get(name)
-        if j:
-            k[key] = {"status": j.get("status"), "conclusion": j.get("conclusion"),
-                      "started_at": j.get("started_at"), "completed_at": j.get("completed_at")}
-    b = by.get("ci-kit/bisect/batch")
+        if by.get(name):
+            k[key] = {f: raw(by[name].get(f)) for f in ("status", "conclusion", "started_at", "completed_at")}
     if b:
-        s = _json(b.get("summary")) or {}
-        k["bisect"] = {"status": s.get("status"), "culprits": [c[:8] for c in s.get("culprits") or []],
-                       "title": b.get("title"), "completed_at": b.get("completed_at"), "probes": s.get("probes")}
-        bt = _json(b.get("text"))
-        cl = ((bt or {}).get("culprits") or {}) if isinstance(bt, dict) else {}
-        if isinstance(cl, dict):
-            k["bisect"]["who"] = [{"sha": str(c.get("sha") or "")[:8], "pr": c.get("pr"), "job": c.get("job")}
-                                  for c in (cl.get("culprits") or []) if isinstance(c, dict)][:3]
-    rv = by.get("ci-kit/revert/batch")
+        s, cl = obj(_json(b.get("summary"))), obj(_json(b.get("text"))).get("culprits")
+        bisect: Row = {"status": raw(s.get("status")), "culprits": [str(c)[:8] for c in items(s.get("culprits"))],
+                       "title": raw(b.get("title")), "completed_at": raw(b.get("completed_at")), "probes": raw(s.get("probes"))}
+        who: list[Json] = [{"sha": str(c.get("sha") or "")[:8], "pr": raw(c.get("pr")), "job": raw(c.get("job"))} for c in objs(obj(cl).get("culprits"))]
+        k["bisect"] = {**bisect, "who": who[:3]} if not cl or isinstance(cl, dict) else bisect
     if rv:
-        s = _json(rv.get("summary")) or {}
-        k["revert_check"] = {"completed_at": rv.get("completed_at"), "title": rv.get("title"),
-                             "outcomes": [{"culprit": str(o.get("culprit") or "")[:8], "action": o.get("action"), "code": o.get("code"),
-                                           "pr": o.get("pr"), "url": o.get("url")} for o in (s.get("outcomes") or []) if isinstance(o, dict)][:3]}
+        outcomes: list[Json] = [{"culprit": str(o.get("culprit") or "")[:8], "action": raw(o.get("action")), "code": raw(o.get("code")),
+                                 "pr": raw(o.get("pr")), "url": raw(o.get("url"))} for o in objs(obj(_json(rv.get("summary"))).get("outcomes"))]
+        k["revert_check"] = {"completed_at": raw(rv.get("completed_at")), "title": raw(rv.get("title")), "outcomes": outcomes[:3]}
     return k
 
 
-def _ts(s, parse):
+def _ts(s: object, parse: Parse) -> Optional[float]:
     return parse(s) if s else None
 
 
-def kit_passed_specs(run, checks):
+def kit_passed_specs(run: str, checks: Iterable[Obj]) -> list[str]:
     """Passing specs from the most recent published attempt of each shard of this run."""
-    parts = {}
+    parts: dict[str, tuple[int, list[object]]] = {}
     for check in checks:
-        if not check["name"].startswith("ci-kit/shard/batch/") or check.get("status") != "completed":
+        if not str(check["name"]).startswith("ci-kit/shard/batch/") or check.get("status") != "completed":
             continue
         info = _json(check.get("summary"))
-        if not isinstance(info, dict) or str(info.get("run")) != run or info.get("lane") != "batch":
-            continue
-        part, attempt = info.get("part"), info.get("attempt", 1)
-        if isinstance(part, str) and type(attempt) is int and (part not in parts or attempt > parts[part][0]):
-            parts[part] = attempt, _json(check.get("text"))
-    return sorted({row[0] for _, rows in parts.values() if isinstance(rows, list)
-                   for row in rows if isinstance(row, list) and len(row) >= 2
-                   and isinstance(row[0], str) and row[1] == "passed"})
+        part, attempt, at = obj(info).get("part"), obj(info).get("attempt", 1), obj(info)
+        if (isinstance(info, dict) and str(at.get("run")) == run and at.get("lane") == "batch" and isinstance(part, str)
+                and type(attempt) is int and (part not in parts or attempt > parts[part][0])):
+            rows = _json(check.get("text"))
+            parts[part] = attempt, [r for r in items(rows) if isinstance(rows, list)]
+    return sorted({row[0] for _, rows in parts.values() for r in rows for row in [items(r)]
+                   if isinstance(r, list) and len(row) >= 2 and isinstance(row[0], str) and row[1] == "passed"})
 
 
-def app_reds(kits, revert_prs, ledger_reverts, land, now, parse, merge_pr=None, owners=None, parents=None):
+def app_green_batches(kits: Iterable[Obj], parse: Parse) -> list[Candidate]:
+    return sorted((must(parse(k["red_at"])), k["head"], raw(k["run"]), set(items(k["full_passed"])))
+                  for k in kits if k.get("verdict") == "green" and k.get("red_at") and k.get("head") and k.get("full_passed"))
+
+
+def app_first_green(candidates: Sequence[Candidate], red: Obj, parse: Parse, parents: Optional[Obj], after: float = 0) -> Green:
+    failures, at = {items(row)[0] for row in items(red.get("failures"))}, _ts(red.get("red_at"), parse)
+    if at is None or len(failures) != red.get("specs"):
+        return (None, None)
+    return covering_green(candidates, max(at, after), red.get("head"), failures, parents or {})
+
+
+def app_reds(kits: Mapping[str, object], revert_prs: Mapping[object, object], ledger_reverts: Mapping[object, object],
+             land: object, now: float, parse: Parse, merge_pr: Optional[Mapping[object, object]] = None,
+             owners: object = None, parents: Optional[Obj] = None) -> tuple[list[Row], Row]:
     """kits: {run id: kit_from_checks(...)} (with "head"); revert_prs: {culprit sha8: GitHub PR or None};
     ledger_reverts: {pr: ledger row}; land: the page's land object (active / queued PR numbers); parse: ISO -> ts."""
-    act = {p["pr"] for p in (land or {}).get("active") or []}
-    que = {p["pr"] for p in (land or {}).get("queued") or []}
-    runs = sorted(kits.values(), key=lambda k: _ts(k.get("red_at"), parse) or 0)
-    greens = app_green_batches(runs, parse)
-    starts, durs = [], []
+    runs = sorted(map(obj, kits.values()), key=lambda k: _ts(k.get("red_at"), parse) or 0)
+    greens, starts, durs, out = app_green_batches(runs, parse), list[float](), list[float](), list[Row]()
+    gate, queue = {p["pr"] for p in objs(obj(land).get("active"))}, {p["pr"] for p in objs(obj(land).get("queued"))}
     for k in runs:
-        bj = k.get("bisect_job") or {}
+        bj = obj(k.get("bisect_job"))
         s, e = _ts(bj.get("started_at"), parse), _ts(bj.get("completed_at"), parse)
         if k["verdict"] == "red" and s and k.get("red_at"):
-            starts.append(max(0, s - _ts(k["red_at"], parse)))
+            starts.append(max(0, s - must(_ts(k["red_at"], parse))))
         if bj.get("conclusion") == "success" and s and e:
             durs.append(e - s)
-    med = lambda v: sorted(v)[len(v) // 2] if v else None
-    usual_start, usual_run = med(starts), med(durs)
-    out = []
-    for k in runs:
-        if k["verdict"] != "red" or not k.get("red_at"):
-            continue
-        red_at = _ts(k["red_at"], parse)
-        bj, bc = k.get("bisect_job"), k.get("bisect")
-        if bc and bc.get("status") == "done":
-            state = "done"
-        elif bj and bj.get("status") == "in_progress":
-            state = "running"
-        elif bj and bj.get("status") in ("queued", "waiting", "pending"):
-            state = "queued"
-        elif bj and bj.get("status") == "completed":
-            state = "done" if bj.get("conclusion") == "success" else "none"
-        else:
-            state = None                                   # no data yet
-        culprits = (bc or {}).get("culprits") or []
-        outcome = None
-        if state == "done":
-            outcome = "culprit" if culprits else ((bc or {}).get("title") or "no culprit")
-        culprit = {"sha": culprits[0], "pr": (merge_pr or {}).get(culprits[0]), "job": None, "more": len(culprits) - 1} if culprits else None
-        rv = {"state": "none" if state == "done" else None, "ref": None, "at": None, "landed_at": None}
-        pr = revert_prs.get(culprits[0]) if culprits else None
-        if pr:
-            m = re.search(r"undo #(\d+)", pr.get("title") or "")
-            if m and culprit:
+    usual: Row = {"bisect_start_s": sorted(starts)[len(starts) // 2] if starts else None, "bisect_run_s": sorted(durs)[len(durs) // 2] if durs else None}
+    for k in (k for k in runs if k["verdict"] == "red" and k.get("red_at")):
+        bj, bc = obj(k.get("bisect_job")), obj(k.get("bisect"))
+        job, culprits = bj.get("status"), items(bc.get("culprits"))
+        state = ("done" if bc.get("status") == "done" else "running" if job == "in_progress"
+                 else "queued" if job in ("queued", "waiting", "pending")
+                 else ("done" if bj.get("conclusion") == "success" else "none") if job == "completed" else None)
+        outcome = ("culprit" if culprits else bc.get("title") or "no culprit") if state == "done" else None
+        culprit: Optional[Row] = {"sha": raw(culprits[0]), "pr": raw((merge_pr or {}).get(culprits[0])), "job": None,
+                                  "more": len(culprits) - 1} if culprits else None
+        pr = obj(revert_prs.get(culprits[0]) if culprits else None)
+        rv = revert_state("none" if (culprits[0] in revert_prs if culprits else state == "done") else None)
+        if pr and culprit is not None:
+            if m := re.search(r"undo #(\d+)", str(pr.get("title") or "")):
                 culprit["pr"] = int(m.group(1))
-            n, led = pr["number"], ledger_reverts.get(pr["number"]) or {}
-            landed = pr.get("merged_at") or led.get("mergedAt")
-            if landed:
-                rv = {"state": "landed", "at": _ts(pr.get("created_at"), parse), "landed_at": _ts(landed, parse)}
-            elif n in act:
-                rv = {"state": "in gate", "at": _ts(pr.get("created_at"), parse), "landed_at": None}
-            elif n in que:
-                rv = {"state": "queued", "at": _ts(pr.get("created_at"), parse), "landed_at": None}
-            elif pr.get("state") == "closed" or led.get("outcome") == "not-landed":
-                rv = {"state": "refused", "why": "gate red" if led.get("outcome") == "not-landed" else "PR closed",
-                      "at": _ts(pr.get("created_at"), parse), "landed_at": None}
-            else:
-                rv = {"state": "opened", "at": _ts(pr.get("created_at"), parse), "landed_at": None}
-            rv["ref"] = "#%d" % n
-        elif culprits and culprits[0] in revert_prs:          # looked up: no revert PR for this culprit
-            rv = {"state": "none", "ref": None, "at": None, "landed_at": None}
-        elif culprits:
-            rv = {"state": None, "ref": None, "at": None, "landed_at": None}
-        r = {"line": T("{app}"), "batch": "batch run " + k["run"], "head": (k.get("head") or "")[:8], "lane": "batch",
-             "red_at": red_at, "specs": k.get("specs"), "failures": k.get("failures"),
-             "bisect": {"state": state, "outcome": outcome, "summary": (bc or {}).get("title"),
-                        "started_at": _ts((bj or {}).get("started_at"), parse),
-                        "finished_at": _ts((bc or {}).get("completed_at") or ((bj or {}).get("completed_at") if state == "done" else None), parse),
-                        "window": None, "left": None},
-             "culprit": culprit, "revert": rv, "run": k["run"], "not_code": kit_not_code(k),
-             "unconfirmed": ("unconfirmed: no culprit" if outcome != "culprit" else None) if state == "done" else None}
-        r.update(owner_fields(owners, k["run"]))
-        green_at, green_run = app_first_green(greens, k, parse, parents)
-        r = finish(r, now, usual_start, usual_run, green_at)
-        if green_run:
-            r["green_run"] = green_run
-        if r["open"]:
-            r["coverage_wait"] = COVERAGE_WAIT
-        out.append(r)
-    return out, {"bisect_start_s": usual_start, "bisect_run_s": usual_run}
+            n, led = pr["number"], obj(ledger_reverts.get(pr["number"]))
+            landed, failed = pr.get("merged_at") or led.get("mergedAt"), led.get("outcome") == "not-landed"
+            word: RevertWord = ("landed" if landed else "in gate" if n in gate else "queued" if n in queue
+                                else "refused" if failed or pr.get("state") == "closed" else "opened")
+            rv = revert_state(word, "#%d" % n, _ts(pr.get("created_at"), parse), _ts(landed, parse),
+                              **({"why": "gate red" if failed else "PR closed"} if word == "refused" else {}))
+        start, end = _ts(bj.get("started_at"), parse), _ts(bc.get("completed_at") or (bj.get("completed_at") if state == "done" else None), parse)
+        r: Row = {"line": T("{app}"), "batch": "batch run " + str(k["run"]), "head": str(k.get("head") or "")[:8], "lane": "batch",
+                  "red_at": must(_ts(k["red_at"], parse)), "specs": raw(k.get("specs")), "failures": raw(k.get("failures")),
+                  "bisect": {"state": state, "outcome": raw(outcome), "summary": raw(bc.get("title")), "started_at": start, "finished_at": end,
+                             "window": None, "left": None, "ran_s": ran_s(now, state, start, end)},
+                  "culprit": culprit, "revert": rv, "run": raw(k["run"]), "not_code": kit_not_code(k),
+                  "unconfirmed": ("unconfirmed: no culprit" if outcome != "culprit" else None) if state == "done" else None,
+                  **owner_fields(owners, k["run"])}
+        out.append(finish(r, now, usual, app_first_green(greens, k, parse, parents), wait=True))
+    return out, usual
 
 
-def dur(s):
-    s = max(0, int(s or 0))
-    if s < 60:
-        return "%d s" % s
-    if s < 3600:
-        return "%d m" % (s // 60)
-    return "%d h %d m" % (s // 3600, s % 3600 // 60)
+def dur(s: object) -> str:
+    sec = max(0, int(num(s) or 0))
+    return "%d s" % sec if sec < 60 else "%d m" % (sec // 60) if sec < 3600 else "%d h %d m" % (sec // 3600, sec % 3600 // 60)
 
 
-def test_file(spec):
+def test_file(spec: object) -> str:
     """A red spec -> its file name: "unit:tests/a/b.mjs" -> "b.mjs", "guard:node scripts/c.mjs" -> "c.mjs"; a spec that
     names no file ("check:pairing-ui", "fault:11") stays as it is."""
     s = str(spec)
@@ -594,82 +518,83 @@ def test_file(spec):
     return last.rsplit("/", 1)[-1] if ("/" in last or "." in last) else s
 
 
-def tests_text(r, first=3):
+def tests_text(r: Obj, first: int = 3) -> Optional[str]:
     """The failing tests of a red: the first 3 file names, then "+N" (N counts every red spec, also those cut off)."""
-    names = list(dict.fromkeys(test_file(f[0]) for f in r.get("failures") or [] if f and f[0]))
-    total = max(r.get("specs") or 0, len(names))
-    if not names:
-        return None
-    return ", ".join(names[:first]) + (" +%d" % (total - first) if total > first else "")
+    names = list(dict.fromkeys(test_file(f[0]) for f in map(items, items(r.get("failures"))) if f and f[0]))
+    total = max(num(r.get("specs")) or 0, len(names))
+    return (", ".join(names[:first]) + (" +%d" % (total - first) if total > first else "")) if names else None
 
 
 REVERT_WORDS = {None: "revert: no data", "none": "no revert yet", "in gate": "revert PR %s in its gate",
                 "queued": "revert PR %s queued to land", "landed": "reverted, waiting for a green run",
                 "reverted by hand": "reverted by hand, waiting for a green run", "already green": "fix landed (fixed forward)"}
+BISECT_WORDS = {None: "bisect: no data", "none": "no bisect yet", "queued": "bisect queued", "running": "bisect running",
+                "by design": "no bisect on this lane"}
+PASSES = ("green batch", "red specs pass again")
 
 
-def path_words(r):
-    """One red -> where it is on the return path, in plain words (rule R139):
+def _closed_words(r: Obj, v: Obj) -> Json:
+    why, t, green = r.get("closed_by"), num(r.get("closed_at")), num(r.get("green_at"))
+    if why in ("revert landed", "fixed (reverted)") or (v.get("state") in ("landed", "reverted by hand") and why in PASSES):
+        red_at = must(r["red_at"])
+        return ("reverted, green again after " + dur(green - red_at)) if green else "reverted after " + dur((t or red_at) - red_at)
+    if why in ("main already green", "bisect: fixed-forward") or v.get("state") == "already green":
+        return "fix landed (fixed forward)"
+    if why in PASSES and t:
+        return "green again after " + dur(t - must(r["red_at"]))
+    return "test machine problem" if why == "infra" else raw(why or "closed")
+
+
+def path_words(r: Obj) -> Json:
+    """One red -> where it is on the return path, in plain words:
     "red 41 m · bisect running" -> "revert a change open" -> "reverted, green again after 1 h 58 m", or
     "fix landed (fixed forward)", or "revert stopped: conflict in <file>"."""
-    b, v = r.get("bisect") or {}, r.get("revert") or {}
+    b, v = obj(r.get("bisect")), obj(r.get("revert"))
     if not r.get("open"):
-        why, t = r.get("closed_by"), r.get("closed_at")
-        green = r.get("green_at")
-        if why in ("revert landed", "fixed (reverted)") or (v.get("state") in ("landed", "reverted by hand") and why in ("green batch", "red specs pass again")):
-            return ("reverted, green again after " + dur(green - r["red_at"])) if green else "reverted after " + dur((t or r["red_at"]) - r["red_at"])
-        if why in ("main already green", "bisect: fixed-forward") or v.get("state") == "already green":
-            return "fix landed (fixed forward)"
-        if why in ("green batch", "red specs pass again") and t:
-            return "green again after " + dur(t - r["red_at"])
-        if why == "infra":
-            return "test machine problem"
-        return why or "closed"
+        return _closed_words(r, v)
+    st, ref = v.get("state"), v.get("ref")
     if not r.get("culprit"):
-        st = b.get("state")
-        step = {None: "bisect: no data", "none": "no bisect yet", "queued": "bisect queued", "running": "bisect running",
-                "by design": "no bisect on this lane"}.get(st) or "bisect done: " + (b.get("outcome") or "no culprit")
+        state = b.get("state")
+        step = (BISECT_WORDS.get(state) if state is None or isinstance(state, str) else None) or "bisect done: " + str(b.get("outcome") or "no culprit")
         return "red %s · %s" % (dur(r.get("age_s")), step)
-    st = v.get("state")
     if st == "refused":
-        return "revert stopped: " + (v.get("why") or "a person decides")
+        return "revert stopped: " + str(v.get("why") or "a person decides")
     if st == "opened":
-        ref = v.get("ref")
-        return ("revert PR %s open" % ref) if ref and ref.startswith("#") else "revert %s being landed" % (ref or "prepared")
-    w = REVERT_WORDS.get(st, "revert " + str(st))
-    return w % (v.get("ref") or "") if "%s" in w else w
+        return ("revert PR %s open" % ref) if isinstance(ref, str) and ref.startswith("#") else "revert %s being landed" % (ref or "prepared",)
+    w = REVERT_WORDS.get(st, "revert " + str(st)) if st is None or isinstance(st, str) else "revert " + str(st)
+    return w % (ref or "",) if "%s" in w else w
 
 
-def story(r):
+def story(r: Row) -> Row:
     """WHO and WHAT of one red for the Verdict and Revert stages: {who, title, path, tests}."""
-    c = r.get("culprit") or {}
-    who = None
-    if c:
-        who = "culprit " + ("#%s" % c["pr"] if c.get("pr") else str(c.get("sha") or "?")) + (" +%d" % c["more"] if c.get("more") else "")
-    r["story"] = {"who": who, "title": c.get("title"), "path": path_words(r), "tests": tests_text(r)}
+    c = obj(r.get("culprit"))
+    who = ("culprit " + ("#%s" % c["pr"] if c.get("pr") else str(c.get("sha") or "?")) + (" +%d" % c["more"] if c.get("more") else "")
+           if c else None)
+    r["story"] = {"who": who, "title": raw(c.get("title")), "path": path_words(r), "tests": tests_text(r)}
     return r
 
 
-def culprit_titles(rows, titles):
-    """App reds: each culprit PR gets its title ({pr: title}, the server's titles_fetch: the 100 PRs updated last)."""
+def culprit_titles(rows: Iterable[Row], titles: Mapping[object, object]) -> Iterable[Row]:
+    """Failed batches in the ledger: each culprit PR gets its title ({pr: title}, the server's titles_fetch: the 100 PRs updated last)."""
     for r in rows:
-        if (r.get("culprit") or {}).get("pr"):
-            r["culprit"]["title"] = titles.get(r["culprit"]["pr"])
+        c = r.get("culprit")
+        if isinstance(c, dict) and c.get("pr"):
+            c["title"] = raw(titles.get(c["pr"]))
     return rows
 
 
-def summary(reds_by_line, now, keep=10):
+def summary(reds_by_line: Mapping[str, Optional[list[Row]]], _now: float, keep: int = 10) -> dict[str, Json]:
     """Per line: open reds (newest first) and the last `keep` reds (newest first)."""
-    out = {}
-    for line, reds in reds_by_line.items():
-        if reds is None:
+    out: dict[str, Json] = {}
+    for line, rows in reds_by_line.items():
+        if rows is None:
             out[line] = None
             continue
-        measure = sorted([r for r in reds if r.get("measure")], key=lambda r: -r["red_at"])
-        newest = sorted([r for r in reds if not r.get("measure")], key=lambda r: -r["red_at"])
+        measure = sorted([r for r in rows if r.get("measure")], key=lambda r: -must(r["red_at"]))
+        newest = sorted([r for r in rows if not r.get("measure")], key=lambda r: -must(r["red_at"]))
         # A newer OPEN red on the same lane is the lane's state now, so the older red is not open any more. A newer red
-        # that is already closed (infra, flaky, pre-existing) says nothing about the older one (audit F5).
-        newer_open = {}
+        # that is already closed (infra, flaky, pre-existing) says nothing about the older one.
+        newer_open: dict[object, Json] = {}
         for r in newest:
             if r["lane"] in newer_open and r["open"]:
                 close(r, newer_open[r["lane"]], "newer red on the same lane")
@@ -677,8 +602,9 @@ def summary(reds_by_line, now, keep=10):
                 newer_open[r["lane"]] = r["red_at"]
         for r in newest + measure:
             story(r)
-        out[line] = {"open": [r for r in newest if r["open"]], "last": newest[:keep],
-                     # reds closed only because their lane is retired (Post-merge History), not cut by `keep`
-                     "retired": [r for r in newest if r.get("closed_by") == "lane retired" and r["age_s"] < OPEN_DAYS * 86400][:5],
-                     "measure": [r for r in measure if r["age_s"] < OPEN_DAYS * 86400][:5]}
+        last: list[Json] = [*newest[:keep]]
+        # reds closed only because their lane is retired (Post-merge History), not cut by `keep`
+        retired: list[Json] = [r for r in newest if r.get("closed_by") == "lane retired" and (num(r["age_s"]) or 0) < OPEN_DAYS * 86400]
+        young: list[Json] = [r for r in measure if (num(r["age_s"]) or 0) < OPEN_DAYS * 86400]
+        out[line] = {"open": [r for r in newest if r["open"]], "last": last, "retired": retired[:5], "measure": young[:5]}
     return out

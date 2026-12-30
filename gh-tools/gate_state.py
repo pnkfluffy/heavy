@@ -1,70 +1,90 @@
 """Persistent gate verdicts and the identity of a PR gate target."""
+from __future__ import annotations
+
 import fcntl
-import json
-import os
 import re
-import tempfile
+import sys
 import threading
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import Literal, NamedTuple, Optional, TextIO, TypedDict, cast
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'pipeline'))
+import merge_core  # noqa: E402
 
 
-STATUS_LIMIT = 140
-VERDICTS = ('fail', 'timeout', 'error', 'no_host', 'pass')      # suite verdicts, the worst first
+STATUS_LIMIT = merge_core.STATUS_LIMIT
 SHOWN = ('failure', 'error', 'pending', 'success')     # commit states, the worst first
 
 
-def worst_verdict(rows):
-    """The worst suite verdict; a verdict the gate does not know (a stopped run) or no verdict at all is an error."""
-    verdicts = [row.get('verdict') for row in rows]
-    if not verdicts or any(verdict not in VERDICTS for verdict in verdicts):
-        return 'error'
-    return min(verdicts, key=VERDICTS.index)
+_SuiteFields = TypedDict('_SuiteFields', {
+    'log': str, 'job': Optional[str], 'at': str,
+    'reason': str, 'exit': Optional[int], 'attempts': int, 'failed_first': list[str],
+    'host': Optional[str], 'host_class': str, 'run_s': float,
+    'epoch': float, 'seconds': int, 'linux_only_skipped': int,
+}, total=False)
 
 
-def github_state(row):
+class SuiteRow(_SuiteFields):
+    verdict: str
+
+
+_StatusFields = TypedDict('_StatusFields', {
+    'key': Optional[str], 'base': Optional[str], 'base_ref': str, 'pr_number': int,
+    'at': str, 'retry_at': float, 'description': str, 'detail': str,
+}, total=False)
+
+
+class StatusRow(_StatusFields):
+    state: merge_core.CommitState | Literal['rechecking']
+
+
+_StateFields = TypedDict('_StateFields', {'test_seconds': dict[str, float]}, total=False)
+
+
+class StateData(_StateFields):
+    suites: dict[str, SuiteRow]
+    posted: dict[str, StatusRow]
+    roles: dict[str, dict[str, StatusRow]]
+    pusher_pending: dict[str, bool]
+
+
+def github_state(row: StatusRow) -> merge_core.CommitState:
     """A head that is `rechecking` on a new base keeps showing its success."""
-    return 'success' if row['state'] == 'rechecking' else row['state']
+    state = row['state']
+    return 'success' if state == 'rechecking' else state
 
 
-def shown_row(rows):
-    """The row that GitHub shows for a commit: the worst state over its roles."""
-    return min(rows, key=lambda row: SHOWN.index(github_state(row)) if github_state(row) in SHOWN else 0)
+def shown_row(rows: Iterable[StatusRow]) -> StatusRow:
+    return min(rows, key=lambda row: SHOWN.index(state) if (state := github_state(row)) in SHOWN else 0)
 
 
 class PRBase(NamedTuple):
     number: int
     ref: str
-    sha: Optional[str]
+    sha: str | None
     generation: int
 
 
-def recheck_side(detail):
+def recheck_side(detail: str) -> str | None:
     # Compact legacy summaries lost the distinction between the tested side and its companions.
-    if len(detail) >= STATUS_LIMIT:
-        return None
-    result = re.fullmatch(r'PR \d+(?: \([^)]*\))*: ([^ ,]+) pass( on retry)?(, .*|\. Skipped .*|)', detail)
-    if result is None:
-        return None
-    side, retry, rest = result.groups()
-    if rest.startswith(',') and not (retry or any(marker in rest for marker in
-                                      (' at its head ', ' (not blocking)', ' on retry'))):
-        return None
-    return side
+    pattern = r'PR \d+(?: \([^)]*\))*: ([^ ,]+) pass( on retry)?(, .*|\. Skipped .*|)'
+    if len(detail) < STATUS_LIMIT and (result := re.fullmatch(pattern, detail)):
+        side, retry, rest = result.groups()
+        if not rest.startswith(',') or retry or any(marker in rest for marker in
+                                                   (' at its head ', ' (not blocking)', ' on retry')):
+            return side
+    return None
 
 
-def legacy_base_ref(row, branches):
+def legacy_base_ref(row: StatusRow, branches: Mapping[str, str]) -> str | None:
     if len(branches) == 1:
         return next(iter(branches))
     detail = row.get('detail') or row.get('description') or ''
     for branch in branches:
         if detail == f'merge conflict with {branch}; update the PR':
             return branch
-    if row.get('state') == 'rechecking':
-        # The key describes the unfinished run. The description still carries the last green result.
-        side = recheck_side(detail)
-    else:
-        side = (row.get('key') or '').split(':', 1)[0]
+    side = recheck_side(detail) if row.get('state') == 'rechecking' else (row.get('key') or '').split(':', 1)[0]
     matches = [branch for branch, name in branches.items() if name == side]
     return matches[0] if len(matches) == 1 else None
 
@@ -73,122 +93,97 @@ class Busy(RuntimeError):
     """Another process owns the state folder."""
 
 
-def load(path):
+def load(path: str | Path) -> StateData:
     try:
-        data = json.loads(Path(path).read_text())
+        loaded = merge_core.read_json(Path(path))
     except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
+        loaded = {}
+    data = cast(dict[str, object], loaded) if isinstance(loaded, dict) else {}
     for table in ('suites', 'posted', 'roles', 'pusher_pending'):
         data.setdefault(table, {})
-    return data
+    return cast(StateData, cast(object, data))
 
 
 class View:
-    """results.json as last saved, for a reader beside the service (pr_gate.py status and rerun)."""
+    def __init__(self, path: str | Path) -> None:
+        self.path: Path = Path(path)
+        self.data: StateData = load(self.path)
+        self.lock: threading.Lock = threading.Lock()
 
-    def __init__(self, path):
-        self.path = Path(path)
-        self.data = load(self.path)
-
-    def posted(self, sha):
-        return self.data['posted'].get(sha)
+    def posted(self, sha: str) -> StatusRow | None:
+        with self.lock:
+            return self.data['posted'].get(sha)
 
 
 class Store(View):
-    """results.json: suite verdicts per tree, the status of each role of a commit and the one GitHub shows (the
-    worst), and the seconds of each test file. One writer: the process that holds results.lock beside it, from
-    before it reads the file until it exits, so a second `pr_gate.py tick` or service cannot interleave its posts
-    and saves with this one (Busy)."""
+    """The results.json writer holds results.lock from before its first read until close()."""
 
-    def __init__(self, path):
+    def __init__(self, path: str | Path) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.owner = open(path.with_suffix('.lock'), 'a')
+        self.owner: TextIO = open(path.with_suffix('.lock'), 'a')
         try:
             fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self.owner.close()
             raise Busy(f'another pr_gate.py process owns {path.parent} (it holds {path.with_suffix(".lock")})') from None
         super().__init__(path)
-        self.lock = threading.Lock()
-        self.pusher_pending = self.data['pusher_pending']
 
-    def close(self):
+    def close(self) -> None:
         self.owner.close()
 
-    def save(self):
+    def save(self) -> None:
         with self.lock:
-            fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix='.results-', suffix='.tmp')
-            try:
-                with os.fdopen(fd, 'w') as out:
-                    json.dump(self.data, out, indent=1, sort_keys=True)
-                    out.flush()
-                    os.fsync(out.fileno())
-                os.replace(tmp, self.path)
-            except BaseException:
-                Path(tmp).unlink(missing_ok=True)
-                raise
+            merge_core.write_json(self.path, self.data, indent=1)
 
-    def suite(self, key):
+    def suite(self, key: str) -> SuiteRow | None:
         with self.lock:
             return self.data['suites'].get(key)
 
-    def set_suite(self, key, value):
+    def set_suite(self, key: str, value: SuiteRow) -> None:
         with self.lock:
             self.data['suites'][key] = value
         self.save()
 
-    def posted(self, sha):
+    def roles(self, sha: str) -> dict[str, StatusRow] | None:
         with self.lock:
-            return self.data['posted'].get(sha)
+            return dict(rows) if (rows := self.data['roles'].get(sha)) is not None else None
 
-    def roles(self, sha):
-        """{role: row} of a commit; a row from before roles is the row of whichever role it names."""
-        with self.lock:
-            rows = self.data['roles'].get(sha)
-            return dict(rows) if rows is not None else None
-
-    def test_seconds(self):
-        """{test file: seconds of its last run in a job of the tests step}; the gate balances the jobs with it."""
+    def test_seconds(self) -> dict[str, float]:
         with self.lock:
             return dict(self.data.get('test_seconds', {}))
 
-    def add_test_seconds(self, seen):
+    def add_test_seconds(self, seen: Mapping[str, float]) -> None:
         """Kept in memory; the set_suite of the job that measured them writes the file."""
         with self.lock:
             self.data.setdefault('test_seconds', {}).update(seen)
 
-    def set_shown(self, sha, shown):
+    def set_shown(self, sha: str, shown: StatusRow) -> None:
         with self.lock:
             self.data['posted'][sha] = shown
         self.save()
 
-    def set_role(self, sha, role, row, shown, *, pusher_skip=False):
-        """The row of one role of sha, and `shown`: the row that GitHub shows for sha."""
+    def set_role(self, sha: str, role: str, row: StatusRow, shown: StatusRow, *, pusher_skip: bool = False) -> None:
         with self.lock:
             self.data['roles'].setdefault(sha, {})[role] = row
             self.data['posted'][sha] = shown
             if pusher_skip:
-                self.pusher_pending[sha] = True
+                self.data['pusher_pending'][sha] = True
         self.save()
 
 
-def trees_of(key):
+def trees_of(key: str | None) -> str:
     return (key or '').partition(' ')[0].partition(':')[2]
 
 
-def suite_trees(key):
-    """The trees of a suite result key, without the command digest of a job of the tests step."""
+def suite_trees(key: str) -> str:
     return key.partition(':')[2].partition('#')[0]
 
 
-def forget(store, sha):
-    """Forget the status of sha and the failed or errored suite results of the trees of each of its roles; passes
-    stay."""
-    rows = [store.posted(sha) or {}, *(store.roles(sha) or {}).values()]
-    trees = {trees_of(row.get('key')) for row in rows} - {''}
+def forget(store: Store, sha: str) -> None:
+    """Forget the commit's statuses and failed suites. Keep passes for reuse."""
+    rows = (store.posted(sha), *(store.roles(sha) or {}).values())
+    trees = {trees_of(row.get('key')) for row in rows if row is not None} - {''}
     with store.lock:
         store.data['suites'] = {key: result for key, result in store.data['suites'].items()
                                 if result.get('verdict') not in ('fail', 'error', 'timeout', 'no_host')

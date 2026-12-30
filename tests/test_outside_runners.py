@@ -1,4 +1,4 @@
-"""The outside runner contract (docs/OUTSIDE-RUNNERS.md): router/outside.py against the example plug plugs/example/plug.py.
+"""The outside runner contract: router/outside.py against the example plug plugs/example/plug.py.
 
 Every case of tests/fixtures/outside-cases.json has one test_case_<id> here; a plug's own suite runs the same file
 against its real plug code and pins the same sha256 (CASES_SHA256)."""
@@ -24,7 +24,7 @@ import system_config
 
 FAKEPLUG = os.path.join(os.path.dirname(HERE), "plugs", "example", "plug.py")
 CASE_FILE = os.path.join(HERE, "fixtures", "outside-cases.json")
-CASES_SHA256 = "955e5d0e2cbd83e4db7871d0c80d933cd90356a364a4b0dca204fe2c95da1fc6"
+CASES_SHA256 = "522365dc3dafa8dacce74040acadb656d47bbd9665cb0ee1cc94aa8cc5819fdf"
 JOB = {"job": "j-1", "lane": "work", "kind": "test", "project": "demo", "age_s": 30}
 NEEDS = {"os": "linux", "arch": "x86_64", "cpus": 2, "mem_gib": 4, "disk_gib": 10, "capabilities": [],
          "browser": False, "docker": False, "services": [], "secret_env": [], "timing_sensitive": False,
@@ -365,6 +365,19 @@ class Contract(unittest.TestCase):
         self.assertFalse(outside.resting(self.plug, self.rest_file), "an unknown op is not a strike")
         self.assertEqual(self.events("offer"), [], "no offer in its place")
         self.assertTrue(self.offer().take, "the old plug still answers offer")
+
+    def test_case_beat_live(self):
+        self.spawn("live")
+        end, seen = self.start()
+        self.assertEqual((end.exit, end.stage, end.infra), (0, "copy_back", False), "bad live values end no run")
+        self.assertEqual([event["live"] for event in seen if event["ev"] == "beat"],
+                         [{"cpu_pct": 42.5, "mem_pct": 25.0, "mem_used_gb": 4.0, "mem_limit_gb": 16.0, "cpus": 8},
+                          {"mem_limit_gb": 16}, {}],
+                         "only the valid numbers stay; a live that is not an object and a beat without live are not given")
+        self.spawn("ok")
+        end, seen = self.start()
+        self.assertEqual((end.exit, [event["ev"] for event in seen if event["ev"] == "beat"]), (0, []),
+                         "a plug that sends no live: its beats reach no caller, as before")
 
 
 class Parts(unittest.TestCase):

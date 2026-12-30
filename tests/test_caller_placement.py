@@ -1,4 +1,5 @@
 """Product callers can describe requirements. The router controls placement."""
+import dataclasses
 from io import StringIO
 import importlib.util
 import json
@@ -41,7 +42,7 @@ class CallerPlacement(unittest.TestCase):
         args = ["heavy", "--host", home_host, "--strict-host", "--grant", "g0000000000000000",
                 "--proof", "--", "/bin/true"]
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", args), \
-                patch.dict(heavy._INFRA_ATTEMPT, pin_notice_sent=False), \
+                patch.object(heavy, "_INFRA_ATTEMPT", dataclasses.replace(heavy._INFRA_ATTEMPT, pin_notice_sent=False)), \
                 patch.object(sys, "stderr", new_callable=StringIO) as stderr, \
                 patch.object(heavy, "worker_identity", return_value="session:s1"), \
                 patch.object(heavy, "load_cfg", return_value=self.config), \
@@ -54,7 +55,7 @@ class CallerPlacement(unittest.TestCase):
             self.assertFalse(begin.call_args.args[1]["strict_host"])
             notices = [line for line in stderr.getvalue().splitlines() if line.startswith("[heavy] host pin ignored:")]
             self.assertEqual(len(notices), 1, stderr.getvalue())
-            self.assertIn("rule R030", notices[0])
+            self.assertIn("the router places agent and land-tool work", notices[0])
 
     def test_a_strict_linux_1_pin_of_an_unidentified_caller_is_refused(self):
         """linux1 takes no jobs and runs only agent work in place: a service's strict pin to it ends at once."""
@@ -132,7 +133,7 @@ class CallerPlacement(unittest.TestCase):
 
 
 
-    def test_ego_lite_request_cannot_use_linux_or_local_execution(self):
+    def test_headed_session_request_cannot_use_linux_or_local_execution(self):
         for option, flags in (("--needs", ["--os", "linux"]), ("--requires", ["--local"])):
             args = ["heavy", "--lane", "work", option, "headed-session", *flags, "--", "/bin/true"]
             with patch.object(sys, "argv", args), patch.object(heavy, "load_cfg", return_value=self.config), \

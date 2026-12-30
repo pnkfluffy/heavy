@@ -1,5 +1,5 @@
 """The factory config boundary cannot be fooled: duplicate keys, a trailing newline, a path that leaves the tree and
-a non-finite number are refused (Domain 5 audit C3, C4, C6, C7)."""
+a non-finite number are refused."""
 import copy
 import json
 import os

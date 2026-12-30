@@ -88,7 +88,7 @@ class CacheEquivalence(unittest.TestCase):
     def history(self, path, limit, cached):
         cache = self.data / 'placement-history.cache'
         rows = (placement.read_history([str(path)], limit, cache_path=str(cache),
-                                       write_cache=cleanup.heavy.write_json_atomic) if cached
+                                       write_cache=cleanup.heavy.io_state.write_json) if cached
                 else map(placement._placement_row, placement.read_history([str(path)], limit)))
         return sorted(json.dumps(row, sort_keys=True) for row in rows)
 

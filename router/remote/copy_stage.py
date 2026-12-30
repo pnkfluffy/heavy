@@ -4,15 +4,17 @@ import hashlib
 import json
 import os
 import stat
-from contextlib import contextmanager, suppress
+from collections.abc import Container, Generator, Iterable, Mapping
+from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
 import time
+from typing import Callable, Optional, TextIO, cast
 
 
 COPY_STAGE_MARK = "# Copy stage helper embedded by Heavy."
 
 
-def embed_copy_stage(source):
+def embed_copy_stage(source: str) -> str:
     if COPY_STAGE_MARK not in source:
         return source
     return source.replace(COPY_STAGE_MARK, Path(__file__).read_text(), 1)
@@ -23,7 +25,7 @@ UNACKNOWLEDGED_OUTPUT_RETENTION_S = 7 * 86400
 
 
 @contextmanager
-def git_seed_checkout_slot(base, wait_s=600):
+def git_seed_checkout_slot(base: str, wait_s: float = 600) -> Generator[int, None, None]:
     """One of GIT_SEED_CHECKOUT_SLOTS host-wide checkout slots (flock on mirrors/.checkout-slot-N.lock)."""
     folder = os.path.join(base, "mirrors")
     os.makedirs(folder, exist_ok=True)
@@ -46,7 +48,7 @@ def git_seed_checkout_slot(base, wait_s=600):
         time.sleep(0.3)
 
 
-def flock_until(stream, mode, wait_s, poll_s):
+def flock_until(stream: TextIO, mode: int, wait_s: float, poll_s: float) -> None:
     deadline = time.monotonic() + wait_s
     while True:
         try:
@@ -59,7 +61,7 @@ def flock_until(stream, mode, wait_s, poll_s):
 
 
 @contextmanager
-def copy_name_lock(owners, name, shared=False, reserving=False):
+def copy_name_lock(owners: str, name: object, shared: bool = False, reserving: bool = False) -> Generator[TextIO, None, None]:
     """Serialize copy readers, reservation, and removal. Keep the lock file across generations."""
     if not isinstance(name, str) or not name or name in (".", "..") or os.path.basename(name) != name or "\0" in name:
         raise ValueError("invalid copy name")
@@ -79,62 +81,58 @@ def copy_name_lock(owners, name, shared=False, reserving=False):
         yield stream
 
 
-def copy_collection_pending(record):
-    # Older owner records can lack the flag even when the caller requested copy-back.
+def copy_collection_pending(record: Mapping[str, object]) -> object:
+    """Older owner records can lack the flag even when the caller requested copy-back."""
     return (record.get("state") == "finished" and not record.get("outputs_saved")
             and record.get("copy_outputs_pending", True))
 
 
-def pending_copy_blocks_reserve(record, now, owner_fd, detached_dir):
+def pending_copy_blocks_reserve(record: Mapping[str, object], now: float, owner_fd: int, detached_dir: Callable[[str], str]) -> bool:
+    """Reusing a shared name can replace the files a late caller expects to recover."""
     if not copy_collection_pending(record):
         return False
-    # Reusing a shared name can replace the files a late caller expects to recover.
     if "finished_at" in record:
         finished_at = record["finished_at"]
     else:
         owner = os.fstat(owner_fd)
         finished_at = owner.st_mtime if stat.S_ISREG(owner.st_mode) else None
     if (type(finished_at) not in (int, float)
-            or not 0 < finished_at <= now - UNACKNOWLEDGED_OUTPUT_RETENTION_S):
+            or not 0 < cast(float, finished_at) <= now - UNACKNOWLEDGED_OUTPUT_RETENTION_S):
         return True
     return detached_lease_live(record, now, detached_dir)
 
 
-def detached_lease_live(record, now, detached_dir):
+def detached_lease_live(record: Mapping[str, object], now: float, detached_dir: Callable[[str], str]) -> bool:
     try:
-        lease = os.stat(os.path.join(detached_dir(record["job"]), "lease"), follow_symlinks=False)
+        lease = os.stat(os.path.join(detached_dir(cast(str, record["job"])), "lease"), follow_symlinks=False)
     except FileNotFoundError:
         return False
     except (OSError, KeyError, TypeError, ValueError):
         return True
     lease_s = record.get("lease_s", 1260)
     return not (stat.S_ISREG(lease.st_mode) and type(lease_s) in (int, float)
-                and 0 < lease_s <= now - lease.st_mtime)
+                and 0 < cast(float, lease_s) <= now - lease.st_mtime)
 
 
-def copy_owner_blockers(owners, name, job, now, detached_dir, expired):
-    blockers = []
+def copy_owner_blockers(owners: str, name: str, job: str, now: float, detached_dir: Callable[[str], str], expired: Optional[list[object]]) -> list[object]:
+    blockers: list[object] = []
     for entry in os.scandir(owners):
         if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
             continue
-        try:
-            fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(fd) as source:
-                record = json.load(source)
-                if record.get("job") == job or record.get("wt_name") != name:
-                    continue
-                if record.get("state") in ("reserved", "running") or pending_copy_blocks_reserve(
-                        record, now, source.fileno(), detached_dir):
-                    blockers.append(record["job"])
-                elif expired is not None and copy_collection_pending(record):
-                    expired.append(record["job"])
-        except FileNotFoundError:
-            continue
+        with suppress(FileNotFoundError), os.fdopen(os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW)) as source:
+            record = cast("dict[str, object]", json.load(source))
+            if record.get("job") == job or record.get("wt_name") != name:
+                continue
+            if record.get("state") in ("reserved", "running") or pending_copy_blocks_reserve(
+                    record, now, source.fileno(), detached_dir):
+                blockers.append(record["job"])
+            elif expired is not None and copy_collection_pending(record):
+                expired.append(record["job"])
     return blockers
 
 
-def index_copy_receipts(owners):
-    receipts, busy = {}, set()
+def index_copy_receipts(owners: Iterable[Mapping[str, object]]) -> tuple[dict[str, Mapping[str, object]], set[str]]:
+    receipts, busy = dict[str, Mapping[str, object]](), set[str]()
     for receipt in owners:
         name, job = receipt.get("wt_name"), receipt.get("job")
         if not isinstance(name, str) or not name:
@@ -142,34 +140,32 @@ def index_copy_receipts(owners):
         if receipt.get("state") in ("reserved", "running") or copy_collection_pending(receipt):
             busy.add(name)
         previous = receipts.get(name)
-        if isinstance(job, str) and job and (previous is None or job > previous["job"]):
+        if isinstance(job, str) and job and (previous is None or job > cast(str, previous["job"])):
             receipts[name] = receipt
     return receipts, busy
 
 
-def mac_copy_finished_at(receipt, now):
-    finished = receipt.get("finished_at")
+def mac_copy_finished_at(receipt: Mapping[str, object], now: float) -> Optional[float]:
     if (receipt.get("state") in ("finished", "removed")
-            and type(finished) in (int, float) and 0 < finished <= now
+            and type(finished := receipt.get("finished_at")) in (int, float) and 0 < cast(float, finished) <= now
             and (receipt.get("state") == "removed" or receipt.get("outputs_saved") is True
                  or receipt.get("copy_outputs_pending") is False)):
-        return finished
+        return cast(float, finished)
     return None
 
 
-
-def renew_command_lease(owner_path, lease_path, lock, allowed_states):
+def renew_command_lease(owner_path: str, lease_path: str, lock: AbstractContextManager[object], allowed_states: Container[object]) -> bool:
     with lock:
         state = None
         with suppress(FileNotFoundError), open(owner_path) as source:
-            state = json.load(source).get("state", "")
+            state = cast("dict[str, object]", json.load(source)).get("state", "")
         if state not in allowed_states:
             return False
         Path(lease_path).touch()
         return True
 
 
-def write_record(path, record):
+def write_record(path: str, record: Mapping[str, object]) -> None:
     """Publish a JSON record by rename: a reader sees the old or the new record, never a partial one."""
     stage = "%s.tmp-%d" % (path, os.getpid())
     with open(stage, "w") as stream:
@@ -177,7 +173,7 @@ def write_record(path, record):
     os.replace(stage, path)
 
 
-def names_open_file(path, stream):
+def names_open_file(path: str, stream: TextIO) -> bool:
     """True when path still names the file that stream has open."""
     try:
         named = os.stat(path)
@@ -187,7 +183,7 @@ def names_open_file(path, stream):
     return (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino)
 
 
-def process_alive(pid, probe):
+def process_alive(pid: object, probe: Callable[[int, int], object]) -> bool:
     if type(pid) is not int or pid <= 0:
         return False
     try:
@@ -199,7 +195,7 @@ def process_alive(pid, probe):
     return True
 
 
-def lease_held(path):
+def lease_held(path: str) -> bool:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -215,7 +211,7 @@ def lease_held(path):
     return False
 
 
-def job_storage_ended(bases, job):
+def job_storage_ended(bases: Iterable[str], job: str) -> bool:
     """True only when an owners record of the job in a router base of this host proves the job ended: a state past
     running, no live runner or process group, and no runner lease. Any running record, live claim or unreadable
     record in any base keeps the job's storage, and so does a job with no record in a known base."""
@@ -227,7 +223,7 @@ def job_storage_ended(bases, job):
         path = os.path.join(base, "owners", job + ".json")
         try:
             with open(path) as stream:
-                record = json.load(stream)
+                record = cast("Mapping[str, object]", json.load(stream))
         except FileNotFoundError:
             continue
         except (OSError, ValueError):

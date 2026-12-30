@@ -1,21 +1,22 @@
-# The required pre-merge check of compute-router-site on the agent home. A systemd USER unit of the agent user.
+# The required pre-merge check of Heavy on the agent home. A systemd USER unit of the agent user.
 # gh-tools/pr_gate.py runs each enrolled repository's gate checks through Heavy and posts the commit status `ci-cd/gate`.
 # Branch protection of main and of the CIQ branch requires that status; deploy.py refuses a main that is not green.
 # The code runs from the tools release (deploy.py moves `current`). After a deploy, and on SIGTERM (stop or restart),
 # the service starts no new gate, lets its gates in flight finish and post, then exits; systemd starts the new code.
 # KillMode=mixed sends SIGTERM to pr_gate.py only, so its Heavy clients keep running meanwhile; whatever is left
 # after TimeoutStopSec is killed. State, logs and the Git mirror: ~/.local/share/cr-pr-gate.
-# Install once (the unit is a link into the release, so a deploy changes it): host-support/install-user-units.sh
-#          --enable ci-control.slice cr-pr-gate.service && systemctl --user start cr-pr-gate.service
+# It looks for changes every 2 s with conditional GitHub requests (gh-tools/pr_gate_poll.py); SIGUSR1 or a touch of
+# ~/.local/share/cr-pr-gate/wake starts a pass at once: systemctl --user kill -s USR1 --kill-whom=main cr-pr-gate.service
+# Install a link to the unit in the current release so it follows upgrades.
 [Unit]
-Description=compute-router-site pre-merge gate (ci-cd/gate status from Heavy)
+Description=Heavy pre-merge gate (ci-cd/gate status from Heavy)
 After=network-online.target ciq.service
 StartLimitIntervalSec=0
 
 [Service]
 Slice=ci-control.slice
 Type=exec
-ExecStart=/usr/bin/python3 -B %h/.local/share/compute-router-repo/current/gh-tools/pr_gate.py run --interval 60
+ExecStart=/usr/bin/python3 -B %h/.local/share/compute-router-repo/current/gh-tools/pr_gate.py run --interval 2
 # HOME (the gh login and the Git credentials) is the site setting paths.gate_home; pr_gate.py sets it at start.
 Environment=GIT_TERMINAL_PROMPT=0
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin

@@ -94,12 +94,14 @@ class Plan(unittest.TestCase):
         self.assertIn('--receive ' + COMMIT_A, text)
         self.assertIn('COMPUTE_DEPLOY_BASE="$HOME"/.local/share/compute-router-repo', text)
 
-    def test_paths_follow_heavy_home(self):
-        with tempfile.TemporaryDirectory() as other, mock.patch.dict(os.environ, {'HEAVY_HOME': other}):
+    def test_paths_follow_the_passwd_home(self):
+        import pwd
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        with tempfile.TemporaryDirectory() as other, mock.patch.dict(os.environ, {'HOME': other}):
             fresh_spec = importlib.util.spec_from_file_location('deploy_other_home', ROOT / 'deploy.py')
             fresh = importlib.util.module_from_spec(fresh_spec)
-            fresh_spec.loader.exec_module(fresh)
-            self.assertEqual(fresh.SECTIONS['router'], Path(other) / '.local/share/compute-router')
+            fresh_spec.loader.exec_module(fresh)          # $HOME points elsewhere (sudo, a job shell): no effect
+        self.assertEqual(fresh.SECTIONS['router'], home / '.local/share/compute-router')
 
 
 class Receive(unittest.TestCase):
@@ -185,6 +187,26 @@ class Receive(unittest.TestCase):
         self.assertTrue(blocked.is_file())
         self.assertFalse((self.base / 'incoming' / COMMIT_B).exists())
 
+    @unittest.skipUnless(SHIM_SOURCE.is_file(), 'requires the agent shim installer')
+    def test_rollback_restores_the_target_launcher_with_the_saved_router_path(self):
+        directory = self.live['router'] / 'agent-shims'
+        router = self.live['router']
+        shim = deploy.load_module('fixture_agent_shim', SHIM_SOURCE)
+        with contextlib.redirect_stderr(io.StringIO()):
+            shim.install(directory, router)
+        launcher = directory / shim.LAUNCHER
+        expected = launcher.read_bytes()
+        self.assertEqual(self.receive(COMMIT_A, '1'), 0)
+        tree = make_tree(self.base / 'incoming' / COMMIT_B, '2')
+        installer = tree / 'router' / 'agent_shim.py'
+        installer.write_text(installer.read_text().replace('agent_shim_fallback', 'next_fallback'))
+        with mock.patch.object(deploy, 'release_links', return_value={}), mock.patch('sys.stdout'):
+            with mock.patch.object(deploy, 'REPO', tree):
+                self.assertEqual(deploy.receive(COMMIT_B, deploy.release_hash(tree)), 0)
+            self.assertIn(b'next_fallback', launcher.read_bytes())
+            self.assertEqual(deploy.rollback(COMMIT_A), 0)
+        self.assertEqual(launcher.read_bytes(), expected)
+
     def test_first_install_then_switch(self):
         shims = self.live['router'] / 'agent-shims'
         self.assertFalse(shims.exists())
@@ -220,7 +242,7 @@ class Receive(unittest.TestCase):
     def test_receiver_binds_retirement_manifest_to_sender_and_recovers_on_failure(self):
         rel = 'router/retired.py'
         old = make_tree(self.base / 'incoming' / COMMIT_A, '1')
-        (old / rel).write_text('old version')
+        (old / rel).write_text('VERSION = 1\n')
         with mock.patch.object(deploy, 'release_links', return_value={}), mock.patch('sys.stdout'):
             with mock.patch.object(deploy, 'REPO', old):
                 self.assertEqual(deploy.receive(COMMIT_A, deploy.release_hash(old)), 0)
@@ -241,14 +263,14 @@ class Receive(unittest.TestCase):
                 self.assertEqual(deploy.current_commit(), COMMIT_A)
                 self.assertIsNone(deploy.previous_commit())
                 self.assertTrue(link.is_symlink())
-                self.assertEqual(link.read_text(), 'old version')
+                self.assertEqual(link.read_text(), 'VERSION = 1\n')
                 self.assertEqual(list(self.base.glob('enroll-backup-*-retired-paths/DEPLOY.json')), [])
                 self.assertEqual(deploy.receive(COMMIT_B, live_hash), 0)
             self.assertFalse(os.path.lexists(link))
             receipt, = self.base.glob('enroll-backup-*-retired-paths/DEPLOY.json')
             self.assertEqual(json.loads(receipt.read_text())['removed'][0]['path'], rel)
             self.assertEqual(deploy.rollback(None), 0)
-            self.assertEqual(link.read_text(), 'old version')
+            self.assertEqual(link.read_text(), 'VERSION = 1\n')
 
     def test_bytecode_cache_is_not_a_release_file(self):
         self.assertEqual(self.receive(COMMIT_A, '1'), 0)

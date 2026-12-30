@@ -28,8 +28,8 @@ def start(run, t, host="dev-box", cmd="pytest -q"):
     return {"v": 1, "event": "start", "run": run, "t": t, "host": host, "cmd": cmd, "project": "acme-api", "job": "7"}
 
 
-def end(run, t, wall_s=60):
-    return {"v": 1, "event": "end", "run": run, "t": t, "wall_s": wall_s}
+def end(run, t, wall_s=60, **more):
+    return dict({"v": 1, "event": "end", "run": run, "t": t, "wall_s": wall_s}, **more)
 
 
 class Files:
@@ -138,9 +138,56 @@ class History(unittest.TestCase):
         runs = {r["k"]: r for r in files.history(NOW, 3600)["runs"]}
         self.assertEqual(set(runs), {"agent:done", "agent:early"})
         self.assertEqual(runs["agent:done"], {"k": "agent:done", "host": "dev-box", "line": "acme-api", "lane": "agent",
-                                              "station": "work", "label": runs["agent:done"]["label"],
-                                              "started_at": NOW - 300, "finished_at": NOW - 100, "status": "ended"})
+                                              "station": "work", "label": runs["agent:done"]["label"], "cmd": "pytest -q",
+                                              "wall_s": 60, "started_at": NOW - 300, "finished_at": NOW - 100,
+                                              "status": "ended"})
         self.assertEqual(runs["agent:early"]["started_at"], NOW - 4000)
+
+    def test_an_agent_run_keeps_its_exit_signal_and_job_but_no_result(self):
+        files = Files(self)
+        files.write(files.agent[0], [dict(start("r", NOW - 300, cmd="KEY=hunter2 python3 -m pytest -q /srv/app/tests"),
+                                          caller_task=42),
+                                     end("r", NOW - 100, wall_s=200.5, exit=143, signal=15)])
+        run = files.history(NOW, 3600)["runs"][0]
+        self.assertEqual({k: run[k] for k in ("status", "exit", "signal", "wall_s", "caller_job", "cmd")},
+                         {"status": "ended", "exit": 143, "signal": 15, "wall_s": 200.5, "caller_job": 42,
+                          "cmd": "python3 -m pytest -q"})
+        self.assertNotIn("hunter2", repr(run))
+
+    def test_a_finished_job_shows_how_heavy_classed_its_end(self):
+        files = Files(self)
+        files.write(files.jobs[0], [
+            job_row("passed", NOW - 600, attempt_class="success", attempt_reason="completed"),
+            job_row("stopped", NOW - 500, exit=143, attempt_class="cancelled", attempt_reason="caller signal SIGTERM",
+                    caller_signal="SIGTERM"),
+            job_row("refused", NOW - 400, exit=98, attempt_class="infra", attempt_reason="storage_reservation_failed"),
+            job_row("infra-code", NOW - 300, exit=98, attempt_class="command", attempt_reason="command failed"),
+            job_row("red", NOW - 200, exit=1, attempt_class="command", attempt_reason="command failed"),
+            job_row("old-log", NOW - 100, exit=1), job_row("old-pass", NOW - 50)])
+        runs = {r["k"]: r for r in files.history(NOW, 3600)["runs"]}
+        self.assertEqual({k: r["status"] for k, r in runs.items()},
+                         {"passed": "ok", "stopped": "cancelled", "refused": "infra", "infra-code": "infra", "red": "fail",
+                          "old-log": "fail", "old-pass": "ok"})
+        self.assertEqual({k: runs["stopped"][k] for k in ("exit", "signal", "attempt_class", "attempt_reason")},
+                         {"exit": 143, "signal": "SIGTERM", "attempt_class": "cancelled",
+                          "attempt_reason": "caller signal SIGTERM"})
+        self.assertEqual((runs["refused"]["exit"], runs["refused"]["attempt_reason"]), (98, "storage_reservation_failed"))
+
+    def test_a_finished_job_keeps_its_queue_wait_usual_time_and_facts(self):
+        files = Files(self)
+        files.write(files.jobs[0], [
+            job_row("waited", NOW - 100, duration_s=60, queued_s=132.46, job_id="43", pr=41,
+                    cmd="TOKEN=hunter2 make test", attempt_reason="completed in /srv/checkouts/task-1/tree"),
+            job_row("straight", NOW - 50, duration_s=10)])
+        runs = {r["k"]: r for r in files.history(NOW, 3600, cmd_usual={"make test": (45.0, 12)})["runs"]}
+        waited = runs["waited"]
+        self.assertEqual((waited["started_at"], waited["queued_at"], waited["waited_s"]), (NOW - 160, NOW - 292, 132))
+        self.assertEqual(runs["straight"]["queued_at"], runs["straight"]["started_at"])
+        self.assertEqual({k: waited[k] for k in ("cmd", "exit", "caller_job", "duration_s", "attempt_reason")},
+                         {"cmd": "make test", "exit": 0, "caller_job": "43", "duration_s": 60,
+                          "attempt_reason": "completed in …"})
+        self.assertEqual(runs["straight"]["usual_s"], 45)
+        self.assertNotIn("hunter2", repr(waited))
 
     def test_missing_files_give_an_empty_answer(self):
         out = Files(self).history(NOW, 3600)

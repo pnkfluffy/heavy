@@ -49,7 +49,7 @@ class Rotation(unittest.TestCase):
     def history(self, cache=None):
         return sorted(json.dumps(r, sort_keys=True) for r in placement.read_history(
             [str(self.timing), str(self.jobs)], WINDOW, cache_path=cache and str(cache),
-            write_cache=cleanup.heavy.write_json_atomic))
+            write_cache=cleanup.heavy.io_state.write_json))
 
     def every_source(self):
         return {cleanup.heavy.wt_name_for('/src/wt-%d' % n): '/src/wt-%d' % n for n in range(1, self.rows + 1)}
@@ -60,6 +60,20 @@ class Rotation(unittest.TestCase):
         self.assertEqual(cleanup.prepare_data(CFG, False), [])
         self.assertEqual(self.jobs.stat().st_ino, inode)
         self.assertFalse(Path(str(self.jobs) + '.1').exists())
+
+    def test_test_results_rotate_by_rename_in_the_data_folder_only(self):
+        results, elsewhere = self.data / 'test-results.jsonl', self.data / 'live' / 'test-results.jsonl'
+        elsewhere.parent.mkdir()
+        self.fill(results, CAP + 1)
+        self.fill(elsewhere, CAP + 1)
+        first, inode = results.read_bytes(), results.stat().st_ino
+        with mock.patch.object(cleanup.heavy, 'TEST_RESULTS_LOG', str(elsewhere)):
+            events = cleanup.prepare_data(CFG, False)
+        self.assertEqual([event['log'] for event in events], [str(results)])
+        rotated = Path(str(results) + '.1')
+        self.assertEqual((rotated.stat().st_ino, rotated.read_bytes()), (inode, first))
+        self.assertFalse(results.exists())
+        self.assertFalse(Path(str(elsewhere) + '.1').exists())
 
     def test_rotation_moves_whole_inodes_and_never_rewrites_bytes(self):
         self.fill(self.jobs, CAP + 1)

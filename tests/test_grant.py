@@ -55,7 +55,7 @@ class Grant(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["grant"], token)
         # the launch redeems it: the holder's registration ends at once, the host comes back as a strict pin
-        heavy.write_json_atomic(os.path.join(heavy.LOCAL_RUN, "grant-%s.json" % token), rows[0])
+        heavy.io_state.write_json(os.path.join(heavy.LOCAL_RUN, "grant-%s.json" % token), rows[0])
         granted, out, err = self.quiet(heavy.grant_redeem, token)
         self.assertEqual(granted["host"], T("{mini2}"))
         self.assertEqual(out, "")
@@ -92,10 +92,11 @@ class Grant(unittest.TestCase):
         with open(os.path.join(ROOT, "router", "heavy.py")) as stream:
             source = stream.read()
         # the grant line is written after the result line, on stderr
-        where = source.index('forced_host if strict_host else None)\n        if hold_s is not None:\n            grant_create(')
+        where = source.index('forced_host if strict_host else None)\n        if flags.hold is not None:\n            grant_create(')
         self.assertGreater(where, 0)
         self.assertIn('forced_host, strict_host = granted["host"], True', source)
-        self.assertIn('if args[:1] == ["__grant-hold"] and len(args) == 2:', source)
+        self.assertEqual(heavy.heavy_cli.parse_command(["__grant-hold", "g1"]).kind, "tool")
+        self.assertEqual(heavy.heavy_cli.parse_command(["__grant-hold", "g1", "x"]).kind, "job")
 
 
 if __name__ == "__main__":

@@ -9,24 +9,28 @@
 # ssh after this host switched: the release folder, its sha256 manifest checked on the caller, py_compile, then the
 # no-restart switch. A caller needs no GitHub access. A deploy or rollback refuses when this host's router or any
 # caller's router does not take the release's protocol, or a caller does not answer (the pair check, ciq.py
-# pair-check), and prints the order to follow. CIQ_PAIR_OVERRIDE=<owner message id> overrides; the log keeps the id.
+# pair-check), and prints the order to follow. CIQ_PAIR_OVERRIDE=<numeric approval ID> overrides; the log keeps the id.
 # ROUTER_HEAVY=<path>: this host's router heavy.py (default: the router release of this user). CIQ_CALLERS overrides
 # CALLERS for one run.
 # CIQ_NO_RESTART=1: no restart on any host (the release changes only the client module).
-# CIQ_DIR=<folder> with CIQ_UNIT=<unit>: another instance on this host (the shadow queue: ciq-shadow.service).
+# CIQ_DIR=<folder> with CIQ_UNIT=<unit>: another instance on this host.
 set -eu
 # the queue folder holds job command lines: folders 0700, files 0600
 umask 077
+PWHOME="$(/usr/bin/python3 -c 'import os,pwd; h=os.environ.get("HEAVY_HOME","").strip(); print(os.path.abspath(h) if h else pwd.getpwuid(os.getuid()).pw_dir)')"
+BASE="${CIQ_DIR:-$PWHOME/.local/share/ciq}"
 REPO="$(cd "$(dirname "$0")" && pwd)"
-ROUTER_REL=.local/share/compute-router-repo/current/router/heavy.py
+ROUTER_REL=.local/share/compute-router-repo/current/router/heavy.py      # below the passwd home of each host
+ROUTER_HEAVY="${ROUTER_HEAVY:-$PWHOME/$ROUTER_REL}"
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
-MODULES="ciq.py ciq_rules.py ciq_client.py ciq_scoreboard.py ciq_site.py sampler.py ciq_move.py ciq_feed.py ciq_compare.py fseventsd_watch.py overflow.py heavy_home.py"
-refuse_pair() {    # $1: why. CIQ_PAIR_OVERRIDE=<owner message id> lets the deploy go on and logs the id
+# Supply the hourly reporting module for deployment and the comparison program for replay.
+MODULES="ciq.py ciq_rules.py ciq_client.py ciq_scoreboard.py ciq_site.py sampler.py ciq_move.py ciq_feed.py ciq_compare.py fseventsd_watch.py overflow.py"
+refuse_pair() {    # $1: why. CIQ_PAIR_OVERRIDE=<numeric approval ID> lets the deploy go on and logs the id
   case "${CIQ_PAIR_OVERRIDE:-}" in
-    ''|*[!0-9]*) echo "$1; refused. CIQ_PAIR_OVERRIDE=<owner message id> overrides the pair check" >&2; exit 1 ;;
+    ''|*[!0-9]*) echo "$1; refused. CIQ_PAIR_OVERRIDE=<numeric approval ID> overrides the pair check" >&2; exit 1 ;;
   esac
-  echo "$1; overridden: owner $CIQ_PAIR_OVERRIDE" >&2
-  PAIR_NOTE=" pair override owner $CIQ_PAIR_OVERRIDE"
+  echo "$1; overridden: approval $CIQ_PAIR_OVERRIDE" >&2
+  PAIR_NOTE=" pair override approval $CIQ_PAIR_OVERRIDE"
 }
 pair_check() {     # $1: the release folder that becomes current, $2: a router heavy.py, $3: whose router
   if [ ! -s "$2" ]; then
@@ -63,17 +67,24 @@ for folder, dirs, files in os.walk(root):
 print("\n".join(sorted(rows)))
 PY
 }
-compile_modules() {   # $1: a release folder; the modules of the queue must compile (ciq_compare.py is optional)
+compile_modules() {   # $1: a release folder; the modules of the queue must compile except for the optional replay tool
   set --  "$1"
   for NAME in $MODULES; do
     if [ -f "$1/$NAME" ]; then
       set -- "$@" "$1/$NAME"
-    elif [ "$NAME" != ciq_compare.py ] && [ "$NAME" != heavy_home.py ]; then
+    elif [ "$NAME" != ciq_compare.py ]; then
       echo "the source has no $NAME" >&2; return 1
     fi
   done
   shift
   /usr/bin/python3 -m py_compile "$@"
+}
+validate_release() {
+  compile_modules "$1" || return 1
+  if [ -f "$BASE/policy.json" ]; then
+    /usr/bin/python3 "$1/ciq_rules.py" check-policy "$BASE/policy.json" >&2 ||
+      { echo "policy.json breaks the rule registry of $COMMIT" >&2; return 1; }
+  fi
 }
 ship_callers() {   # $1: deploy | rollback. Puts releases/$COMMIT on every caller; each caller checks and switches
   manifest "$BASE/releases/$COMMIT" > "$BASE/manifest.$$"
@@ -141,9 +152,6 @@ if [ "${1:-}" = --receive ]; then         # on a caller, from ship_callers: inco
   echo "current $(readlink "$BASE/current") $(cat "$BASE/current/COMMIT_FULL" 2>/dev/null || cat "$BASE/current/COMMIT")"
   exit 0
 fi
-account_home="$(/usr/bin/python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from heavy_home import heavy_home; print(heavy_home())' "$REPO")"
-BASE="${CIQ_DIR:-$account_home/.local/share/ciq}"
-ROUTER_HEAVY="${ROUTER_HEAVY:-$account_home/$ROUTER_REL}"
 # ORIGIN and SOURCE_REF: the repository and branch of the queue source; CALLERS (deploy.conf; template deploy.conf.example)
 . "$REPO/deploy.conf"
 CALLERS="${CIQ_CALLERS-${CALLERS:-}}"
@@ -168,9 +176,8 @@ COMMIT="$(git -C "$REPO" rev-parse --short=12 "$CANDIDATE")"    # the release fo
 [ -z "$(git -C "$REPO" status --porcelain)" ] || { echo "the repo has changes that are not committed" >&2; exit 1; }
 SOURCE_HEAD="$(git -C "$REPO" ls-remote --exit-code "$ORIGIN" "$SOURCE_REF" | cut -f1)"
 [ "$CANDIDATE" = "$SOURCE_HEAD" ] || { echo "candidate is not CIQ source HEAD" >&2; exit 1; }
-# the required pre-merge check `ci-cd/gate` must be green on the candidate. The controller (Linux, linux1)
-# deploys first and checks it; a Mac client release follows the ref that the controller verified (its gh login has
-# no access to the private repository).
+# The Linux controller checks that `ci-cd/gate` passed before deployment.
+# Mac clients follow the ref that the controller verified.
 if [ "$(uname -s)" = Linux ]; then
   GATE_REPO="$(printf '%s\n' "$ORIGIN" | sed -n 's#^https://github\.com/\([^/]*/[^/]*\)\.git$#\1#p')"
   GATE_STATE="$(gh api "repos/$GATE_REPO/commits/$CANDIDATE/status" \
@@ -190,17 +197,13 @@ fi
 mkdir -p "$BASE/releases"
 chmod 700 "$BASE"          # a folder made before the umask above may be wider
 REL="$BASE/releases/$COMMIT"
-if [ ! -d "$REL" ]; then
+if [ -d "$REL" ]; then
+  validate_release "$REL"
+else
   mkdir "$REL.tmp.$$"
   # the full verified hash: a tag or branch named like the short hash cannot take its place
-  git -C "$REPO" archive "$CANDIDATE" | tar --exclude=heavy_home.py -xf - -C "$REL.tmp.$$"
-  git -C "$REPO" show "$CANDIDATE:router/remote/heavy_home.py" > "$REL.tmp.$$/heavy_home.py"
-  compile_modules "$REL.tmp.$$"
-  # Check the candidate against the current policy before switching releases.
-  if [ -f "$BASE/policy.json" ]; then
-    /usr/bin/python3 "$REL.tmp.$$/ciq_rules.py" check-policy "$BASE/policy.json" >&2 ||
-      { echo "policy.json breaks the rule registry of $COMMIT" >&2; rm -rf "$REL.tmp.$$"; exit 1; }
-  fi
+  git -C "$REPO" archive "$CANDIDATE" | tar -x -C "$REL.tmp.$$"
+  validate_release "$REL.tmp.$$" || { rm -rf "$REL.tmp.$$"; exit 1; }
   echo "$COMMIT" > "$REL.tmp.$$/COMMIT"
   echo "$CANDIDATE" > "$REL.tmp.$$/COMMIT_FULL"
   mv "$REL.tmp.$$" "$REL"
