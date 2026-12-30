@@ -541,7 +541,7 @@ class ResilienceAndCoupling(unittest.TestCase):
             router_cfg = {"mini_alerts": {"enabled": True, "topic": "chat:heavy"}}
             sent = []
             with mock.patch.object(unit_watch.sys, "platform", "linux"), \
-                    mock.patch.object(unit_watch.site_config, "get", return_value=CFG), \
+                    mock.patch.object(unit_watch.site_config, "get", return_value=dict(CFG, boot_grace_s=0)), \
                     mock.patch.object(unit_watch, "discover_units", return_value=failing), \
                     mock.patch.object(unit_watch, "read_journal", return_value=([], "c1", False)), \
                     mock.patch.object(unit_watch.notify, "send", side_effect=lambda _k, txt, tgt, _c: sent.append((tgt, txt)) or mock.Mock(delivered=True)):

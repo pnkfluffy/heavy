@@ -237,7 +237,7 @@ class Handback(_HandbackBase):
         def attempt(repo, argv, timeout, log):
             answer = heavy(repo, argv, timeout, log)
             if '-revert-' in log.name:
-                self.git('push', '-q', '../origin.git', repaired + ':refs/heads/main')
+                fast_tools.git(self.origin, 'fetch', '-q', str(self.repo), repaired + ':refs/heads/main')
                 self.assertEqual(self.git('rev-parse', 'origin/main'), bad)
             return answer
 

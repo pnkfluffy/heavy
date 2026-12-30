@@ -14,6 +14,7 @@ import json
 import os
 import re
 import socket
+import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -2137,6 +2138,13 @@ def readers_when_heavy_runs() -> None:
     start(*READERS)
 
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # HTTPServer waits for reverse DNS before it starts listening.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(allow_abbrev=False, description="Heavy Factory dashboard: hosts, jobs and PR gates in a browser. "
                                      "For a sample fleet with no setup, add --sample.")
@@ -2154,8 +2162,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         load_state()
         river.warm_start(RIVER, river_history, time.time(), log)
         start(build_loop, *(READERS if heavy_ran() else (readers_when_heavy_runs,)))
-    srv = ThreadingHTTPServer((host, port), H)
-    srv.daemon_threads = True
+    srv = Server((host, port), H)
     log("listening on http://%s:%d/" % (host, port))
     if REPLAY:
         print("%s Press Ctrl-C to stop." % SAMPLE_NOTE, flush=True)

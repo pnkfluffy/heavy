@@ -25,6 +25,8 @@ os.environ["HEAVY_HOME"] = home
 def note(event, args):
     if event == "open" and isinstance(args[0], (str, bytes)):
         os.write(trail, b"open " + os.fsencode(args[0]) + b"\\n")
+    elif event == "socket.gethostbyaddr" and args[0] == "127.0.0.1":
+        raise AssertionError("Loopback startup must not wait for reverse DNS")
     elif event == "socket.connect":
         os.write(trail, ("connect %r\\n" % (args[1],)).encode())
     elif event in ("subprocess.Popen", "os.exec", "os.posix_spawn", "os.spawn", "os.system"):
